@@ -262,3 +262,17 @@ exclude = [
 max_allowed_size_compressed = "1M"
 # .pre-commit-config.yaml is the name pre-commit requires; the workflows are .yml.
 ignore = ["mixed-file-extensions"]
+
+[tool.uv]
+# The malware check below needs 0.11.31. An older uv would warn about the unknown
+# [tool.uv.audit] table and sync without the check; this makes it refuse instead.
+required-version = ">=0.11.31"
+
+# Every `uv sync`, locally and in CI, looks the locked versions up in OSV's
+# malware advisories (OpenSSF malicious-packages) and stops before installing a
+# match. It only knows published advisories, which lag an upload by hours: the
+# Dependabot cooldown (.github/dependabot.yml) covers that gap for version bumps.
+# Not covered: `uv pip install` (the test-315 job) and publish.yml's
+# hash-locked pip install of the packaging toolchain.
+[tool.uv.audit]
+malware-check = true
