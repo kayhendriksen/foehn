@@ -29,7 +29,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -118,7 +117,7 @@ dev = [
     # and uv.lock together, so the upgrade arrives as its own reviewable PR rather
     # than landing on whoever opens the next one. (ruff and zizmor are pinned in
     # .pre-commit-config.yaml, which CI reads — see scripts/tool_version.sh.)
-    "ty==0.0.99",
+    "ty==0.0.108",
     "numpy>=1.24",
     "pydantic>=2.0",
     # Strict YAML parsing for the workflow-structure test: PyYAML silently
@@ -243,3 +242,40 @@ markers = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/foehn"]
+
+# The sdist keeps what the test suite reads (several tests check workflows,
+# server.json, databricks.yml and docs/ against the code), and drops the rest.
+# assets/ alone was half the sdist: the README loads its images from GitHub.
+# Hatch reads only the root .gitignore, so nested ones such as .hypothesis/'s
+# do not keep local state out; it is listed here for that reason. The root
+# .gitignore itself is always included by hatch, whatever this list says.
+[tool.hatch.build.targets.sdist]
+exclude = [
+    "/assets",
+    "/uv.lock",
+    "/.hypothesis",
+    "/RELEASE_NOTES_*.md",
+]
+
+# Run by ci.yml's build job on the sdist and wheel. The size cap keeps the sdist
+# from quietly regrowing: it was 2.9 MB before the excludes above. Its
+# --expected-files patterns are passed in ci.yml instead: pydistcheck 0.11.3
+# reads that one setting only from the command line, never from here.
+[tool.pydistcheck]
+max_allowed_size_compressed = "1M"
+# .pre-commit-config.yaml is the name pre-commit requires; the workflows are .yml.
+ignore = ["mixed-file-extensions"]
+
+[tool.uv]
+# The malware check below needs 0.11.31. An older uv would warn about the unknown
+# [tool.uv.audit] table and sync without the check; this makes it refuse instead.
+required-version = ">=0.11.31"
+
+# Every `uv sync`, locally and in CI, looks the locked versions up in OSV's
+# malware advisories (OpenSSF malicious-packages) and stops before installing a
+# match. It only knows published advisories, which lag an upload by hours: the
+# Dependabot cooldown (.github/dependabot.yml) covers that gap for version bumps.
+# Not covered: `uv pip install` (the test-315 job) and publish.yml's
+# hash-locked pip install of the packaging toolchain.
+[tool.uv.audit]
+malware-check = true

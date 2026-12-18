@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       - name: Resolve pinned ruff
@@ -53,7 +53,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       # foehn ships py.typed, so downstream type checkers trust these annotations.
@@ -75,7 +75,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       # From the lockfile, so CI tests the versions uv.lock pins, and fails if the
@@ -100,7 +100,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       - run: uv venv --python 3.15
@@ -124,7 +124,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       - run: uv sync --locked --group dev --extra databricks --python 3.12
@@ -144,7 +144,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       # publish.yml only builds at release time, from a tag-triggered job. Without
@@ -159,6 +159,12 @@ jobs:
       - name: Resolve pinned hatchling
         id: hatchling
         run: scripts/tool_version.sh hatchling >> "$GITHUB_OUTPUT"
+      - name: Resolve pinned pydistcheck
+        id: pydistcheck
+        run: scripts/tool_version.sh pydistcheck >> "$GITHUB_OUTPUT"
+      - name: Resolve pinned check-wheel-contents
+        id: check-wheel-contents
+        run: scripts/tool_version.sh check-wheel-contents >> "$GITHUB_OUTPUT"
       # --no-isolation with the pinned hatchling, as publish.yml builds.
       - run: uvx --from "build==${BUILD_PIN}" --with "hatchling==${HATCHLING_PIN}" pyproject-build --no-isolation
         env:
@@ -167,6 +173,30 @@ jobs:
       - run: uvx "twine@${TWINE_PIN}" check dist/*
         env:
           TWINE_PIN: ${{ steps.twine.outputs.version }}
+      # Portability and size: pydistcheck reads its limits from [tool.pydistcheck]
+      # in pyproject.toml; check-wheel-contents catches stray or duplicate files.
+      # The --expected-files list is pydistcheck's default, except that it allows
+      # the root .gitignore hatch always ships; a nested one still fails, which is
+      # how .hypothesis/ was caught leaking into a local build. It is here rather
+      # than in pyproject.toml because 0.11.3 ignores that key in the config file.
+      - run: >-
+          uvx "pydistcheck@${PYDISTCHECK_PIN}" --inspect
+          --expected-files '!*/appveyor.yml' --expected-files '!*/.appveyor.yml'
+          --expected-files '!*/azure-pipelines.yml' --expected-files '!*/.azure-pipelines.yml'
+          --expected-files '!*/.cirrus.star' --expected-files '!*/.cirrus.yml'
+          --expected-files '!*/codecov.yml' --expected-files '!*/.codecov.yml'
+          --expected-files '!*/.DS_Store' --expected-files '!*/*/.gitignore'
+          --expected-files '!*/.gitpod.yml' --expected-files '!*/.hadolint.yaml'
+          --expected-files '!*/.lycheecache' --expected-files '!*/.lycheeignore'
+          --expected-files '!*/.readthedocs.yaml' --expected-files '!*/.travis.yml'
+          --expected-files '!*/vsts-ci.yml' --expected-files '!*/.vsts-ci.yml'
+          --expected-files '!*/.hypothesis/*'
+          dist/*
+        env:
+          PYDISTCHECK_PIN: ${{ steps.pydistcheck.outputs.version }}
+      - run: uvx "check-wheel-contents@${CWC_PIN}" dist/*.whl
+        env:
+          CWC_PIN: ${{ steps.check-wheel-contents.outputs.version }}
       # Confirm the built wheel actually imports and exposes its entry point,
       # rather than only that it is well-formed metadata.
       - run: uv venv --python 3.12 /tmp/wheeltest
@@ -181,7 +211,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       # Audit the *fully resolved* tree across every extra — including grids
@@ -217,7 +247,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       # Static analysis for the workflows themselves: template injection, unpinned
@@ -233,7 +263,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Upload SARIF
         if: always() && hashFiles('zizmor.sarif') != ''
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           sarif_file: zizmor.sarif
           category: zizmor
