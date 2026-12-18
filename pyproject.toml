@@ -29,7 +29,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -240,6 +239,29 @@ markers = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/foehn"]
+
+# The sdist keeps what the test suite reads (several tests check workflows,
+# server.json, databricks.yml and docs/ against the code), and drops the rest.
+# assets/ alone was half the sdist: the README loads its images from GitHub.
+# Hatch reads only the root .gitignore, so nested ones such as .hypothesis/'s
+# do not keep local state out; it is listed here for that reason. The root
+# .gitignore itself is always included by hatch, whatever this list says.
+[tool.hatch.build.targets.sdist]
+exclude = [
+    "/assets",
+    "/uv.lock",
+    "/.hypothesis",
+    "/RELEASE_NOTES_*.md",
+]
+
+# Run by ci.yml's build job on the sdist and wheel. The size cap keeps the sdist
+# from quietly regrowing: it was 2.9 MB before the excludes above. Its
+# --expected-files patterns are passed in ci.yml instead: pydistcheck 0.11.3
+# reads that one setting only from the command line, never from here.
+[tool.pydistcheck]
+max_allowed_size_compressed = "1M"
+# .pre-commit-config.yaml is the name pre-commit requires; the workflows are .yml.
+ignore = ["mixed-file-extensions"]
 
 [tool.uv]
 # The malware check below needs 0.11.31. An older uv would warn about the unknown
