@@ -23,7 +23,16 @@ PUBLISH = ROOT / "requirements-publish.txt"
 WORKFLOWS = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
 
 HOOK_TOOLS = ["ruff-pre-commit", "zizmor-pre-commit"]
-CI_TOOLS = ["bandit", "build", "cyclonedx-bom", "hatchling", "pip-audit", "twine"]
+CI_TOOLS = [
+    "bandit",
+    "build",
+    "check-wheel-contents",
+    "cyclonedx-bom",
+    "hatchling",
+    "pip-audit",
+    "pydistcheck",
+    "twine",
+]
 
 
 def _tool_version(name: str) -> str:

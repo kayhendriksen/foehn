@@ -159,6 +159,12 @@ jobs:
       - name: Resolve pinned hatchling
         id: hatchling
         run: scripts/tool_version.sh hatchling >> "$GITHUB_OUTPUT"
+      - name: Resolve pinned pydistcheck
+        id: pydistcheck
+        run: scripts/tool_version.sh pydistcheck >> "$GITHUB_OUTPUT"
+      - name: Resolve pinned check-wheel-contents
+        id: check-wheel-contents
+        run: scripts/tool_version.sh check-wheel-contents >> "$GITHUB_OUTPUT"
       # --no-isolation with the pinned hatchling, as publish.yml builds.
       - run: uvx --from "build==${BUILD_PIN}" --with "hatchling==${HATCHLING_PIN}" pyproject-build --no-isolation
         env:
@@ -167,6 +173,30 @@ jobs:
       - run: uvx "twine@${TWINE_PIN}" check dist/*
         env:
           TWINE_PIN: ${{ steps.twine.outputs.version }}
+      # Portability and size: pydistcheck reads its limits from [tool.pydistcheck]
+      # in pyproject.toml; check-wheel-contents catches stray or duplicate files.
+      # The --expected-files list is pydistcheck's default, except that it allows
+      # the root .gitignore hatch always ships; a nested one still fails, which is
+      # how .hypothesis/ was caught leaking into a local build. It is here rather
+      # than in pyproject.toml because 0.11.3 ignores that key in the config file.
+      - run: >-
+          uvx "pydistcheck@${PYDISTCHECK_PIN}" --inspect
+          --expected-files '!*/appveyor.yml' --expected-files '!*/.appveyor.yml'
+          --expected-files '!*/azure-pipelines.yml' --expected-files '!*/.azure-pipelines.yml'
+          --expected-files '!*/.cirrus.star' --expected-files '!*/.cirrus.yml'
+          --expected-files '!*/codecov.yml' --expected-files '!*/.codecov.yml'
+          --expected-files '!*/.DS_Store' --expected-files '!*/*/.gitignore'
+          --expected-files '!*/.gitpod.yml' --expected-files '!*/.hadolint.yaml'
+          --expected-files '!*/.lycheecache' --expected-files '!*/.lycheeignore'
+          --expected-files '!*/.readthedocs.yaml' --expected-files '!*/.travis.yml'
+          --expected-files '!*/vsts-ci.yml' --expected-files '!*/.vsts-ci.yml'
+          --expected-files '!*/.hypothesis/*'
+          dist/*
+        env:
+          PYDISTCHECK_PIN: ${{ steps.pydistcheck.outputs.version }}
+      - run: uvx "check-wheel-contents@${CWC_PIN}" dist/*.whl
+        env:
+          CWC_PIN: ${{ steps.check-wheel-contents.outputs.version }}
       # Confirm the built wheel actually imports and exposes its entry point,
       # rather than only that it is well-formed metadata.
       - run: uv venv --python 3.12 /tmp/wheeltest
