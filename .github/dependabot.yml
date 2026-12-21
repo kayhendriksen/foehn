@@ -1,11 +1,12 @@
 version: 2
 updates:
-  # pyproject.toml and uv.lock, bumped together. CI installs with
-  # `uv sync --locked`, which refuses a lockfile that no longer matches
-  # pyproject.toml — and the pip ecosystem below edits pyproject.toml alone, so
-  # every ty bump it opened would have failed CI on arrival.
+  # Both Python updaters discover the requirements files and pyproject.toml.
+  # Only uv can update pyproject.toml and uv.lock together for `uv sync --locked`.
   - package-ecosystem: uv
     directory: "/"
+    exclude-paths:
+      - "requirements-ci.txt"
+      - "requirements-publish.txt"
     schedule:
       interval: weekly
       day: monday
@@ -33,12 +34,12 @@ updates:
         update-types:
           - major
 
-  # requirements-ci.txt and the hash-locked requirements-publish.txt: the CI
-  # and release tools nothing imports. The one exact pin in pyproject.toml (ty)
-  # sits in [dependency-groups], which the uv ecosystem above owns along with
-  # uv.lock; everything in [project] is a floor, which this ecosystem leaves be.
+  # pip maintains the standalone CI and release tool pins, including hashes.
   - package-ecosystem: pip
     directory: "/"
+    exclude-paths:
+      - "pyproject.toml"
+      - "uv.lock"
     schedule:
       interval: weekly
       day: monday
