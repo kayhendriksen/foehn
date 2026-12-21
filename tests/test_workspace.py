@@ -155,6 +155,37 @@ def test_store_names_keep_the_exact_match_identity(tmp_path):
     assert all(path.parent == tmp_path / "zarr" for path in paths)
 
 
+def test_variables_narrow_the_store_name_too(tmp_path):
+    """``to_zarr(variables="A")`` then ``"B"`` replaced the first result with the second."""
+    workspace = Workspace(tmp_path)
+    names = [
+        workspace.zarr("climate_scenarios_grid"),
+        workspace.zarr("climate_scenarios_grid", variables="tas"),
+        workspace.zarr("climate_scenarios_grid", variables="pr"),
+        workspace.zarr("climate_scenarios_grid", variables=["tas", "pr"]),
+        workspace.zarr("climate_scenarios_grid", "tas"),
+        workspace.zarr("climate_scenarios_grid", "tas", "pr"),
+        workspace.zarr("climate_scenarios_grid", "pr", "tas"),
+    ]
+    assert len(set(names)) == len(names)
+    assert names[1].name.startswith("climate_scenarios_grid__tas__")
+
+
+def test_the_same_variables_name_the_same_store(tmp_path):
+    workspace = Workspace(tmp_path)
+    store = workspace.zarr("climate_scenarios_grid", variables=["tas", "pr"])
+    assert workspace.zarr("climate_scenarios_grid", variables=["pr", "tas", "pr"]) == store
+    assert workspace.zarr("climate_scenarios_grid", variables="tas") == workspace.zarr(
+        "climate_scenarios_grid", variables=["tas"]
+    )
+
+
+def test_a_match_alone_keeps_the_name_it_had(tmp_path):
+    """Stores written by earlier versions are found again."""
+    store = Workspace(tmp_path).zarr("surface_derived_grid", "rhiresd")
+    assert store.name == "surface_derived_grid__rhiresd__4e82aeec4fdc5bf437bbbbdccfc1d001.zarr"
+
+
 def test_a_long_match_still_produces_a_usable_store_name(tmp_path):
     path = Workspace(tmp_path).zarr("climate_scenarios_grid", "tas" * 200)
     path.parent.mkdir()

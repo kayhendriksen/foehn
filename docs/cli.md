@@ -90,7 +90,7 @@ unless you pass `--output`.
 
 ```bash
 foehn load smn --station BER --frequency d
-foehn load smn --station BER ZUR --frequency d h -n 50
+foehn load smn --station BER SMA --frequency d h -n 50
 foehn load smn --station BER --frequency d --year 2026 --month 1 2 3
 foehn load smn --station BER --frequency d --date-from 2025-06-01 --date-to 2025-08-31
 foehn load smn --station BER --frequency d --columns tre200d0 rre150d0 --sort desc
@@ -196,6 +196,9 @@ foehn to-parquet            # all collections
 foehn to-parquet smn        # single dataset
 ```
 
+A dataset that fails is reported and the rest are still converted; the command
+then exits with status 1. A named dataset with nothing to convert gets a warning.
+
 | Flag | Description |
 |---|---|
 | `--data-dir PATH` | Root data directory |
@@ -228,8 +231,9 @@ foehn open radar_precip --match cpcYYDDDHHMM                   # one radar compo
 
 Write a gridded (NetCDF, GRIB2, or HDF5/radar) dataset to a Zarr store under
 `<data_dir>/zarr/`. Filtered names include a readable part and a digest of the
-exact `--match` value (`<dataset>__<readable-match>__<digest>.zarr`), so boundary
-delimiters remain significant. Use `--out` for an explicit path. Older filtered
+exact `--match` and `--variables` values
+(`<dataset>__<readable-filter>__<digest>.zarr`), so boundary delimiters remain
+significant. Use `--out` for an explicit path. Older filtered
 stores without a digest are left untouched; see [migration guidance](grids.md#writing-to-zarr).
 (GRIB2 and radar collections require `--match`, like `foehn open`.)
 

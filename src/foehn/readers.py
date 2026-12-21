@@ -25,7 +25,7 @@ import threading
 import zipfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Protocol
 
 import polars as pl
@@ -97,7 +97,7 @@ class Filters:
         month: int | list[int] | None = None,
         date_from: str | None = None,
         date_to: str | None = None,
-        columns: list[str] | None = None,
+        columns: str | list[str] | None = None,
         drop_null: str | None = None,
         sort: str | None = None,
         limit: int | None = None,
@@ -122,7 +122,7 @@ class Filters:
             month=months,
             date_from=_normalized_date_bound(date_from, start),
             date_to=_normalized_date_bound(date_to, end),
-            columns=tuple(columns) if columns else None,
+            columns=_as_tuple(columns or None),
             drop_null=drop_null,
             sort=sort,
             limit=limit,
@@ -169,7 +169,9 @@ class Filters:
 def _lower_set(value: str | list[str] | None) -> frozenset[str] | None:
     if not value:
         return None
-    return frozenset({value.lower()} if isinstance(value, str) else {v.lower() for v in value})
+    # Stripped: MeteoSwiss's station tables pad some codes ("NABZUE "), and a
+    # code read from ``stations()`` has to match the item it names.
+    return frozenset(v.strip().lower() for v in ([value] if isinstance(value, str) else value))
 
 
 def _as_tuple(value: str | int | Iterable[str] | Iterable[int] | None) -> tuple | None:
@@ -194,12 +196,15 @@ def _parse_date_bound(value: str | None, label: str) -> datetime | None:
 
 
 def _normalized_date_bound(value: str | None, parsed: datetime | None) -> str | None:
-    """Keep whole-day syntax; express datetimes as UTC-naive for Polars."""
+    """Spell a whole day as YYYY-MM-DD; express datetimes as UTC-naive for Polars."""
     if value is None or parsed is None:
         return None
-    if _BARE_DATE_RE.match(value):
-        return value
-    return parsed.isoformat()
+    try:
+        # Every ISO spelling of a day, not only the dashed one: "20250831" read
+        # as a datetime is that day's midnight, which drops the day's readings.
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        return parsed.isoformat()
 
 
 class ReadAdapter(Protocol):
@@ -366,6 +371,36 @@ def _fetch_frames(fetch_one: Callable[[str], pl.DataFrame], targets: list[str], 
 # --- The readers ---
 
 
+def _refuse_unknown_stations(dataset: str, wanted: frozenset[str] | None, available: set[str], hint: str) -> None:
+    """Raise ValueError naming any requested station the dataset does not have.
+
+    Dropped silently, a mistyped code beside a valid one returned the valid
+    station alone, which reads like a complete answer. A station that exists but
+    publishes nothing for the requested slice or frequency is not an error here.
+    An empty listing says nothing about which stations exist, so it is left to
+    the reader's own "nothing found" message.
+    """
+    if wanted is None or not available:
+        return
+    if unknown := sorted(wanted - available):
+        raise ValueError(f"No such station in {dataset!r}: station={unknown}. {hint}")
+
+
+def _items_for_stations(dataset: str, filters: Filters, fetcher: Fetcher) -> list[dict]:
+    """The Collection's items, one per station, narrowed to the requested ones."""
+    items = fetcher.items(COLLECTIONS[dataset])
+    if filters.stations is None:
+        return items
+    by_id = [(item.get("id", "").lower(), item) for item in items]
+    _refuse_unknown_stations(
+        dataset,
+        filters.stations,
+        {item_id for item_id, _ in by_id},
+        f"Use foehn.stations({dataset!r}) to find station abbreviations.",
+    )
+    return [item for item_id, item in by_id if item_id in filters.stations]
+
+
 def _metadata_types(dataset: str, fetcher: Fetcher) -> dict[str, type[pl.DataType]]:
     """Read the Collection's dtype declarations once for either CSV Reader."""
     collection_id = COLLECTIONS[dataset]
@@ -418,12 +453,9 @@ def _read_csv_hrefs(
 
 def read_standard(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.DataFrame:
     """Per-station CSVs split by Time slice and Granularity — the main path."""
-    collection_id = COLLECTIONS[dataset]
     metadata_types = _metadata_types(dataset, fetcher)
 
-    items = fetcher.items(collection_id)
-    if filters.stations is not None:
-        items = [item for item in items if item.get("id", "").lower() in filters.stations]
+    items = _items_for_stations(dataset, filters, fetcher)
     csv_hrefs = hrefs(
         select(
             assets_of(items, suffixes=(".csv",)),
@@ -445,14 +477,18 @@ def _forecast_points(dataset: str, stations: frozenset[str], fetcher: Fetcher) -
     coll = fetcher.collection(COLLECTIONS[dataset])
     keys = ["point_id", "point_type_id"]
     points = pl.DataFrame(schema=dict.fromkeys(keys, pl.Int64))
+    unknown = sorted(stations)
     for asset in collection_assets(coll, suffixes=(".csv",), contains="_meta_point"):
         table = parse_forecast_points(fetcher.get(asset.href, timeout=60).body)
         named = pl.col("station_abbr").str.to_lowercase().is_in(stations) | pl.col("postal_code").is_in(stations)
-        points = table.filter(named).select(pl.col(keys).cast(pl.Int64))
+        matched = table.filter(named)
+        found = {*matched["station_abbr"].str.to_lowercase(), *matched["postal_code"]}
+        unknown = sorted(stations - found)
+        points = matched.select(pl.col(keys).cast(pl.Int64))
         break
-    if points.is_empty():
+    if unknown:
         raise ValueError(
-            f"No forecast points match station={sorted(stations)} in {dataset!r}. "
+            f"No forecast points match station={unknown} in {dataset!r}. "
             f"Use foehn.points({dataset!r}) to find station abbreviations and postal codes."
         )
     return points
@@ -504,10 +540,7 @@ def read_preamble(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.Dat
     year/month/date filters do not apply here — they are rejected before this is
     reached; ``sort`` orders lexically by the string ``date`` column.
     """
-    items = fetcher.items(COLLECTIONS[dataset])
-    if filters.stations is not None:
-        items = [item for item in items if item.get("id", "").lower() in filters.stations]
-
+    items = _items_for_stations(dataset, filters, fetcher)
     csv_hrefs = hrefs(assets_of(items, suffixes=(".csv",), excludes="_meta_"))
     if not csv_hrefs:
         stations = sorted(filters.stations) if filters.stations else None
@@ -543,15 +576,19 @@ def read_archive(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.Data
     with zipfile.ZipFile(io.BytesIO(archive)) as zf:
         # Everything below is parsed in memory — refuse a decompression bomb.
         check_zip_size(zf, asset_filename(zip_href))
-        for name in zf.namelist():
-            if not name.endswith(".csv"):
-                continue
-            # Asked of the name, before the member is read: an unwanted station's
-            # CSV is never parsed, and the archive's metadata CSV has no station.
-            station = indoor_station(name)
-            if station is None:
-                continue
-            if filters.stations is not None and station.lower() not in filters.stations:
+        # Asked of the names, before any member is read: an unwanted station's
+        # CSV is never parsed, and the archive's metadata CSV has no station.
+        members = {
+            name: station.lower()
+            for name in zf.namelist()
+            if name.endswith(".csv") and (station := indoor_station(name)) is not None
+        }
+        available = set(members.values())
+        _refuse_unknown_stations(
+            dataset, filters.stations, available, f"It has: {', '.join(sorted(available)).upper()}."
+        )
+        for name, station in members.items():
+            if filters.stations is not None and station not in filters.stations:
                 continue
             with zf.open(name) as fh:
                 frames.append(parse_indoor_csv(fh.read(), name))

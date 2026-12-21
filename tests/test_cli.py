@@ -861,9 +861,10 @@ def test_load_output_writes_the_format_its_suffix_names(tmp_path, capsys, suffix
 
 
 def test_load_output_with_an_unknown_suffix_names_the_ones_it_knows(tmp_path, capsys):
-    with patch("foehn.api.load", return_value=pl.DataFrame({"a": [1]})):
+    with patch("foehn.api.load", return_value=pl.DataFrame({"a": [1]})) as load:
         code, _, err = _main(["load", "smn", "-o", str(tmp_path / "out.xlsx")], capsys)
 
+    load.assert_not_called()  # refused before the download, not after it
     assert code == 1
     assert "foehn: error: cannot tell which format" in err
     assert "hint: end the path in one of .parquet" in err
@@ -1147,3 +1148,43 @@ def test_a_polars_error_is_one_line_not_a_traceback(capsys):
     assert exc.value.code == 1
     assert "foehn: error: reference_timestamp" in err
     assert "Traceback" not in err
+
+
+# --- to-parquet: isolation, and saying what was converted ---
+
+
+def test_to_parquet_goes_on_after_a_dataset_that_raises(tmp_path, capsys):
+    """The first error used to end the run, leaving every later dataset unconverted."""
+
+    def convert(dataset, workspace):
+        if dataset == "smn":
+            raise ValueError("bad CSV")
+        out = workspace.parquet(dataset)
+        out.mkdir(parents=True)
+        (out / f"{dataset}_d.parquet").touch()
+        return 0
+
+    with patch("foehn.registry.convert", side_effect=convert) as mock:
+        code, _, err = _main(["to-parquet", "smn", "pollen", "--data-dir", str(tmp_path)], capsys)
+
+    assert [call.args[0] for call in mock.call_args_list] == ["smn", "pollen"]
+    assert code == 1
+    assert "smn: bad CSV" in err
+    assert "Parquet files saved to" in err
+
+
+def test_to_parquet_names_the_datasets_it_had_nothing_to_convert_for(tmp_path, capsys):
+    code, _, err = _main(["to-parquet", "smn", "radar_precip", "--data-dir", str(tmp_path)], capsys)
+
+    assert code == 0
+    assert "smn: nothing to convert; run 'foehn download smn' first" in err
+    assert "radar_precip: gridded datasets have no Parquet output; use 'foehn to-zarr radar_precip'" in err
+    assert "Parquet files saved to" not in err
+
+
+def test_to_parquet_with_nothing_downloaded_says_so_once(tmp_path, capsys):
+    code, _, err = _main(["to-parquet", "--data-dir", str(tmp_path)], capsys)
+
+    assert code == 0
+    assert err.count("nothing to convert") == 1
+    assert "Parquet files saved to" not in err

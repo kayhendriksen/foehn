@@ -21,6 +21,19 @@ changes**. The same notes are published with each
   schemas now declare `limit` (1–500), `offset` (≥ 0) and `month` (1–12), so a
   client is told the call is invalid rather than silently given a different page
   size.
+- **foehn now needs `urllib3>=2`.** 1.26 does not notice a connection that drops
+  part-way, so a truncated file was saved as a complete one, and later runs
+  skipped it as up to date. If you downloaded with urllib3 1.26, run
+  `foehn download --full-refresh` once for those datasets, with the flags you
+  normally use (`--historical`, `--grids`), to replace any damaged files.
+- **An unknown `station=` is an error, even beside a valid one.** It used to be
+  dropped silently, so `station=["BER", "ZUR"]` returned Bern alone. A station
+  that exists but has no file for the requested frequency or time slice is still
+  skipped.
+- **The default Zarr store name now includes `variables=`.** Writing one
+  variable and then another replaced the first store with the second. A store
+  written earlier with `variables=` keeps its old name, so pass that path as
+  `store=` to go on appending to it. Names without `variables=` are unchanged.
 
 ### Improvements
 
@@ -44,6 +57,17 @@ changes**. The same notes are published with each
 
 ### Bug fixes
 
+- Ctrl-C during a CSV download keeps the progress made: the next run skips the
+  files that finished instead of downloading them all again.
+- A date bound written without dashes (`date_to="20250831"`) covers the whole
+  day, as `"2025-08-31"` does. It used to stop at that day's midnight.
+- `to_zarr` reports an invalid `mode=` or a missing dask, and
+  `foehn load --output` an unknown file suffix, before downloading anything.
+- `columns=` takes a single name as well as a list. A string used to be split
+  into letters.
+- `foehn to-parquet` carries on after a dataset that fails, and says when there
+  was nothing to convert instead of reporting success.
+- The examples no longer use `ZUR`, which is not a MeteoSwiss station.
 - `foehn download` keeps the previous Parquet output when a dataset refresh
   fails. Overlapping refreshes of one dataset now acquire their listings in
   order, and incremental downloads pick up corrections dated on individual

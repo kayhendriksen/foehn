@@ -333,16 +333,26 @@ def stac_download(
             # set made one failed file cost a re-download of every other one on
             # the next run — for radar, a whole day of composites over one 404.
             _mark_refresh(out_dir, wanted, run_skip, forced, coherent=coherent, force=force)
-            fetched = fetch_all(
-                wanted,
-                out_dir,
-                fetcher=fetcher,
-                workers=workers,
-                write=write,
-                skip=run_skip,
-                etags=store,
-                label=label,
-            )
+            try:
+                fetched = fetch_all(
+                    wanted,
+                    out_dir,
+                    fetcher=fetcher,
+                    workers=workers,
+                    write=write,
+                    skip=run_skip,
+                    etags=store,
+                    label=label,
+                )
+            except BaseException:
+                # Ctrl-C: keep the ETags of the files that finished, or the next
+                # run downloads every one of them again.
+                if etag_run is not None:
+                    etag_run.commit(collection_id)
+                    # An invalidated file had its ETag dropped above, so one that
+                    # is back in the store has been repaired.
+                    coherence.clear(out_dir, [a.name for a in wanted if a.href in etag_run.values])
+                raise
             # Only a run that finished can say the set is whole again.
             if coherent and fetched.failed == 0:
                 coherence.clear(out_dir, names)
@@ -396,17 +406,19 @@ def _download_metadata_assets(
         if force:
             for asset in assets:
                 etag_run.values.pop(asset.href, None)
-        result = fetch_all(
-            assets,
-            out_dir,
-            fetcher=fetcher,
-            workers=workers,
-            write=csv_to_disk,
-            etags=etag_run.values,
-            label="metadata file",
-        )
-        etag_run.commit(COLLECTIONS[dataset])
-    return result
+        try:
+            return fetch_all(
+                assets,
+                out_dir,
+                fetcher=fetcher,
+                workers=workers,
+                write=csv_to_disk,
+                etags=etag_run.values,
+                label="metadata file",
+            )
+        finally:
+            # Also on Ctrl-C, for the files that finished before it.
+            etag_run.commit(COLLECTIONS[dataset])
 
 
 def download_metadata(

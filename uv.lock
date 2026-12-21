@@ -802,7 +802,7 @@ requires-dist = [
     { name = "pyproj", marker = "extra == 'grids'", specifier = ">=3.0" },
     { name = "pyspark", extras = ["sql"], marker = "extra == 'databricks'", specifier = ">=4.0,<5.0" },
     { name = "requests", specifier = ">=2.32" },
-    { name = "urllib3", specifier = ">=1.26" },
+    { name = "urllib3", specifier = ">=2" },
     { name = "xarray", marker = "extra == 'grids'", specifier = ">=2024.1" },
     { name = "zarr", marker = "extra == 'grids'", specifier = ">=3.0" },
 ]

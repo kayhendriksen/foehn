@@ -21,8 +21,9 @@ dependencies = [
     "polars>=1.34",
     # Imported directly in fetch.py (Retry). It arrives via requests today, but
     # relying on a transitive dep breaks silently if requests ever swaps backends.
-    # Floor is where Retry gained allowed_methods.
-    "urllib3>=1.26",
+    # 1.26 returns a body cut short of its Content-Length as if it were whole, so
+    # a dropped connection was saved as a complete file. 2.0 raises instead.
+    "urllib3>=2",
 ]
 keywords = ["meteoswiss", "weather", "parquet", "delta", "open-data", "switzerland"]
 classifiers = [

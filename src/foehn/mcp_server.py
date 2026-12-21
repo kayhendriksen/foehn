@@ -493,7 +493,7 @@ def load_data(
     Args:
         dataset: Dataset name (e.g. "smn" for SwissMetNet).
             Loadable datasets: $loadable.
-        station: Station abbreviation(s) (e.g. ["BER"] for Bern, or ["BER", "ZUR"]).
+        station: Station abbreviation(s) (e.g. ["BER"] for Bern, or ["BER", "SMA"]).
             Case-insensitive. Use get_stations() to find abbreviations.
             For "forecast_local", a station abbreviation or a postal code
             (e.g. ["3011"]); use get_points() to find them.
@@ -1135,7 +1135,7 @@ get_inventory("nbcn", parameter=["tre200d0"]) → check data_since for each stat
 get_inventory("smn", station=["BER"])
 
 **Compare multiple stations:**
-load_data("smn", station=["BER", "ZUR", "GVE"], frequency="d")
+load_data("smn", station=["BER", "SMA", "GVE"], frequency="d")
 
 **Mean July temperature per year in Bern:**
 aggregate_data("smn", "tre200d0", group_by=["year"], station="BER",

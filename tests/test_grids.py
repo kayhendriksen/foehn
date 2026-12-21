@@ -2015,12 +2015,10 @@ def test_conversion_releases_every_source_revision(fetcher, tmp_path, monkeypatc
 
         monkeypatch.setattr(grids, "_write_zarr", fail_write)
     elif outcome == "rechunk_failure":
-
-        def fail_rechunk():
-            raise ImportError("no dask")
-
-        monkeypatch.setattr(grids, "_require_dask", fail_rechunk)
-        options["rechunk"] = {"x": 1}
+        # Fails in the rechunk itself, with dask or without. A missing dask is
+        # refused before anything is opened.
+        monkeypatch.setattr(grids, "_require_dask", lambda: None)
+        options["rechunk"] = {"no_such_dim": 1}
     elif outcome == "selection_failure":
         options["variables"] = "missing"
 
@@ -2051,3 +2049,43 @@ def test_an_unknown_variable_is_named_with_the_ones_the_dataset_has():
         grids.select_variables(ds, ["TabsD", "time.year", "time.typo", "tabsd"])
 
     assert closed == [True]
+
+
+@pytest.mark.parametrize("stack", [False, True])
+def test_an_invalid_mode_is_refused_before_the_download(fetcher, tmp_path, stack):
+    pytest.importorskip("xarray")
+
+    with pytest.raises(ValueError, match="not a Zarr write mode"):
+        to_zarr("surface_derived_grid", match="grid", data_dir=tmp_path, mode="bogus", stack=stack)
+
+    assert fetcher.listings == fetcher.streams == []
+
+
+def test_a_missing_dask_is_reported_before_the_download(fetcher, tmp_path, monkeypatch):
+    pytest.importorskip("xarray")
+    pytest.importorskip("h5netcdf")
+    pytest.importorskip("zarr")
+    monkeypatch.setattr(grids, "_dask_available", lambda: False)
+
+    with pytest.raises(ImportError, match="requires dask"):
+        to_zarr("surface_derived_grid", match="grid", data_dir=tmp_path, rechunk={"x": 1})
+
+    assert fetcher.listings == fetcher.streams == []
+
+
+def test_stores_of_different_variables_live_side_by_side(fetcher, tmp_path):
+    """The second ``variables=`` used to overwrite the first one's store."""
+    xr = pytest.importorskip("xarray")
+    pytest.importorskip("h5netcdf")
+    pytest.importorskip("zarr")
+    base = tmp_path / "bronze" / "surface_derived_grid"
+    base.mkdir(parents=True)
+    xr.Dataset({"a": ("x", [1.0]), "b": ("x", [2.0])}).to_netcdf(base / "grid.nc", engine="h5netcdf")
+    fetcher.any_items = _items_for("grid.nc")
+
+    first = to_zarr("surface_derived_grid", variables="a", data_dir=tmp_path)
+    second = to_zarr("surface_derived_grid", variables="b", data_dir=tmp_path)
+
+    for store, name in ((first, "a"), (second, "b")):
+        with xr.open_zarr(store) as ds:
+            assert set(ds.data_vars) == {name}
