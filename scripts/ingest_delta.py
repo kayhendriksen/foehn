@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import polars as pl
+import polars.selectors as cs
 
 from foehn import coherence, registry
 from foehn.collections import GRANULARITY_LABELS, RADAR_SUFFIXES, ROLLING_TIME_SLICES, DatasetKind, kind
@@ -142,6 +143,9 @@ def _needs_column_mapping(columns: Iterable[str]) -> bool:
 
 def _write_to_delta(spark: SparkSession, polars_df: pl.DataFrame, table: str, mode: str = "overwrite") -> None:
     """Convert a Polars DataFrame to Spark via Arrow and write to a Delta table."""
+    # foehn's timestamps are UTC and do not say so. Spark reads one that does not in
+    # the session's time zone, and stored another instant wherever that is not UTC.
+    polars_df = polars_df.with_columns(cs.datetime(time_zone=None).dt.replace_time_zone("UTC"))
     spark_df = spark.createDataFrame(polars_df.to_arrow())
     writer = spark_df.write.mode(mode)
     if mode == "overwrite":

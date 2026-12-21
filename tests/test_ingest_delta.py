@@ -2,6 +2,7 @@
 
 import re
 import shutil
+from datetime import UTC, datetime
 from unittest.mock import MagicMock, call, patch
 
 import polars as pl
@@ -250,6 +251,16 @@ def test_write_to_delta(mock_spark):
     writer = mock_spark.createDataFrame.return_value.write
     writer.mode.assert_called_with("overwrite")
     writer.mode.return_value.option.assert_called_with("overwriteSchema", "true")
+
+
+def test_write_to_delta_labels_timestamps_as_utc(mock_spark):
+    """Unlabelled, Spark reads them in the session's time zone and stores another instant."""
+    _require_arrow()
+    _write_to_delta(mock_spark, pl.DataFrame({"at": [datetime(2026, 7, 1, 12)]}), "`c`.`s`.`t`")
+
+    (table,) = mock_spark.createDataFrame.call_args.args
+    assert str(table.schema.field("at").type) == "timestamp[us, tz=UTC]"
+    assert table.column("at").to_pylist() == [datetime(2026, 7, 1, 12, tzinfo=UTC)]
 
 
 def test_write_to_delta_maps_columns_by_name_when_a_name_needs_it(mock_spark):

@@ -115,6 +115,10 @@ changes**. The same notes are published with each
   Changing one changed the other.
 - `foehn.open_dataset("climate_normals")` says what to use instead. It pointed
   to `foehn.load`, which does not read that dataset either.
+- The Delta ingest stores timestamps as UTC whatever the Spark session's time
+  zone. In a session set to another one they were stored hours off. Databricks
+  sessions use UTC unless configured otherwise; if yours does not, run the ingest
+  again.
 - The Databricks bundle no longer sets Spark's `autoMerge` option, which
   serverless compute may refuse. Each table write already asks for the schema
   changes it needs.
