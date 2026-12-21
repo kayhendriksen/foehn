@@ -558,7 +558,7 @@ def cmd_version(args: argparse.Namespace) -> None:
 # --- Logging ------------------------------------------------------------------
 
 
-class _FoehnCliHandler(logging.StreamHandler):
+class _FoehnCliHandler(logging.StreamHandler[TextIO]):
     """Marker subclass so repeat invocations can find and reuse *our* handler.
 
     A plain ``StreamHandler`` would be indistinguishable from one an embedding
@@ -634,7 +634,7 @@ Documentation: {DOCS_URL}"""
 
 
 def _subcommand(
-    subparsers: argparse._SubParsersAction,
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     name: str,
     *,
     help: str,  # noqa: A002 - argparse's own keyword

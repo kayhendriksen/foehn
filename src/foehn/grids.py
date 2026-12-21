@@ -63,7 +63,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import ModuleType
-from typing import IO, TYPE_CHECKING, Literal, Protocol, cast
+from typing import IO, TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from foehn import atomicwrite, coherence, icon, odim
 from foehn._locking import is_held, take_hold
@@ -165,7 +165,10 @@ _HOLD_ID = uuid.uuid4().hex
 _holds: dict[Path, IO[bytes]] = {}
 """The one open hold per bronze directory this process has snapshotted into."""
 
-_reusable: dict[tuple, list[Path]] = {}
+_InodeKey = tuple[str, tuple[tuple[int, int], ...]]
+"""A directory, and the ``(device, inode)`` of each file read from it."""
+
+_reusable: dict[_InodeKey, list[Path]] = {}
 """Snapshots keyed by the inodes they link, so repeated reads share one."""
 
 _made: list[Path] = []
@@ -215,7 +218,7 @@ def _reap_stale_snapshots(out_dir: Path) -> None:
             continue
 
 
-def _inode_key(out_dir: Path, files: list[Path]) -> tuple | None:
+def _inode_key(out_dir: Path, files: list[Path]) -> _InodeKey | None:
     """What makes two reads the same read: the very inodes they would link."""
     try:
         return (str(out_dir), tuple(sorted((f.stat().st_dev, f.stat().st_ino) for f in files)))
@@ -773,13 +776,15 @@ def select_variables(ds: xr.Dataset, variables: str | list[str] | None) -> xr.Da
 _IN_MEMORY_COMBINE_WARN_BYTES = 1 << 30
 
 
-def _close_each(datasets: list) -> None:
+def _close_each(datasets: list[xr.Dataset]) -> None:
     for opened in datasets:
         with contextlib.suppress(Exception):
             opened.close()
 
 
-def _open_grid(xr: ModuleType, files: list[Path], engine: str | None, backend_kwargs: dict | None = None) -> xr.Dataset:
+def _open_grid(
+    xr: ModuleType, files: list[Path], engine: str | None, backend_kwargs: dict[str, Any] | None = None
+) -> xr.Dataset:
     """Open one or many grid files (NetCDF or GRIB2) into a single Dataset.
 
     Multiple files are opened individually and merged with ``combine_by_coords``
@@ -799,7 +804,7 @@ def _open_grid(xr: ModuleType, files: list[Path], engine: str | None, backend_kw
     that xarray/cftime cannot decode — MeteoSwiss climate normals, for example,
     label their time axis "years since 1991-01-01", which is not CF-compliant.
     """
-    kwargs: dict = {"engine": engine, "decode_times": True}
+    kwargs: dict[str, Any] = {"engine": engine, "decode_times": True}
     if backend_kwargs:
         kwargs["backend_kwargs"] = backend_kwargs
     lazy = len(files) > 1 and _dask_available()
@@ -824,7 +829,7 @@ def _open_grid(xr: ModuleType, files: list[Path], engine: str | None, backend_kw
     if len(files) == 1:
         return _open_one(files[0])
     # Open one at a time so any failed open or combine closes the partial set.
-    datasets: list = []
+    datasets: list[xr.Dataset] = []
     try:
         for source in files:
             datasets.append(_open_one(source))  # noqa: PERF401
@@ -923,7 +928,7 @@ def open_radar(files: list[Path], **_: object) -> xr.Dataset:
 _STACK_TIME_ENCODING = {"units": "seconds since 1970-01-01", "calendar": "proleptic_gregorian", "dtype": "int64"}
 
 
-def _time_keys(ds: xr.Dataset) -> frozenset:
+def _time_keys(ds: xr.Dataset) -> frozenset[int]:
     """The timestamps *ds* carries, as integer nanoseconds.
 
     Normalised to one unit because the two sides of the comparison do not share
@@ -952,7 +957,7 @@ def _source_fingerprint(data: bytes) -> str:
     return hashlib.blake2b(data, digest_size=16).hexdigest()
 
 
-def _cube_times(xr: ModuleType, store: Path) -> frozenset:
+def _cube_times(xr: ModuleType, store: Path) -> frozenset[int]:
     """The timestamps an existing cube already holds, or nothing if it has none.
 
     A store that cannot be opened is treated as holding nothing: the append then
@@ -1193,7 +1198,7 @@ def cube_radar(
         _record_sources(store, {**stored_sources, **recorded})
 
 
-def _revise_in_place(xr: ModuleType, ds: xr.Dataset, store: Path, keys: frozenset) -> None:
+def _revise_in_place(xr: ModuleType, ds: xr.Dataset, store: Path, keys: frozenset[int]) -> None:
     """Overwrite the timesteps *ds* covers, leaving the rest of the cube alone.
 
     A region write rather than an append: the timestamps already exist, so
@@ -1242,7 +1247,7 @@ def cube_grib2(
     # Closed on every exit, the way _open_grid closes its per-file opens: a cube
     # is up to 1000 files, and leaving each one open until garbage collection
     # can run a process out of descriptors before the write is reached.
-    datasets: list = []
+    datasets: list[xr.Dataset] = []
     try:
         with icon.quiet_cfgrib():
             for source in sorted(files):

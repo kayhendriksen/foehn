@@ -17,6 +17,7 @@ import logging
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from foehn import coherence
 from foehn.assets import Asset, assets_of, collection_assets, latest_run_of, select
@@ -152,7 +153,7 @@ def _skip_except(skip: SkipRule | None, forced: set[str]) -> SkipRule:
 
 
 def _after_cursor(
-    wanted: list[Asset], items: list[dict], cutoff: datetime | None, out_dir: Path, pending: set[str]
+    wanted: list[Asset], items: list[dict[str, Any]], cutoff: datetime | None, out_dir: Path, pending: set[str]
 ) -> list[Asset]:
     """Narrow an incremental run without dropping missing files or pending repairs.
 
@@ -200,7 +201,7 @@ def stac_download(
     write: Writer = stream_to_disk,
     skip: SkipRule | None = None,
     etags: bool = False,
-    list_items: Callable[[str, Fetcher], list[dict]] | None = None,
+    list_items: Callable[[str, Fetcher], list[dict[str, Any]]] | None = None,
     excludes: str | None = None,
     time_sliced: bool = False,
     latest_run: bool = False,

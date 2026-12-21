@@ -18,6 +18,7 @@ import re
 import warnings
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from foehn import coherence
 from foehn.assets import Asset, assets_of, other_extensions
@@ -87,7 +88,7 @@ def _run_datetime_filter(match: str | None) -> str | None:
     return _stac_instant(run + timedelta(hours=int(found.group(2))))
 
 
-def _temporal_extent(collection: dict) -> tuple[datetime, datetime] | None:
+def _temporal_extent(collection: dict[str, Any]) -> tuple[datetime, datetime] | None:
     """The collection's published ``[start, end]``, or None if it states none."""
     try:
         start, end = collection["extent"]["temporal"]["interval"][0]
@@ -100,7 +101,7 @@ def _temporal_extent(collection: dict) -> tuple[datetime, datetime] | None:
     return bounds if bounds[0] <= bounds[1] else None
 
 
-def _list_by_window(collection_id: str, fetcher: Fetcher, *, cache: bool = True) -> list[dict] | None:
+def _list_by_window(collection_id: str, fetcher: Fetcher, *, cache: bool = True) -> list[dict[str, Any]] | None:
     """Every item of a forecast collection, listed in parallel time windows.
 
     None when the collection's extent is unknown or implausibly wide, so the
@@ -121,14 +122,14 @@ def _list_by_window(collection_id: str, fetcher: Fetcher, *, cache: bool = True)
     if len(windows) > _MAX_LISTING_WINDOWS:
         return None
 
-    def _window(window: str) -> list[dict]:
+    def _window(window: str) -> list[dict[str, Any]]:
         return fetcher.items(collection_id, cache=cache, datetime_filter=window)
 
     with worker_pool(min(_LISTING_WORKERS, len(windows))) as pool:
         pages = list(pool.map(_window, windows))
 
     seen: set[object] = set()
-    items: list[dict] = []
+    items: list[dict[str, Any]] = []
     for page in pages:
         for item in page:
             key = item.get("id") or tuple(sorted(a.get("href", "") for a in item.get("assets", {}).values()))
@@ -138,7 +139,7 @@ def _list_by_window(collection_id: str, fetcher: Fetcher, *, cache: bool = True)
     return items
 
 
-def list_forecast(collection_id: str, fetcher: Fetcher, *, cache: bool = True) -> list[dict]:
+def list_forecast(collection_id: str, fetcher: Fetcher, *, cache: bool = True) -> list[dict[str, Any]]:
     """A forecast collection's full listing: by window when possible, else in one walk.
 
     Also the download path's listing for these collections, which passes
@@ -223,7 +224,9 @@ def _raise_if_too_many(dataset: str, match: str | None, names: list[str], max_fi
     )
 
 
-def _grid_assets(items: list[dict], suffixes: tuple[str, ...], match: str | None) -> tuple[list[Asset], set[str]]:
+def _grid_assets(
+    items: list[dict[str, Any]], suffixes: tuple[str, ...], match: str | None
+) -> tuple[list[Asset], set[str]]:
     """Pick the grid assets out of a STAC listing.
 
     Returns the matching assets plus the other extensions seen, which feed the

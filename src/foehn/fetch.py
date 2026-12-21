@@ -20,7 +20,7 @@ from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 from urllib.parse import quote, urljoin
 
 import requests
@@ -124,7 +124,7 @@ class Fetcher(Protocol):
         cache: bool = False,
         datetime_filter: str | None = None,
         max_items: int | None = None,
-    ) -> list[dict]:
+    ) -> list[dict[str, Any]]:
         """Return STAC items in a collection, following pagination.
 
         ``cache`` permits serving a recent listing instead of re-walking; how
@@ -134,7 +134,7 @@ class Fetcher(Protocol):
         """
         ...
 
-    def collection(self, collection_id: str, *, timeout: int = 30) -> dict:
+    def collection(self, collection_id: str, *, timeout: int = 30) -> dict[str, Any]:
         """Return a STAC collection's own metadata (title, description, assets)."""
         ...
 
@@ -199,7 +199,7 @@ class HttpFetcher:
         # filter too: a run-narrowed listing is not a substitute for the full one.
         # Kept in storage order, so the front is always the oldest entry. Locked:
         # the windowed forecast walk lists from sixteen threads at once.
-        self._listing_cache: dict[tuple[str, str | None], tuple[float, float, list[dict]]] = {}
+        self._listing_cache: dict[tuple[str, str | None], tuple[float, float, list[dict[str, Any]]]] = {}
         self._cache_lock = threading.Lock()
 
     # --- session management -------------------------------------------------
@@ -269,7 +269,7 @@ class HttpFetcher:
         cache: bool = False,
         datetime_filter: str | None = None,
         max_items: int | None = None,
-    ) -> list[dict]:
+    ) -> list[dict[str, Any]]:
         """Paginate through a collection's items.
 
         ``cache`` is for the gridded read path, which lists a collection on every
@@ -297,7 +297,7 @@ class HttpFetcher:
             if hit is not None and time.monotonic() - hit[0] < hit[1]:
                 return hit[2]
 
-        collected: list[dict] = []
+        collected: list[dict[str, Any]] = []
         first_page = validate_stac_url(f"{STAC_API_BASE}/collections/{collection_id}/items?limit=100")
         if datetime_filter:
             first_page += f"&datetime={quote(datetime_filter, safe='')}"
@@ -324,7 +324,7 @@ class HttpFetcher:
             self._store_listing(key, time.monotonic(), ttl, collected)
         return collected
 
-    def _store_listing(self, key: tuple[str, str | None], now: float, ttl: float, items: list[dict]) -> None:
+    def _store_listing(self, key: tuple[str, str | None], now: float, ttl: float, items: list[dict[str, Any]]) -> None:
         """Cache *items*, dropping what has expired and, past the cap, the oldest.
 
         Expired entries used to stay until their own key was fetched again. The
@@ -342,7 +342,7 @@ class HttpFetcher:
             while len(cache) > _LISTING_CACHE_MAX_ENTRIES:
                 del cache[next(iter(cache))]
 
-    def collection(self, collection_id: str, *, timeout: int = 30) -> dict:
+    def collection(self, collection_id: str, *, timeout: int = 30) -> dict[str, Any]:
         url = validate_stac_url(f"{STAC_API_BASE}/collections/{collection_id}")
         with _as_fetch_error(url):
             resp = self._session().get(url, timeout=timeout)

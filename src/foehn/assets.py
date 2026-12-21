@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Any
 
 from foehn._urls import asset_filename, is_plain_filename
 from foehn.collections import (
@@ -54,7 +55,7 @@ class Asset:
     forecast_run: str | None
 
     @classmethod
-    def from_stac(cls, key: str, asset: dict, *, item_id: str = "", item_updated: str = "") -> Asset:
+    def from_stac(cls, key: str, asset: dict[str, Any], *, item_id: str = "", item_updated: str = "") -> Asset:
         href = asset.get("href", "")
         name = asset_filename(href)
         return cls(
@@ -77,7 +78,7 @@ class Asset:
 
 
 def assets_of(
-    items: Iterable[dict],
+    items: Iterable[dict[str, Any]],
     *,
     suffixes: tuple[str, ...] | None = None,
     contains: str | None = None,
@@ -114,7 +115,7 @@ def assets_of(
 
 
 def collection_assets(
-    collection: dict,
+    collection: dict[str, Any],
     *,
     suffixes: tuple[str, ...] | None = None,
     contains: str | None = None,
@@ -178,7 +179,7 @@ def hrefs(assets: Iterable[Asset]) -> list[str]:
     return [a.href for a in assets]
 
 
-def other_extensions(items: Iterable[dict]) -> set[str]:
+def other_extensions(items: Iterable[dict[str, Any]]) -> set[str]:
     """Extensions present in *items* — for telling a caller what a collection does hold."""
     return {ext for a in assets_of(items) if (ext := a.extension)}
 

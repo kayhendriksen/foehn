@@ -26,7 +26,7 @@ import zipfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Protocol
+from typing import Any, Protocol
 
 import polars as pl
 
@@ -174,7 +174,7 @@ def _lower_set(value: str | list[str] | None) -> frozenset[str] | None:
     return frozenset(v.strip().lower() for v in ([value] if isinstance(value, str) else value))
 
 
-def _as_tuple(value: str | int | Iterable[str] | Iterable[int] | None) -> tuple | None:
+def _as_tuple(value: str | int | Iterable[str] | Iterable[int] | None) -> tuple[Any, ...] | None:
     if value is None:
         return None
     if isinstance(value, (str, int)):
@@ -386,7 +386,7 @@ def _refuse_unknown_stations(dataset: str, wanted: frozenset[str] | None, availa
         raise ValueError(f"No such station in {dataset!r}: station={unknown}. {hint}")
 
 
-def _items_for_stations(dataset: str, filters: Filters, fetcher: Fetcher) -> list[dict]:
+def _items_for_stations(dataset: str, filters: Filters, fetcher: Fetcher) -> list[dict[str, Any]]:
     """The Collection's items, one per station, narrowed to the requested ones."""
     items = fetcher.items(COLLECTIONS[dataset])
     if filters.stations is None:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import polars as pl
 
@@ -56,7 +56,7 @@ __all__ = [
 ]
 
 
-def list_datasets() -> list[dict]:
+def list_datasets() -> list[dict[str, Any]]:
     """Return metadata about all available datasets.
 
     Each dict has keys: ``dataset``, ``collection_id``, ``category``, ``subcategory``,
