@@ -225,7 +225,7 @@ many timesteps the match spans.
 
 `foehn.to_zarr()` materialises a dataset to a Zarr store under
 `<data_dir>/zarr/`. Filtered names contain a readable fragment and a 32-character
-digest of the exact `match`. Delimiters and case remain significant: `tas` and
+digest of the exact `match` and `variables`. Delimiters and case remain significant: `tas` and
 `_tas_` select different sets of climate-scenario variables and receive different
 stores. The readable fragment is capped at 64 characters to keep filenames short.
 `<digest>` below stands for the digest; use the returned Path to open the store:

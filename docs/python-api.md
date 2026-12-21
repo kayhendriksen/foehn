@@ -27,7 +27,7 @@ foehn.list_datasets()
 df = foehn.load("smn", station="BER", frequency="d")
 
 # Multiple stations and frequencies
-df = foehn.load("smn", station=["BER", "ZUR"], frequency=["d", "h"])
+df = foehn.load("smn", station=["BER", "SMA"], frequency=["d", "h"])
 
 # Include historical data alongside recent
 df = foehn.load("smn", station="BER", frequency="d", time_slice=["historical", "recent"])
@@ -58,14 +58,14 @@ df = foehn.load("smn", station="BER", frequency="d", sort="desc")
 
 | Parameter | Type | Description |
 |---|---|---|
-| `station` | `str` or `list[str]` | Station abbreviation(s) |
+| `station` | `str` or `list[str]` | Station abbreviation(s); an unknown one is an error |
 | `frequency` | `str` or `list[str]` | Time frequency: t, h, d, m, y |
 | `time_slice` | `str` or `list[str]` | Time period: historical, recent, now |
 | `year` | `int` or `list[int]` | Filter by year(s) |
 | `month` | `int` or `list[int]` | Filter by month(s), 1--12 |
 | `date_from` | `str` | Start date inclusive, ISO format |
 | `date_to` | `str` | End date inclusive, ISO format |
-| `columns` | `list[str]` | Only return these columns |
+| `columns` | `str` or `list[str]` | Only return these column(s) |
 | `drop_null` | `str` | Drop rows where this column is null |
 | `sort` | `str` | Sort by timestamp: "asc" or "desc" |
 | `limit` | `int` | Maximum rows; zero returns an empty frame, negative values are invalid |

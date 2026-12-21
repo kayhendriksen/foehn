@@ -117,8 +117,9 @@ def _require_dask() -> None:
 
     Named here with the other three so every optional-import message foehn can
     raise sits in one place. Private, unlike them: nothing in ``KINDS`` carries
-    it — rechunking is a caller's request, not a property of a kind — so it is
-    checked inside :func:`write_zarr`, where the rechunk happens.
+    it — rechunking is a caller's request, not a property of a kind — so
+    :meth:`GridReader.write_store` checks it before anything is fetched, and
+    :func:`_write_zarr` where the rechunk happens.
     """
     if not _dask_available():
         raise ImportError(
@@ -569,6 +570,11 @@ class GridReader:
         """Write a Zarr store behind the Grid reader seam."""
         if stack and rechunk:
             raise ValueError("rechunk= is not supported with stack= (the cube is written separately).")
+        # Asked before anything is fetched: the source can be hundreds of MB.
+        _check_mode(mode)
+        if rechunk:
+            self.require()
+            _require_dask()
 
         if stack and self.cube is not None:
             if match is None:
@@ -936,6 +942,11 @@ _ZARR_MODES = ("w", "w-", "a", "a-", "r+")
 ZarrMode = Literal["w", "w-", "a", "a-", "r+"]
 
 
+def _check_mode(mode: str) -> None:
+    if mode not in _ZARR_MODES:
+        raise ValueError(f"mode={mode!r} is not a Zarr write mode. Use one of: {', '.join(_ZARR_MODES)}.")
+
+
 def _source_fingerprint(data: bytes) -> str:
     """Identify the exact source bytes, including the composite's observation time."""
     return hashlib.blake2b(data, digest_size=16).hexdigest()
@@ -1110,8 +1121,7 @@ def cube_radar(
     """
     xr = _require_xarray()
 
-    if mode not in _ZARR_MODES:
-        raise ValueError(f"mode={mode!r} is not a Zarr write mode. Use one of: {', '.join(_ZARR_MODES)}.")
+    _check_mode(mode)
 
     # "w" and "w-" build a store from nothing; everything else extends one, and
     # so has to reckon with what is already there. The caller's mode is passed

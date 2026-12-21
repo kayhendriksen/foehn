@@ -9,13 +9,14 @@ bookkeeping, and destination collisions.
 from __future__ import annotations
 
 import os
+import threading
 import time
 
 import pytest
 
 from foehn.assets import Asset
 from foehn.fetch import FetchError
-from foehn.transfer import DownloadResult, already_current, csv_to_disk, fetch_all, stream_to_disk
+from foehn.transfer import DownloadResult, WriteResult, already_current, csv_to_disk, fetch_all, stream_to_disk
 from tests.fakes import InMemoryFetcher
 
 
@@ -402,8 +403,6 @@ def test_asset_filenames_do_not_publish_url_fragments(tmp_path):
 
 def test_an_interrupt_stops_the_batch_instead_of_finishing_it(tmp_path):
     """A KeyboardInterrupt is not an asset failure to count: the queued assets are dropped."""
-    from foehn.transfer import WriteResult
-
     written = []
 
     def write(_fetcher, item, _path, _etag):
@@ -421,3 +420,24 @@ def test_an_interrupt_stops_the_batch_instead_of_finishing_it(tmp_path):
         fetch_all(assets, tmp_path, fetcher=InMemoryFetcher(), workers=1, write=write)
 
     assert len(written) < 10
+
+
+def test_an_interrupted_batch_records_every_transfer_that_finished(tmp_path):
+    """Including one still running when the interrupt arrived: the pool waits for it."""
+    running = threading.Event()
+
+    def write(_fetcher, item, path, _etag):
+        if item.name == "interrupt.csv":
+            assert running.wait(5)
+            raise KeyboardInterrupt
+        running.set()
+        time.sleep(0.1)
+        path.write_text("x")
+        return WriteResult(downloaded=True, etag="fresh")
+
+    slow, interrupt = asset("slow.csv"), asset("interrupt.csv")
+    etags = {interrupt.href: "old"}
+    with pytest.raises(KeyboardInterrupt):
+        fetch_all([slow, interrupt], tmp_path, fetcher=InMemoryFetcher(), workers=2, write=write, etags=etags)
+
+    assert etags == {slow.href: "fresh", interrupt.href: "old"}

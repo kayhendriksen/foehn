@@ -9,7 +9,7 @@ skip, a ``since`` filter, first-page-only listing.
 import pytest
 from conftest import make_zip
 
-from foehn import registry
+from foehn import coherence, registry
 from foehn.downloads import download_indoor_zip, download_metadata, download_normals_zip
 from foehn.fetch import FetchError
 from foehn.state import load_etags, save_etags
@@ -1252,3 +1252,63 @@ download_normals_zip('climate_normals', workspace, force=True, fetcher=fetcher)
 
     assert (target / "sample.txt").read_text() == "previous complete data"
     assert not backup.exists()
+
+
+# --- an interrupted download ---
+
+
+def _interruptible(count=6):
+    """A listing of *count* CSVs, each with an ETag, whose last one can be interrupted."""
+    urls = [f"https://data.geo.admin.ch/ogd-smn_s{i:02}_d_recent.csv" for i in range(count)]
+    fake = _fake([_stac_item(url) for url in urls])
+    for url in urls:
+        fake.etags[url] = f"etag-{url}"
+    return fake, urls
+
+
+def test_an_interrupted_download_resumes_where_it_stopped(tmp_path):
+    """ETags were saved only at the end, so the rerun fetched every finished file again."""
+    workspace = Workspace(tmp_path)
+    fake, urls = _interruptible()
+    fake.fail(urls[-1], KeyboardInterrupt())
+
+    with pytest.raises(KeyboardInterrupt):
+        registry.download("smn", workspace, workers=1, fetcher=fake)
+
+    assert set(load_etags(workspace)) == set(urls[:-1])
+
+    fake.errors.clear()
+    result = registry.download("smn", workspace, workers=1, fetcher=fake)
+    assert (result.downloaded, result.skipped) == (1, len(urls) - 1)
+
+
+def test_an_interrupted_forced_refresh_repeats_only_what_it_did_not_reach(tmp_path):
+    """A forced file is marked for repair until it is replaced, so finishing one must clear it."""
+    workspace = Workspace(tmp_path)
+    fake, urls = _interruptible()
+    registry.download("smn", workspace, workers=1, fetcher=fake)
+    fake.fail(urls[-1], KeyboardInterrupt())
+
+    with pytest.raises(KeyboardInterrupt):
+        registry.download("smn", workspace, workers=1, force=True, fetcher=fake)
+
+    assert set(load_etags(workspace)) == set(urls[:-1])
+    assert coherence.read_pending(workspace.bronze("smn")) == {urls[-1].rsplit("/", 1)[-1]}
+
+    fake.errors.clear()
+    result = registry.download("smn", workspace, workers=1, fetcher=fake)
+    assert result.filenames == [urls[-1].rsplit("/", 1)[-1]]
+    assert coherence.read_pending(workspace.bronze("smn")) == set()
+
+
+def test_an_interrupted_metadata_pass_keeps_the_etags_it_earned(tmp_path):
+    workspace = Workspace(tmp_path)
+    first, last = (f"https://data.geo.admin.ch/ogd-smn_meta_{name}.csv" for name in ("parameters", "stations"))
+    fake = _fake([], collection={"assets": {"p": {"href": first}, "s": {"href": last}}})
+    fake.etags[first] = "etag-1"
+    fake.fail(last, KeyboardInterrupt())
+
+    with pytest.raises(KeyboardInterrupt):
+        registry.download("smn", workspace, workers=1, fetcher=fake)
+
+    assert load_etags(workspace) == {first: "etag-1"}

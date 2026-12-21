@@ -432,6 +432,13 @@ def test_load_forecast_local_unknown_station_names_the_lookup(fetcher):
         load("forecast_local", station="XYZ")
 
 
+def test_load_forecast_local_refuses_an_unknown_point_beside_a_known_one(fetcher):
+    _forecast_run(fetcher, {"tre200h0": _param_csv("tre200h0", [(7, 1, 12)])})
+
+    with pytest.raises(ValueError, match=r"No forecast points match station=\['xyz'\]"):
+        load("forecast_local", station=["BER", "3011", "XYZ"])
+
+
 def test_load_forecast_local_station_needs_the_point_table(fetcher):
     """A collection without its point table can name no point, so the filter says so."""
     _forecast_run(fetcher, {"tre200h0": _param_csv("tre200h0", [(7, 1, 12)])})
