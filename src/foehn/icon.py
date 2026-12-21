@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 # workspace, so keying on the dataset alone hands a second workspace the first
 # one's coordinates. Stored beside the identity of the file they were parsed
 # from — path, size, mtime — which is what says whether they still apply.
-_COORDS_CACHE: dict[tuple[str, str], tuple[tuple[str, int, int], tuple]] = {}
+_COORDS_CACHE: dict[tuple[str, str], tuple[tuple[str, int, int], tuple[np.ndarray, np.ndarray]]] = {}
 
 
 def constants_file(dataset: str, workspace: Workspace, *, fetcher: Fetcher) -> Path | None:

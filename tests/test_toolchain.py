@@ -177,6 +177,23 @@ def test_ty_is_pinned_exactly():
     assert ty.startswith("ty=="), f"expected an exact pin, got {ty!r}"
 
 
+@pytest.mark.parametrize(
+    ("manifest", "owner"),
+    [("pyproject.toml", "uv"), ("uv.lock", "uv"), (REQUIREMENTS.name, "pip"), (PUBLISH.name, "pip")],
+)
+def test_dependabot_python_manifests_have_one_owner(manifest, owner):
+    """A pip update to pyproject.toml leaves uv.lock stale and breaks locked CI installs."""
+    yaml = pytest.importorskip("ruamel.yaml", reason="strict YAML parser not installed")
+    config = yaml.YAML(typ="safe").load(ROOT / ".github" / "dependabot.yml")
+    owners = [
+        update["package-ecosystem"]
+        for update in config["updates"]
+        if update["package-ecosystem"] in {"pip", "uv"} and update["directory"] == "/"
+        if not any(Path(manifest).match(pattern) for pattern in update.get("exclude-paths", []))
+    ]
+    assert owners == [owner]
+
+
 def test_workflow_yaml_structure_survives_edits():
     """Regression: removing entries from ci.yml's `env:` once took the key with
     them, reparenting the rest under `concurrency:`. That is valid YAML and

@@ -380,9 +380,9 @@ _Avoid_: query, params, options
 - The Zarr store's name — `<dataset>` unfiltered, `<dataset>__<match>` otherwise —
   was derived in `api` and handed to `Workspace.zarr()` as a finished string, so
   that method documented the encoding as its caller's job. The one path foehn
-  spelled out above the seam. Resolved: `Workspace.zarr(dataset, match)` takes
-  the two facts the name is made of, and the **Workspace** owns this rule like
-  every other one about the layout.
+  spelled out above the seam. Resolved: `Workspace.zarr(dataset, match,
+  variables)` takes the facts the name is made of, and the **Workspace** owns
+  this rule like every other one about the layout.
 - `registry.write_zarr` routed to the right writer and then performed the write
   itself: move the non-CF time units aside, check for dask, rechunk, call
   `grids.write_zarr`. So the routing table knew the recipe, three names existed

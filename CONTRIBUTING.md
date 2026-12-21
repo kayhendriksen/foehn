@@ -64,7 +64,7 @@ fails without it.
 uv run pre-commit run --all-files   # everything CI's lint and typecheck jobs run
 uv run ruff check --fix          # lint
 uv run ruff format               # format
-uv run ty check src/             # type check
+uv run ty check src/ scripts/    # type check
 ```
 
 foehn ships `py.typed`, so its annotations are a published interface: every

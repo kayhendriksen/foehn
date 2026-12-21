@@ -2,15 +2,8 @@
 
 One module owns the layout — **Bronze**, Parquet, Zarr and the two state files —
 and one rule resolves its root: the caller's argument, else ``$FOEHN_DATA_DIR``,
-else ``./data/meteoswiss``.
-
-Before this, ``Path.cwd() / "data" / "meteoswiss"`` was written at seven call
-sites and only one of them — the CLI — read the environment variable, so the
-same environment sent ``foehn download`` and ``foehn.download()`` to different
-directories. ``data_dir / "bronze"`` was written at more sites still, and the
-ETag store was placed at whatever ``output_dir.parent`` a caller happened to
-pass: give the download path an arbitrary output directory and its state landed
-a level above that, rather than in the workspace it belonged to.
+else ``./data/meteoswiss``. One rule, so the same environment sends ``foehn
+download`` and ``foehn.download()`` to the same directory.
 
 Sits below everything and imports nothing of foehn's. The public functions keep
 taking ``data_dir=`` and build one of these; everything inside foehn takes the
@@ -21,6 +14,7 @@ another path.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import sys
@@ -51,13 +45,19 @@ def user_cache_root() -> Path:
     return (Path(base) if base else Path.home() / ".cache") / "foehn"
 
 
-def _slug(match: str) -> str:
+def _slug(match: str | None, variables: tuple[str, ...] | None = None) -> str:
     """A readable fragment plus the exact filter's identity, safe on every filesystem."""
-    readable = re.sub(r"[^0-9A-Za-z]+", "_", match).strip("_")[:64] or "match"
+    if variables is None:
+        readable, identity, domain = match or "", match or "", b""
+    else:
+        readable = "_".join([match or "", *variables])
+        # A domain of its own, so no ``match`` can name the same store.
+        identity, domain = json.dumps([match, variables]), b"variables"
+    readable = re.sub(r"[^0-9A-Za-z]+", "_", readable).strip("_")[:64] or "match"
     # Delimiters matter to substring matching: ``tas`` also selects tasmax,
     # whereas ``_tas_`` does not. A digest preserves that distinction, including
     # case on case-insensitive filesystems, without allowing path separators.
-    digest = hashlib.blake2b(match.encode("utf-8"), digest_size=16).hexdigest()
+    digest = hashlib.blake2b(identity.encode("utf-8"), digest_size=16, person=domain).hexdigest()
     return f"{readable}__{digest}"
 
 
@@ -103,16 +103,19 @@ class Workspace:
         base = self.root / "parquet"
         return base if dataset is None else base / dataset
 
-    def zarr(self, dataset: str, match: str | None = None) -> Path:
-        """The store path for *dataset*, narrowed by *match* where there is one.
+    def zarr(self, dataset: str, match: str | None = None, variables: str | list[str] | None = None) -> Path:
+        """The store path for *dataset*, narrowed by *match* and *variables* where given.
 
-        The name encodes the match so two filtered slices of one collection do
-        not overwrite each other. Deriving it was ``api``'s — the one path rule
-        foehn stated above this seam, and the reason this method used to ask its
-        caller for a name that "already encodes any ``match`` filter" rather
-        than for the two facts the name is made of.
+        The name encodes both so two filtered slices of one collection do not
+        overwrite each other. The order and repetition of *variables* do not
+        change what is stored, so they do not change the name. Takes the facts
+        the name is made of rather than a finished name: how they are spelled is
+        this module's rule.
         """
-        name = dataset if match is None else f"{dataset}__{_slug(match)}"
+        name = dataset
+        if match is not None or variables is not None:
+            names = {variables} if isinstance(variables, str) else variables
+            name = f"{dataset}__{_slug(match, None if names is None else tuple(sorted(set(names))))}"
         return self.root / "zarr" / f"{name}.zarr"
 
     @property

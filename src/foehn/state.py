@@ -1,20 +1,19 @@
 """What foehn remembers between runs: the ETag store and the incremental cursors.
 
 Two small JSON files whose *location* is the :class:`~foehn.workspace.Workspace`'s
-and whose *contents* are the download path's. They lived in the download module,
-which is why its docstring described two of the four things it held.
+and whose *contents* are the download path's.
 
 Both reads are total: a corrupt or unreadable file is reported and treated as
 absent, because a lost cursor costs one redundant download and a raised
 exception costs the whole run.
 
 The cursor is *scoped*: one instant per Dataset and Time slice, under keys like
-``smn/recent`` in ``_last_run.json``. A single Workspace-wide instant used to
-gate every Dataset, so downloading ``smn`` and then ``pollen`` filtered pollen's
-listing against smn's run and skipped Items that had never been fetched; adding
-``--historical`` skipped the historical Assets the same way. The pre-scoping
-``timestamp`` key is still read and written by :func:`load_last_run` and
-:func:`save_last_run` for compatibility, and gates nothing.
+``smn/recent`` in ``_last_run.json``. With a single Workspace-wide instant,
+downloading ``smn`` and then ``pollen`` would filter pollen's listing against
+smn's run and skip Items that had never been fetched; adding ``--historical``
+would skip the historical Assets the same way. The pre-scoping ``timestamp`` key
+is still read and written by :func:`load_last_run` and :func:`save_last_run` for
+compatibility, and gates nothing.
 """
 
 from __future__ import annotations

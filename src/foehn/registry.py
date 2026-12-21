@@ -1,15 +1,14 @@
 """What each :class:`~foehn.collections.DatasetKind` can do, and who does it.
 
-One table replacing the routing ladders that used to sit in ``api``, ``cli`` and
-the Databricks ingest script, each re-deriving from a different set of dataset
-keys. Callers ask the registry instead of testing membership.
+One table. Callers ask the registry instead of testing membership in a set of
+dataset keys.
 
 Layering: ``collections`` (dataset facts) → ``downloads``/``convert``/``readers``/
 ``gridfiles``/``grids`` (adapters) → this module → ``api``/``cli``/``mcp_server``. All four
 pipeline stages route through the table: the load readers live in
 ``foehn.readers`` and the grid readers in ``foehn.grids``, both below this
 module, so ``load`` and ``grid`` can sit in :class:`KindSpec` beside ``download``
-and ``convert`` rather than as if-ladders in ``api`` and ``grids``.
+and ``convert``.
 """
 
 from __future__ import annotations
@@ -82,12 +81,10 @@ class DownloadAdapter(Protocol):
     """The one call shape every download adapter has.
 
     Every adapter takes the same arguments and ignores what its kind does not
-    use, so callers never have to know which ones apply. The alternative — a
-    per-kind call shape — is the ladder we are removing.
+    use, so callers never have to know which ones apply.
 
     Spelled as a Protocol rather than ``Callable[..., DownloadResult]``: with
-    ``...`` neither the adapters nor the call site were checked at all, so the
-    "everyone takes everything" convention was documented but not enforced.
+    ``...`` neither the adapters nor the call site would be checked at all.
     """
 
     def __call__(
@@ -146,8 +143,8 @@ _download_netcdf = stac_download(
 #
 # A forecast download is the control member of the newest complete run: the
 # newest run outright is published lead by lead over more than an hour. The
-# listing is oldest first, so the first page this used to stop at was the
-# oldest run at lead 0 — files about to expire. The whole run is ~85 GB for
+# listing is oldest first, so its first page is the oldest run at lead 0 —
+# files about to expire. The whole run is ~85 GB for
 # ICON-CH1 and ~145 GB for ICON-CH2, almost all of it ensemble members; the
 # control member is a tenth to a twentieth of that, and KENDA ships nothing else.
 _download_grib2 = stac_download(
@@ -341,8 +338,8 @@ def spec(dataset: str) -> KindSpec:
 def _check_time_slices(time_slices: list[str] | tuple[str, ...]) -> None:
     """Refuse a time-slice token outside the vocabulary, as load() and download() both must.
 
-    Unchecked, a mistyped slice selected nothing and the unsliced files alone
-    came back as if that had been the answer.
+    Unchecked, a mistyped slice selects nothing and the unsliced files alone
+    come back as if that were the answer.
     """
     if unknown := sorted(set(time_slices) - TIME_SLICES):
         raise ValueError(f"Invalid time_slice {unknown}. Valid options: {', '.join(sorted(TIME_SLICES))}.")
@@ -360,9 +357,7 @@ def download(
 ) -> DownloadResult:
     """Download *dataset* by whichever path its kind uses.
 
-    ``time_slice`` takes one token or a list, as ``load()`` does. A bare string
-    used to be iterated character by character, so ``"historical"`` matched no
-    slice at all and only the unsliced files were fetched.
+    ``time_slice`` takes one token or a list, as ``load()`` does.
     """
     kind_spec = spec(dataset)
     time_slices = [time_slice] if isinstance(time_slice, str) else list(time_slice or [])
@@ -383,8 +378,7 @@ def unreadable_message(dataset: str) -> str:
     """Why *dataset* has no DataFrame, in terms of what the caller should do instead.
 
     Two reasons, not one: a grid dataset has ``open_dataset``, while the
-    direct-ZIP kind has a Parquet path and no in-memory reader at all. Saying
-    "binary/grid" for both was accurate until the second reason existed.
+    direct-ZIP kind has a Parquet path and no in-memory reader at all.
     """
     kind_spec = spec(dataset)
     if kind_spec.is_grid:
@@ -400,8 +394,7 @@ def validate_load(dataset: str, filters: Filters) -> Reader:
     """Refuse a query this dataset cannot answer, and return the reader for it.
 
     Kind capabilities belong on this side of the seam, alongside generic query
-    validation and the shared token vocabulary — ``api.load`` used to carry all
-    of them between its docstring and its single call. The messages name public
+    validation and the shared token vocabulary. The messages name public
     keywords because that is what the caller typed; the registry already speaks
     that vocabulary in :func:`unreadable_message` and :func:`open_grid`.
     """
@@ -414,8 +407,7 @@ def validate_load(dataset: str, filters: Filters) -> Reader:
         raise ValueError(f"Dataset {dataset!r} does not support frequency filtering.")
     # Reject a token outside the vocabulary rather than quietly matching no
     # assets and reporting "no CSV files found" — a mistyped frequency is a
-    # caller error, and the MCP layer used to catch it with its own copy of
-    # these two sets.
+    # caller error.
     if filters.granularities and (unknown := sorted(filters.granularities - GRANULARITIES)):
         raise ValueError(f"Invalid frequency {unknown}. Valid options: {', '.join(sorted(GRANULARITIES))}.")
     _check_time_slices(filters.time_slices)
@@ -494,9 +486,9 @@ def write_zarr(
 
     ``stack`` asks for a cube; whether the kind *has* a cube builder is the row's
     to say. NetCDF has none and needs none — a multi-file ``match`` combines on
-    read — so it falls through to the single write rather than raising, and
-    ``api.to_zarr`` no longer has to know that. Which method, not how: what a
-    Dataset needs doing to it on the way to a store is ``grids.write_zarr``'s.
+    read — so it falls through to the single write rather than raising. Which
+    method, not how: what a Dataset needs doing to it on the way to a store is
+    ``grids.write_zarr``'s.
     """
     _grid_reader(dataset).write_store(
         dataset,
@@ -542,9 +534,8 @@ def grid_datasets() -> list[str]:
 def non_grid_datasets() -> list[str]:
     """Every dataset that is not a grid, in declaration order.
 
-    What "download everything by default" has always meant: skip the large
-    binary collections unless asked for them. The CLI and the Databricks script
-    used ``tabular_datasets()`` for it and then added ``climate_normals`` back by
-    hand, because that dataset converts to Parquet without being loadable.
+    What "download everything by default" means: skip the large binary
+    collections unless asked for them. Wider than :func:`tabular_datasets` by
+    ``climate_normals``, which converts to Parquet without being loadable.
     """
     return [key for key in COLLECTIONS if not KINDS[KIND_OF[key]].is_grid]

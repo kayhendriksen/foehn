@@ -4,19 +4,15 @@
 pool, destination de-duplication, per-asset failure isolation, ETag bookkeeping,
 atomic writes and the counting that produces a :class:`DownloadResult`.
 
-Before this module that loop was written five times — once in each of the four
-download paths in ``client``, and once more in ``grids.ensure_grid_files``. All five
-were the same body; only three things ever varied, and they are the three
-parameters :func:`fetch_all` takes:
+Every download path shares :func:`fetch_all`. Three things vary between them, and
+they are its parameters:
 
 * which assets to skip without asking the network (``skip``),
 * how one asset becomes one file (``write``),
 * whether a failed asset is counted or fatal (``on_error``).
 
-The duplication also showed in the interface: ``DownloadResult.total_assets``
-used to mean something different depending on which of the five produced it, so
-a caller had to know its provenance to read the field. With one producer it has
-one meaning, and ``downloaded + skipped + failed == total_assets`` holds.
+With one producer, ``DownloadResult.total_assets`` has one meaning, and
+``downloaded + skipped + failed == total_assets`` holds.
 """
 
 from __future__ import annotations
@@ -27,7 +23,7 @@ import json
 import logging
 import os
 from collections.abc import Callable, Iterable
-from concurrent.futures import as_completed
+from concurrent.futures import Future, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -66,8 +62,7 @@ class DownloadResult:
         """Combine two results, for callers that run more than one pass.
 
         The standard CSV path downloads collection metadata and item data as two
-        passes and reports them as one; both of its callers used to sum the
-        fields by hand, and only one of them summed all of them.
+        passes and reports them as one.
         """
         return DownloadResult(
             total_assets=self.total_assets + other.total_assets,
@@ -104,9 +99,8 @@ SkipRule = Callable[[Asset, Path], bool]
 def exists(_asset: Asset, filepath: Path) -> bool:
     """A :data:`SkipRule` for static assets: fetch each one once.
 
-    Lives here rather than with either caller: it was defined identically in the
-    download paths and in the gridded read path, which is one rule and two places
-    for it to change.
+    Lives here rather than with either caller: the download paths and the
+    gridded read path share the rule.
     """
     return filepath.exists()
 
@@ -161,7 +155,7 @@ def _date_by_revision(path: Path, asset: Asset) -> None:
     and :func:`already_current` took it for the correction from then on. Dated
     by the ``updated`` that chose it, the correction is newer and gets fetched.
     Best effort: where the filesystem refuses, the file keeps its completion
-    time, which is what every file had before.
+    time.
     """
     revision = _upstream_revision(asset)
     if revision is None:
@@ -204,9 +198,9 @@ _MATERIALIZATION_MARKER = ".foehn-complete.json"
 def _href_digest(href: str) -> str:
     """Identify a source URL without keeping it.
 
-    The marker only ever compares this for equality, and the URL it used to hold
-    verbatim can carry a query token. A digest answers the same question and
-    leaves no credential on disk.
+    The marker only ever compares this for equality, and the URL can carry a
+    query token. A digest answers the same question and leaves no credential on
+    disk.
     """
     return hashlib.sha256(href.encode("utf-8")).hexdigest()
 
@@ -315,6 +309,29 @@ def _dedupe_by_destination(pairs: list[tuple[Asset, Path]]) -> tuple[list[tuple[
     return [(asset, filepath) for filepath, asset in kept.items()], dropped
 
 
+def _record_etag(etags: dict[str, str] | None, asset: Asset, outcome: WriteResult) -> None:
+    if etags is None or not outcome.downloaded:
+        return
+    if outcome.etag:
+        etags[asset.href] = outcome.etag
+    else:
+        # Server returned 200 without an ETag. Keeping the old one would re-send
+        # it as If-None-Match forever, so this asset would re-download every run
+        # and never once be skipped.
+        etags.pop(asset.href, None)
+
+
+def _record_finished(etags: dict[str, str] | None, transfers: dict[Future[WriteResult], Asset]) -> None:
+    """Record what an interrupted batch still finished.
+
+    The pool waits for the transfers already running, so their files are
+    published too, with nobody left in the loop to record them.
+    """
+    for fut, asset in transfers.items():
+        if fut.done() and not fut.cancelled() and fut.exception() is None:
+            _record_etag(etags, asset, fut.result())
+
+
 def fetch_all(
     assets: Iterable[Asset],
     out_dir: Path,
@@ -341,7 +358,8 @@ def fetch_all(
             a "local mtime is newer than the STAC ``updated``" check. Assets it
             rejects are counted as skipped and never touched.
         etags: The ETag store, read when submitting and updated as results
-            arrive. Mutated in place; the caller owns loading and saving it.
+            arrive. Mutated in place; the caller owns loading and saving it. An
+            interrupted batch leaves it holding every transfer that finished.
         on_error: ``"count"`` isolates a failed asset so one transient 404 or
             timeout can't abort the batch (and discard the ETags collected from
             the others). ``"raise"`` re-raises the first failure, for callers
@@ -376,40 +394,39 @@ def fetch_all(
 
     if total:
         logger.info("  %d %s(s) to process", total, label)
-        with worker_pool(min(workers, total)) as pool:
-            # ETags are read here, on the main thread, and written below as
-            # results arrive — also on the main thread. The store is never
-            # touched from a worker.
-            future_to_asset = {
-                pool.submit(write, fetcher, asset, filepath, (etags or {}).get(asset.href)): asset
-                for asset, filepath in queued
-            }
-            for i, fut in enumerate(as_completed(future_to_asset), 1):
-                asset = future_to_asset[fut]
-                try:
-                    outcome = fut.result()
-                except Exception as exc:
-                    if on_error == "raise":
-                        # The pool drops what has not started: a read that is
-                        # already lost must not fetch the rest of its set.
-                        raise
-                    failed += 1
-                    logger.warning("  [%d/%d] FAILED: %s — %s", i, total, safe_url(asset.href), redact_urls(str(exc)))
-                    continue
-                if not outcome.downloaded:
-                    skipped += 1
-                    continue
-                if etags is not None:
-                    if outcome.etag:
-                        etags[asset.href] = outcome.etag
-                    else:
-                        # Server returned 200 without an ETag. Keeping the old one
-                        # would re-send it as If-None-Match forever, so this asset
-                        # would re-download every run and never once be skipped.
-                        etags.pop(asset.href, None)
-                downloaded += 1
-                filenames.append(asset.name)
-                logger.info("  [%d/%d] Downloaded: %s", i, total, asset.name)
+        future_to_asset: dict[Future[WriteResult], Asset] = {}
+        try:
+            with worker_pool(min(workers, total)) as pool:
+                # ETags are read here, on the main thread, and written below as
+                # results arrive — also on the main thread. The store is never
+                # touched from a worker.
+                for asset, filepath in queued:
+                    etag = (etags or {}).get(asset.href)
+                    future_to_asset[pool.submit(write, fetcher, asset, filepath, etag)] = asset
+                for i, fut in enumerate(as_completed(future_to_asset), 1):
+                    asset = future_to_asset[fut]
+                    try:
+                        outcome = fut.result()
+                    except Exception as exc:
+                        if on_error == "raise":
+                            # The pool drops what has not started: a read that is
+                            # already lost must not fetch the rest of its set.
+                            raise
+                        failed += 1
+                        logger.warning(
+                            "  [%d/%d] FAILED: %s — %s", i, total, safe_url(asset.href), redact_urls(str(exc))
+                        )
+                        continue
+                    if not outcome.downloaded:
+                        skipped += 1
+                        continue
+                    _record_etag(etags, asset, outcome)
+                    downloaded += 1
+                    filenames.append(asset.name)
+                    logger.info("  [%d/%d] Downloaded: %s", i, total, asset.name)
+        except BaseException:
+            _record_finished(etags, future_to_asset)
+            raise
 
     if skipped:
         logger.info("  Skipped %d unchanged %s(s)", skipped, label)

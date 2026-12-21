@@ -11,8 +11,7 @@ share with those stages is its shape — the **Fetcher** is passed in, so this i
 reachable in a test without substituting the process-wide default.
 
 The suffixes are MeteoSwiss's; the published names are foehn's. Stating the pair
-once means a fourth ``_meta_*`` file is a row: it used to be three implied rename
-maps in ``api``, an if-ladder in the CLI, and three models in the MCP layer.
+once means another ``_meta_*`` file is a row.
 """
 
 from __future__ import annotations
@@ -50,9 +49,7 @@ class MetadataTable:
     """One collection-level metadata file, and the columns foehn publishes from it.
 
     The suffix is MeteoSwiss's; the renames are foehn's public column names, which
-    is why the table lives here rather than in :mod:`foehn.meteocsv`. Stating it
-    once means a fourth ``_meta_*`` file is a row — it used to be three implied
-    rename maps here, an if-ladder in the CLI, and three models in the MCP layer.
+    is why the table lives here rather than in :mod:`foehn.meteocsv`.
     """
 
     suffix: str
@@ -69,11 +66,10 @@ class MetadataTable:
     def schema_overrides(self) -> dict[str, type[pl.DataType]]:
         """Parse types for the fields whose declaration names exactly one.
 
-        The CSV used to be read with inferred types while the MCP models were
-        built from the declarations, and the two disagreed whenever inference
-        guessed differently: a points table whose first postal code is ``3011``
-        read that column as integers, which the ``Point`` model and the string
-        search both rejected. Unions (``int | float``) are left to inference.
+        The MCP models are built from the same declarations, and inference can
+        disagree with them: a points table whose first postal code is ``3011``
+        infers that column as integers, which the ``Point`` model and the string
+        search both reject. Unions (``int | float``) are left to inference.
         """
         return {
             field.source: _POLARS_TYPES[field.python_type]

@@ -118,9 +118,7 @@ _TIME_GROUPS = {
 # of noise, and every one of them costs the model context.
 _AGGREGATE_DECIMALS = 3
 
-# What every tool docstring below is filled from. ``load_data`` and
-# ``describe_data`` used to name the granularity and time-slice tokens as prose,
-# directly under the comment above saying they would not.
+# What every tool docstring below is filled from.
 _VOCABULARY = {
     "loadable": ", ".join(_LOADABLE_DATASETS),
     "categories": options(CATEGORY_LABELS),
@@ -493,7 +491,7 @@ def load_data(
     Args:
         dataset: Dataset name (e.g. "smn" for SwissMetNet).
             Loadable datasets: $loadable.
-        station: Station abbreviation(s) (e.g. ["BER"] for Bern, or ["BER", "ZUR"]).
+        station: Station abbreviation(s) (e.g. ["BER"] for Bern, or ["BER", "SMA"]).
             Case-insensitive. Use get_stations() to find abbreviations.
             For "forecast_local", a station abbreviation or a postal code
             (e.g. ["3011"]); use get_points() to find them.
@@ -850,7 +848,7 @@ def describe_grid(
 
     # The Dataset is closed before this returns and nothing derived from it
     # survives, so its read snapshot can go with it. Kept until exit, as an
-    # ordinary read's must be, a server that runs for days kept one per call.
+    # ordinary read's must be, a server that runs for days would hold one per call.
     with registry.transient_snapshots():
         ds = foehn.open_dataset(dataset, match=match, variables=variables, data_dir=_grid_data_dir())
         try:
@@ -1135,7 +1133,7 @@ get_inventory("nbcn", parameter=["tre200d0"]) → check data_since for each stat
 get_inventory("smn", station=["BER"])
 
 **Compare multiple stations:**
-load_data("smn", station=["BER", "ZUR", "GVE"], frequency="d")
+load_data("smn", station=["BER", "SMA", "GVE"], frequency="d")
 
 **Mean July temperature per year in Bern:**
 aggregate_data("smn", "tre200d0", group_by=["year"], station="BER",

@@ -21,8 +21,9 @@ dependencies = [
     "polars>=1.34",
     # Imported directly in fetch.py (Retry). It arrives via requests today, but
     # relying on a transitive dep breaks silently if requests ever swaps backends.
-    # Floor is where Retry gained allowed_methods.
-    "urllib3>=1.26",
+    # 1.26 returns a body cut short of its Content-Length as if it were whole, so
+    # a dropped connection was saved as a complete file. 2.0 raises instead.
+    "urllib3>=2",
 ]
 keywords = ["meteoswiss", "weather", "parquet", "delta", "open-data", "switzerland"]
 classifiers = [
@@ -117,7 +118,7 @@ dev = [
     # and uv.lock together, so the upgrade arrives as its own reviewable PR rather
     # than landing on whoever opens the next one. (ruff and zizmor are pinned in
     # .pre-commit-config.yaml, which CI reads — see scripts/tool_version.sh.)
-    "ty==0.0.108",
+    "ty==1.4.0",
     "numpy>=1.24",
     "pydantic>=2.0",
     # Strict YAML parsing for the workflow-structure test: PyYAML silently
@@ -150,6 +151,8 @@ line-length = 120
 target-version = "py311"
 
 [tool.ruff.lint]
+preview = true
+explicit-preview-rules = true # the prefixes below select stable rules only
 select = [
     "E", "F", "I", "W", "UP", "B", "C4", "SIM", "RUF", "A", "PIE", "PERF", "T20",
     "S",    # flake8-bandit — inline security lint (bandit still runs in CI for the deeper pass)
@@ -165,6 +168,14 @@ select = [
     "ARG", "FBT", "FURB", "N", "RET", "SLF",
     # No findings today; each guards a mistake that is cheap to make and easy to miss.
     "ASYNC", "ERA", "EXE", "FA", "FLY", "G", "ICN", "INT", "LOG", "NPY", "PGH", "PYI", "RSE", "SLOT", "TID", "YTT",
+    "INP", "ISC", "T10", "TRY",
+    # Preview rules, each named because explicit-preview-rules is set below.
+    "B901",    # return with a value inside a generator: the value is lost
+    "B909",    # changing a list while looping over it
+    "PLE4703", # the same for a set
+    "PLW1514", # open() or read_text() without encoding= reads as cp1252 on Windows
+    "RUF027",  # "{name}" in a string that was meant to be an f-string
+    "RUF073",  # an f-string with a % format applied to it
 ]
 ignore = [
     "E731",    # lambda assignment — sometimes fine
@@ -182,6 +193,7 @@ ignore = [
     "PLR0915",
     "PLR0913", # public functions are keyword-only and take one argument per filter by design
     "PLR0917",
+    "TRY003",  # long messages in raise: naming what was wrong and what is valid is the point of them
     "PLR2004", # magic values: thresholds read better inline, next to the comment that explains them
 ]
 
@@ -196,15 +208,34 @@ convention = "google"
 "src/foehn/cli.py" = ["T201"]
 "src/foehn/convert.py" = ["T201"]
 "src/foehn/mcp_server.py" = ["T201"]
-"scripts/*" = ["T201", "PERF203"]
+# Each ingest step catches its own failures, a raise in its try included, to report them.
+"scripts/*" = ["T201", "PERF203", "TRY301"]
 # Tests assert freely, build naive datetimes as fixture values, and open() by
 # path is clearer than Path.open() when the path is a plain string literal.
 # They are not part of the typed surface, take fixtures they only need for their
-# side effects, and reach into private helpers on purpose.
-"tests/*" = ["S101", "DTZ001", "PTH123", "ANN", "ARG", "SLF001", "D"]
+# side effects, and reach into private helpers on purpose. pytest puts the
+# directory itself on sys.path, so it is not a package.
+"tests/*" = ["S101", "DTZ001", "PTH123", "ANN", "ARG", "SLF001", "D", "INP001"]
 # Fuzz targets state their properties as asserts: a failed one is the crash the
-# fuzzer reports.
-"fuzz/*" = ["S101"]
+# fuzzer reports. Each is a standalone script ClusterFuzzLite compiles on its
+# own, so the directory is not a package.
+"fuzz/*" = ["S101", "INP001"]
+
+[tool.ty.rules]
+# Off by default in ty. A bare ``dict`` or ``list`` is one of Unknown, which
+# reaches every caller through py.typed and hides mistakes on the way.
+missing-type-argument = "error"
+# No findings today, like the last ruff group above.
+blanket-ignore-comment = "error"
+division-by-zero = "error"
+possibly-missing-import = "error"
+possibly-unresolved-reference = "error"
+unused-ignore-comment = "error"
+
+[tool.ty.analysis]
+# scripts/ingest_delta.py runs on Databricks. Read as Any whether or not the
+# databricks extra is installed, so a local run and CI report the same.
+replace-imports-with-any = ["pyspark.**", "delta.**"]
 
 [tool.coverage.run]
 source = ["foehn"]

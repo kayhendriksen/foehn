@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
-from typing import NoReturn
+from typing import Any, NoReturn
 
 
 class DatasetKind(StrEnum):
@@ -267,7 +267,7 @@ DATASETS: Mapping[str, DatasetSpec] = MappingProxyType(
 )
 
 
-class _ReadOnlyList(list):
+class _ReadOnlyList(list[Any]):
     """A list that refuses mutation but is still a list to ``json`` and ``==``.
 
     The nested frequency and time-slice values. A tuple would be immutable but
@@ -296,29 +296,26 @@ class _ReadOnlyList(list):
     # copy/deepcopy/pickle hand back plain builtins: a caller who copies a view
     # wants something they can work with, and reconstructing this type would go
     # through the very methods that are closed off.
-    def __copy__(self) -> list:
+    def __copy__(self) -> list[Any]:
         return list(self)
 
-    def __deepcopy__(self, memo: dict) -> list:
+    def __deepcopy__(self, memo: dict[int, Any]) -> list[Any]:
         import copy as _copy
 
         return [_copy.deepcopy(item, memo) for item in self]
 
-    def __reduce__(self) -> tuple[type[list], tuple[list]]:
+    def __reduce__(self) -> tuple[type[list[Any]], tuple[list[Any]]]:
         return (list, (list(self),))
 
 
-class _ReadOnlyDict(dict):
+class _ReadOnlyDict(dict[str, Any]):
     """A dict that refuses mutation but is still a dict to ``json`` and ``==``.
 
-    The compatibility views need both halves and ``MappingProxyType`` only gives
-    one. As a proxy they were immutable but not value-compatible:
-    ``json.dumps(COLLECTION_META)`` raised, and comparing a row against the
-    literal a caller wrote at v0.4.0 was quietly False. As plain dicts they were
-    value-compatible but no longer immutable, and one stray
-    ``COLLECTIONS["smn"] = ...`` silently repointed a dataset for the rest of
-    the process. A dict subclass is both: the C JSON encoder and ``==`` see the
-    dict storage, while every mutating method is closed off.
+    The compatibility views need both halves. ``MappingProxyType`` is immutable,
+    but ``json.dumps`` raises on it. A plain dict is mutable, and one stray
+    ``COLLECTIONS["smn"] = ...`` would silently repoint a dataset for the rest
+    of the process. A dict subclass is both: the C JSON encoder and ``==`` see
+    the dict storage, while every mutating method is closed off.
     """
 
     __slots__ = ()
@@ -340,15 +337,15 @@ class _ReadOnlyDict(dict):
     popitem = _read_only
     clear = _read_only
 
-    def __copy__(self) -> dict:
+    def __copy__(self) -> dict[str, Any]:
         return dict(self)
 
-    def __deepcopy__(self, memo: dict) -> dict:
+    def __deepcopy__(self, memo: dict[int, Any]) -> dict[str, Any]:
         import copy as _copy
 
         return {key: _copy.deepcopy(value, memo) for key, value in self.items()}
 
-    def __reduce__(self) -> tuple[type[dict], tuple[dict]]:
+    def __reduce__(self) -> tuple[type[dict[str, Any]], tuple[dict[str, Any]]]:
         return (dict, (dict(self),))
 
 

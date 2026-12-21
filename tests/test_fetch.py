@@ -5,6 +5,7 @@ wraps it. Everything else in the suite crosses the port with an
 ``InMemoryFetcher`` instead.
 """
 
+import http.server
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -620,3 +621,48 @@ def test_a_worker_pool_finishes_everything_when_the_block_completes():
         futures = [pool.submit(lambda i=i: i * 2) for i in range(10)]
 
     assert [f.result() for f in futures] == [i * 2 for i in range(10)]
+
+
+# --- a connection that drops part-way ---
+
+
+@pytest.fixture
+def cut_short(monkeypatch):
+    """A real server that promises 1000 bytes and closes after 400.
+
+    Not a mocked response: whether a short body is noticed is urllib3's
+    behaviour, and 1.26 returned it as if it were whole.
+    """
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            self.wfile.write(b"x" * 400)
+            self.close_connection = True
+
+        def log_message(self, *_args):
+            pass
+
+    # The allowlist refuses anything but MeteoSwiss's own hosts.
+    monkeypatch.setattr("foehn.fetch.validate_download_href", lambda url: url)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_port}/file.h5"
+    server.shutdown()
+    server.server_close()
+    thread.join()
+
+
+def test_a_truncated_stream_is_an_error_and_leaves_no_file(cut_short, tmp_path):
+    with pytest.raises(FetchError):
+        HttpFetcher(retries=0).stream(cut_short, tmp_path / "file.h5")
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_truncated_body_is_an_error(cut_short):
+    with pytest.raises(FetchError):
+        HttpFetcher(retries=0).get(cut_short)

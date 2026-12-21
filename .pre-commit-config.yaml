@@ -9,7 +9,7 @@
 # that one rather than carrying a second rev here to drift from it.
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.6
+    rev: v0.17.7
     hooks:
       - id: ruff-check
         args: [--fix]
@@ -43,16 +43,16 @@ repos:
   # The typecheck CI runs, at the same pin — foehn ships py.typed, so these
   # annotations are a published interface. Nothing ran it before a push, and a
   # dict whose values ty widened to a union reached a branch 69 diagnostics deep.
-  # Checks all of src/ rather than the staged files, exactly as CI does: an
+  # Checks all of src/ and scripts/ rather than the staged files, exactly as CI does: an
   # annotation changed in one module is what breaks the call in another.
   - repo: local
     hooks:
       - id: ty
-        name: ty check src
-        entry: uv run --group dev ty check src/
+        name: ty check src scripts
+        entry: uv run --group dev ty check src/ scripts/
         language: system
         pass_filenames: false
-        files: ^(src/foehn/.*\.py|pyproject\.toml)$
+        files: ^(src/foehn/.*\.py|scripts/.*\.py|pyproject\.toml)$
 
   # Workflow static analysis, same version CI runs.
   - repo: https://github.com/zizmorcore/zizmor-pre-commit

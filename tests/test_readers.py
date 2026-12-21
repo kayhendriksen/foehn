@@ -12,7 +12,7 @@ import pytest
 from conftest import CLIMATE_SCENARIOS_CSV, make_zip
 
 from foehn.fetch import DEFAULT_WORKERS
-from foehn.readers import Filters, apply_time_filters, read_archive, read_preamble
+from foehn.readers import Filters, apply_time_filters, read_archive, read_preamble, read_standard
 from tests.fakes import InMemoryFetcher, stac_item
 
 # --- Normalisation ---
@@ -26,6 +26,19 @@ def test_station_and_frequency_are_lowercased_sets():
 
 def test_a_single_string_becomes_a_one_element_set():
     assert Filters.build(station="BER").stations == frozenset({"ber"})
+
+
+def test_a_padded_station_code_still_names_its_station():
+    """MeteoSwiss pads some codes in its station tables, so ``stations()`` returns "NABZUE "."""
+    assert Filters.build(station=["NABZUE ", "BER"]).stations == frozenset({"nabzue", "ber"})
+
+
+def test_a_single_column_name_is_one_column():
+    """It was read letter by letter, and refused as eight unknown columns."""
+    assert Filters.build(columns="tre200d0").columns == ("tre200d0",)
+    assert Filters.build(columns=["a", "b"]).columns == ("a", "b")
+    assert Filters.build(columns=[]).columns is None
+    assert Filters.build(columns="").columns is None
 
 
 def test_empty_list_means_no_filter_not_match_nothing():
@@ -136,6 +149,15 @@ def test_year_and_month_combine():
     assert len(out) == 1
 
 
+@pytest.mark.parametrize("day", ["2025-08-31", "20250831", "2025-W35-7", "2025W357"])
+def test_every_spelling_of_a_day_covers_the_whole_day(day):
+    """Only the dashed form did; the others stopped at that day's midnight."""
+    df = _frame(["2025-08-30 23:50", "2025-08-31 00:00", "2025-08-31 23:50", "2025-09-01 00:00"])
+
+    assert len(apply_time_filters(df, Filters.build(date_to=day))) == 3
+    assert len(apply_time_filters(df, Filters.build(date_from=day, date_to=day))) == 2
+
+
 # --- What a reader refuses ---
 
 
@@ -211,3 +233,53 @@ def test_archive_reader_names_the_station_when_nothing_matches():
 
     with pytest.raises(ValueError, match=r"station=\['zzz'\]"):
         read_archive("climate_scenarios_indoor", Filters.build(station="ZZZ"), fetcher=fake)
+
+
+def test_standard_reader_refuses_a_station_beside_a_known_one():
+    """Dropped silently, the answer held the known station alone and looked complete."""
+    fake = _fetcher([stac_item("ber", "https://data.geo.admin.ch/x/ogd-smn_ber_d_recent.csv")])
+    fake.any_collection = {"assets": {}}
+
+    with pytest.raises(ValueError, match=r"station=\['zur'\]\. Use foehn\.stations\('smn'\)"):
+        read_standard("smn", Filters.build(station=["BER", "ZUR"]), fetcher=fake)
+
+    assert fake.gets == []
+
+
+def test_a_known_station_without_the_requested_frequency_is_not_unknown():
+    fake = _fetcher(
+        [
+            stac_item("ber", "https://data.geo.admin.ch/x/ogd-smn_ber_d_recent.csv"),
+            stac_item("sma", "https://data.geo.admin.ch/x/ogd-smn_sma_h_recent.csv"),
+        ],
+        body=b"station_abbr;reference_timestamp;tre200d0\nBER;01.01.2026 00:00;1.5\n",
+    )
+    fake.any_collection = {"assets": {}}
+
+    df = read_standard("smn", Filters.build(station=["BER", "SMA"], frequency="d"), fetcher=fake)
+
+    assert df["station_abbr"].to_list() == ["BER"]
+
+
+def test_an_empty_listing_is_not_blamed_on_the_station():
+    fake = _fetcher([])
+    fake.any_collection = {"assets": {}}
+
+    with pytest.raises(ValueError, match="No CSV files found"):
+        read_standard("smn", Filters.build(station="BER"), fetcher=fake)
+
+
+def test_preamble_reader_refuses_a_station_beside_a_known_one():
+    fake = _fetcher([stac_item("abe", "https://data.geo.admin.ch/x/CH2025_ABE_pr_GWL1.5.csv")])
+
+    with pytest.raises(ValueError, match=r"station=\['zzz'\]"):
+        read_preamble("climate_scenarios", Filters.build(station=["ABE", "ZZZ"]), fetcher=fake)
+
+
+def test_archive_reader_refuses_a_station_beside_a_known_one():
+    """The indoor Collection has no station table, so the message lists its stations."""
+    zip_bytes = make_zip({"ABE_2020_RCP26_a.csv": b"time.yy,top\n2020,21.5\n"})
+    fake = _fetcher([stac_item("i", "https://data.geo.admin.ch/x/indoor.zip")], body=zip_bytes)
+
+    with pytest.raises(ValueError, match=r"station=\['zzz'\]\. It has: ABE\."):
+        read_archive("climate_scenarios_indoor", Filters.build(station=["ABE", "ZZZ"]), fetcher=fake)

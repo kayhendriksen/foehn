@@ -132,14 +132,20 @@ def _write_frame(df: pl.DataFrame, output_format: str) -> None:
     sys.stdout.flush()
 
 
-def _save_frame(df: pl.DataFrame, path: Path) -> None:
-    """Write a DataFrame to *path* in the format its suffix names."""
+def _file_format(path: Path) -> str:
+    """The format *path*'s suffix names, or a CliError listing the known ones."""
     file_format = _FILE_FORMATS.get(path.suffix.lower())
     if file_format is None:
         raise CliError(
             f"cannot tell which format to write {str(path)!r} in",
             hint=f"end the path in one of {', '.join(_FILE_FORMATS)}",
         )
+    return file_format
+
+
+def _save_frame(df: pl.DataFrame, path: Path) -> None:
+    """Write a DataFrame to *path* in the format its suffix names."""
+    file_format = _file_format(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if file_format == "parquet":
         df.write_parquet(path, compression="zstd")
@@ -369,10 +375,10 @@ def cmd_download(args: argparse.Namespace) -> None:
                 ).failed
                 ds_failures = 0 if ds_download_failures or args.no_parquet else registry.convert(ds, workspace)
         except Exception as exc:  # noqa: BLE001 - one Dataset's failure is reported, not allowed to stop the rest
-            # A listing that failed after its retries used to end the whole run:
-            # every Dataset after it went undownloaded, and a scheduled ingest
-            # that depends on this command skipped the day. Its cursor is held
-            # back like any other failure, so the next run tries it again.
+            # Ending the run here would leave every Dataset after this one
+            # undownloaded, and a scheduled ingest that depends on this command
+            # would skip the day. Its cursor is held back like any other
+            # failure, so the next run tries it again.
             console.error(f"{ds}: {exc}")
             errored += 1
             held_back.append(ds)
@@ -409,22 +415,46 @@ def cmd_download(args: argparse.Namespace) -> None:
 
 
 def cmd_to_parquet(args: argparse.Namespace) -> None:
+    console = _console(args)
+    datasets = _resolve_datasets(args.datasets)
     workspace = Workspace.resolve(args.data_dir)
 
-    failures = 0
-    for ds in _resolve_datasets(args.datasets):
-        failures += registry.convert(ds, workspace)
+    failed = converted = False
+    empty: list[str] = []
+    for ds in datasets:
+        try:
+            failures = registry.convert(ds, workspace)
+        except Exception as exc:  # noqa: BLE001 - one Dataset's failure is reported, not allowed to stop the rest
+            console.error(f"{ds}: {exc}")
+            failed = True
+            continue
+        if failures:
+            failed = True
+        elif any(workspace.parquet(ds).glob("*.parquet")):
+            converted = True
+        else:
+            empty.append(ds)
 
-    _console(args).status(f"Parquet files saved to: {workspace.parquet()}")
+    # Not a failure: a workspace holds whichever datasets were downloaded into
+    # it. But a dataset asked for by name is worth a word, and so is a run that
+    # found nothing at all.
+    for ds in empty if args.datasets else []:
+        if registry.spec(ds).is_grid:
+            console.warning(f"{ds}: gridded datasets have no Parquet output; use 'foehn to-zarr {ds}'")
+        else:
+            console.warning(f"{ds}: nothing to convert; run 'foehn download {ds}' first")
+    if converted:
+        console.status(f"Parquet files saved to: {workspace.parquet()}")
+    elif not failed and not args.datasets:
+        console.warning("nothing to convert; run 'foehn download' first")
 
-    if failures:
+    if failed:
         sys.exit(EXIT_FAILURE)
 
 
 def cmd_metadata(args: argparse.Namespace) -> None:
     # Which tables exist is api.METADATA_TABLES, and so is what argparse accepts
-    # below — the ladder this replaced also carried an else branch that argparse's
-    # own ``choices`` made unreachable.
+    # below.
     df = metadata(args.dataset, args.table)
 
     if args.output_format != "table":
@@ -437,6 +467,11 @@ def cmd_metadata(args: argparse.Namespace) -> None:
 
 def cmd_load(args: argparse.Namespace) -> None:
     from foehn.api import load
+
+    # The shell leaves ``-o=~/x.csv`` and a quoted ``'~/x.csv'`` alone.
+    output = args.output.expanduser() if args.output is not None else None
+    if output is not None:
+        _file_format(output)  # refused before the download, not after it
 
     # argparse leaves every unset option as None, which is what load() already
     # treats as "no filter" — so the options go straight across.
@@ -456,9 +491,7 @@ def cmd_load(args: argparse.Namespace) -> None:
         workers=args.workers,
     )
 
-    if args.output is not None:
-        # The shell leaves ``-o=~/x.csv`` and a quoted ``'~/x.csv'`` alone.
-        output = args.output.expanduser()
+    if output is not None:
         _save_frame(df, output)
         _console(args).status(f"Wrote {df.height} rows x {df.width} columns to {output}")
     elif args.output_format != "table":
@@ -524,7 +557,7 @@ def cmd_version(args: argparse.Namespace) -> None:
 # --- Logging ------------------------------------------------------------------
 
 
-class _FoehnCliHandler(logging.StreamHandler):
+class _FoehnCliHandler(logging.StreamHandler[TextIO]):
     """Marker subclass so repeat invocations can find and reuse *our* handler.
 
     A plain ``StreamHandler`` would be indistinguishable from one an embedding
@@ -600,7 +633,7 @@ Documentation: {DOCS_URL}"""
 
 
 def _subcommand(
-    subparsers: argparse._SubParsersAction,
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     name: str,
     *,
     help: str,  # noqa: A002 - argparse's own keyword
@@ -651,7 +684,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="load a dataset from the API and print it",
         examples=(
             "  foehn load smn --station BER --frequency d\n"
-            "  foehn load smn --station BER ZUR --frequency h -n 50\n"
+            "  foehn load smn --station BER SMA --frequency h -n 50\n"
             "  foehn load smn --station BER --frequency d --output-format csv > ber.csv\n"
             "  foehn load smn --station BER --frequency d --year 2025 -o ber-2025.parquet"
         ),
@@ -780,10 +813,9 @@ def build_parser() -> argparse.ArgumentParser:
         const="auto",
         choices=["auto", "time"],
         default=None,
-        # The dataset's kind now decides how to cube, so the value carries
-        # nothing --stack on its own does not. It is still accepted because
-        # v0.4.0 documented `--stack time` and `--stack auto`, and turning the
-        # option into a bare flag made every such command line fail outright.
+        # The dataset's kind decides how to cube, so the value carries nothing
+        # --stack on its own does not. It is still accepted because v0.4.0
+        # documented `--stack time` and `--stack auto`.
         help="Combine the matched files into one cube. Takes no value; 'auto' and 'time' are accepted "
         "for compatibility with v0.4 and choose nothing the dataset's kind does not already decide",
     )

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import polars as pl
 
@@ -56,7 +56,7 @@ __all__ = [
 ]
 
 
-def list_datasets() -> list[dict]:
+def list_datasets() -> list[dict[str, Any]]:
     """Return metadata about all available datasets.
 
     Each dict has keys: ``dataset``, ``collection_id``, ``category``, ``subcategory``,
@@ -225,7 +225,7 @@ def load(
     month: int | list[int] | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
-    columns: list[str] | None = None,
+    columns: str | list[str] | None = None,
     drop_null: str | None = None,
     sort: str | None = None,
     limit: int | None = None,
@@ -239,9 +239,10 @@ def load(
 
     Args:
         dataset: Dataset name (e.g. "smn"). Use list_datasets() to see options.
-        station: Station abbreviation(s) to include (e.g. "BER" or ["BER", "ZUR"]).
+        station: Station abbreviation(s) to include (e.g. "BER" or ["BER", "SMA"]).
             Filters at the STAC item level so unmatched stations are never downloaded.
-            Case-insensitive. If None, all stations are included.
+            Case-insensitive. One the dataset does not have is an error. If None,
+            all stations are included.
         frequency: Granularity filter(s). Options: $granularities.
             Can be a single string or list. If None, all are included.
         time_slice: Time slice(s) to include. Options: $time_slices.
@@ -250,8 +251,8 @@ def load(
         month: Filter to specific month(s) (1-12, e.g. 7 or [6, 7, 8] for summer).
         date_from: Start date (inclusive), ISO format "YYYY-MM-DD".
         date_to: End date (inclusive), ISO format "YYYY-MM-DD".
-        columns: Only return these columns. ``station_abbr`` and
-            ``reference_timestamp`` are always included.
+        columns: Only return these column(s). Can be a single string or list.
+            ``station_abbr`` and ``reference_timestamp`` are always included.
         drop_null: Drop rows where this column is null.
         sort: Sort by timestamp. Options: "asc" (oldest first) or "desc"
             (newest first).
@@ -274,8 +275,8 @@ def load(
         A Polars DataFrame containing all matching CSV data.
 
     Raises:
-        ValueError: If the dataset or a filter is invalid, nothing matches, or
-            the download exceeds ``max_bytes``.
+        ValueError: If the dataset or a filter is invalid, a station is unknown,
+            nothing matches, or the download exceeds ``max_bytes``.
 
     Example::
 
@@ -285,7 +286,7 @@ def load(
         df = foehn.load("smn", station="BER", frequency="d")
 
         # Hourly data for multiple stations
-        df = foehn.load("smn", station=["BER", "ZUR"], frequency="h")
+        df = foehn.load("smn", station=["BER", "SMA"], frequency="h")
 
         # Daily data for Bern, only January 2026
         df = foehn.load("smn", station="BER", frequency="d", year=2026, month=1)
@@ -420,12 +421,10 @@ def open_dataset(
 def _stack_flag(stack: bool | str | None) -> bool:  # noqa: FBT001 - normalises the caller's value; not a flag
     """Normalise ``stack=`` and reject a value that means nothing.
 
-    v0.4.0 typed this ``str | None`` and defaulted to None, so ``stack=None``
-    was an ordinary way to spell "do not cube" — and it took ``"auto"``/``"time"``
-    and raised ValueError on anything else. Narrowing it to a bool made every
-    other string truthy instead, so ``stack="bogus"`` quietly cubed; rejecting
-    None then broke a call that had always been valid. Both v0.4.0 tokens still
-    resolve to True — the dataset's kind decides the method now.
+    None and the strings ``"auto"`` and ``"time"`` are v0.4.0's values, still
+    accepted: None means False and both strings mean True, since the dataset's
+    kind decides the method. Any other string is refused rather than read as
+    truthy, or ``stack="bogus"`` would quietly cube.
     """
     if stack is None:
         return False
@@ -460,10 +459,10 @@ def to_zarr(
     ``data_dir/zarr/``. (GRIB2 and radar collections require ``match`` — see
     ``open_dataset``.)
 
-    The default store name encodes ``match`` so that different filtered slices of
-    the same collection don't silently overwrite each other:
+    The default store name encodes ``match`` and ``variables`` so that different
+    filtered slices of the same collection don't silently overwrite each other:
     ``<dataset>.zarr`` when unfiltered, or
-    ``<dataset>__<readable-match>__<digest>.zarr`` otherwise. The digest includes
+    ``<dataset>__<readable-filter>__<digest>.zarr`` otherwise. The digest includes
     the exact filter, so ``tas`` and ``_tas_`` remain distinct. Pass ``store``
     for an explicit path that overrides this. Older filtered stores without a
     digest are left untouched; rebuild them or explicitly name the old store
@@ -482,8 +481,9 @@ def to_zarr(
             install separately with ``pip install dask``); raises ImportError
             if it is missing. Not supported together with ``stack``.
         mode: Zarr write mode (default "w" — overwrite the store at this path).
-            Note distinct ``match`` values map to distinct default paths, so this
-            only overwrites a prior run of the *same* slice, not a different one.
+            Distinct ``match`` and ``variables`` values map to distinct default
+            paths, so this only overwrites a prior run of the *same* slice, not a
+            different one.
             Replacement mode is staged; ``"a"`` writes in place so its work and
             temporary disk use scale with the new data, without rollback on interruption.
         stack: Assemble the matched files into one cube, using whichever method
@@ -499,9 +499,9 @@ def to_zarr(
         Path to the written ``.zarr`` store.
     """
     workspace = Workspace.resolve(data_dir)
-    # Where the default store lands, and how ``match`` is spelled into its name,
-    # are the workspace's layout rather than facts stated here.
-    store_path = Path(store).expanduser() if store is not None else workspace.zarr(dataset, match)
+    # Where the default store lands, and how the filters are spelled into its
+    # name, are the workspace's layout rather than facts stated here.
+    store_path = Path(store).expanduser() if store is not None else workspace.zarr(dataset, match, variables)
 
     # Which method writes it — cube or single — is the kind's row, not a branch
     # here. So is whether the dataset has a Zarr path at all, which is what makes
