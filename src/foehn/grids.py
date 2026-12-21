@@ -729,6 +729,23 @@ def _unknown_variables(ds: xr.Dataset, wanted: list[str]) -> list[str]:
     return missing
 
 
+def _refuse_colliding_selectors(ds: xr.Dataset, wanted: list[str]) -> None:
+    """Refuse selectors xarray stores under one name, where the last silently wins.
+
+    A derived field is stored without its source: ``time.hour`` and
+    ``valid_time.hour`` both become ``hour``.
+    """
+    selectors: dict[str, str] = {}
+    for selector in wanted:
+        derived = selector not in ds.variables and "." in selector
+        name = selector.split(".", 1)[1] if derived else selector
+        if (other := selectors.setdefault(name, selector)) != selector:
+            raise ValueError(
+                f"variables= names both {other!r} and {selector!r}, which would both be stored as {name!r}. "
+                "Select one at a time."
+            )
+
+
 def select_variables(ds: xr.Dataset, variables: str | list[str] | None) -> xr.Dataset:
     """Restrict a Dataset to the requested data variable(s), or return it whole.
 
@@ -749,6 +766,7 @@ def select_variables(ds: xr.Dataset, variables: str | list[str] | None) -> xr.Da
                 raise
             available = ", ".join(sorted(str(name) for name in ds.data_vars))
             raise ValueError(f"Unknown variable(s) {missing} in variables=. This dataset has: {available}") from exc
+        _refuse_colliding_selectors(ds, wanted)
         # xarray does not transfer the source's closer to the selected Dataset.
         selected.set_close(ds.close)
         cleanup.pop_all()

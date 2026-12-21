@@ -67,6 +67,8 @@ changes**. The same notes are published with each
   into letters.
 - `foehn to-parquet` carries on after a dataset that fails, and says when there
   was nothing to convert instead of reporting success.
+- `variables=["time.hour", "valid_time.hour"]` is an error. Both are stored as
+  `hour`, so whichever came last silently replaced the other.
 - The examples no longer use `ZUR`, which is not a MeteoSwiss station.
 - `foehn download` keeps the previous Parquet output when a dataset refresh
   fails. Overlapping refreshes of one dataset now acquire their listings in

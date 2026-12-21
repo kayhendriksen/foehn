@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     import polars as pl
     import xarray as xr
 
+from foehn.meteocsv import group_csv_files
 from foehn.readers import (
     Filters,
     Reader,
@@ -519,6 +520,15 @@ def convert(dataset: str, workspace: Workspace) -> int:
         return 0
     with coherence.refresh_lock(bronze):
         return converter(dataset, workspace)
+
+
+def has_sources(dataset: str, workspace: Workspace) -> bool:
+    """Whether Bronze holds a data file to convert, metadata tables aside.
+
+    Parquet on disk does not say so: it outlives the Bronze it was built from.
+    """
+    bronze = workspace.bronze(dataset)
+    return bool(group_csv_files(bronze, dataset)) or any(bronze.glob("*.txt"))
 
 
 def tabular_datasets() -> list[str]:

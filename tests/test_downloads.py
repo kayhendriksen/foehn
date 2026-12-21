@@ -6,6 +6,8 @@ few that do check traffic are the ones where traffic *is* the behaviour: an ETag
 skip, a ``since`` filter, first-page-only listing.
 """
 
+from unittest.mock import patch
+
 import pytest
 from conftest import make_zip
 
@@ -1299,6 +1301,44 @@ def test_an_interrupted_forced_refresh_repeats_only_what_it_did_not_reach(tmp_pa
     result = registry.download("smn", workspace, workers=1, fetcher=fake)
     assert result.filenames == [urls[-1].rsplit("/", 1)[-1]]
     assert coherence.read_pending(workspace.bronze("smn")) == set()
+
+
+@pytest.mark.parametrize("stage", ["metadata", "data"])
+def test_an_interrupt_outranks_a_failure_to_save_its_progress(stage, tmp_path, caplog):
+    """The OSError took the interrupt's place, so the caller saw a failed Dataset, not Ctrl-C."""
+    workspace = Workspace(tmp_path)
+    fake, urls = _interruptible(count=2)
+    meta = "https://data.geo.admin.ch/ogd-smn_meta_stations.csv"
+    fake.any_collection = {"assets": {"s": {"href": meta}}} if stage == "metadata" else {"assets": {}}
+    fake.fail(meta if stage == "metadata" else urls[-1], KeyboardInterrupt())
+
+    with (
+        patch("foehn.state.write_text", side_effect=OSError("disk full")),
+        caplog.at_level("WARNING", logger="foehn"),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        registry.download("smn", workspace, workers=1, fetcher=fake)
+
+    assert "Could not save the progress of smn: disk full" in caplog.text
+
+
+def test_a_repair_stays_pending_when_its_etag_could_not_be_saved(tmp_path):
+    workspace = Workspace(tmp_path)
+    fake, urls = _interruptible(count=2)
+    registry.download("smn", workspace, workers=1, fetcher=fake)
+    fake.fail(urls[-1], KeyboardInterrupt())
+
+    with patch("foehn.state.write_text", side_effect=OSError("disk full")), pytest.raises(KeyboardInterrupt):
+        registry.download("smn", workspace, workers=1, force=True, fetcher=fake)
+
+    assert coherence.read_pending(workspace.bronze("smn")) == {url.rsplit("/", 1)[-1] for url in urls}
+
+
+def test_a_download_that_cannot_save_its_etags_still_fails(tmp_path):
+    """Only an interrupted run may shrug the save off; a finished one has to say so."""
+    fake, _ = _interruptible(count=2)
+    with patch("foehn.state.write_text", side_effect=OSError("disk full")), pytest.raises(OSError, match="disk full"):
+        registry.download("smn", Workspace(tmp_path), workers=1, fetcher=fake)
 
 
 def test_an_interrupted_metadata_pass_keeps_the_etags_it_earned(tmp_path):
