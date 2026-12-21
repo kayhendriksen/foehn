@@ -327,10 +327,10 @@ class HttpFetcher:
     def _store_listing(self, key: tuple[str, str | None], now: float, ttl: float, items: list[dict[str, Any]]) -> None:
         """Cache *items*, dropping what has expired and, past the cap, the oldest.
 
-        Expired entries used to stay until their own key was fetched again. The
-        windowed forecast walk keys on window bounds that move with the
-        collection, so most never were, and a long-running process — the MCP
-        server — held every forecast listing it had ever walked.
+        Every expired entry goes, not only the one being replaced. The windowed
+        forecast walk keys on window bounds that move with the collection, so
+        most keys are never fetched again, and a long-running process — the MCP
+        server — would hold every forecast listing it had ever walked.
         """
         with self._cache_lock:
             cache = self._listing_cache

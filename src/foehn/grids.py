@@ -12,15 +12,6 @@ and getting a match's files onto disk is an injected acquisition adapter. What
 is left is the readers themselves — the same split the tabular path has between
 ``readers``, ``meteocsv``, ``assets`` and ``transfer``.
 
-This module used to sit *above* the registry and keep a second table of its own,
-keyed by the same ``DatasetKind`` — and test that enum by hand eight more times
-on top of it: which optional import to require, which reader opens a file,
-whether the STAC ``datetime`` is a model run, whether to attach ICON
-coordinates, which cube builder ``stack=`` meant, and twice more inside the cube
-builders re-checking the kind they had just been routed to. All of it is a row
-now, and the routing is the registry's, as it already was for the other three
-pipeline stages.
-
 Supported formats
 -----------------
 * NetCDF (climate grids, normals, scenarios) — xarray auto-detects the engine.
@@ -157,9 +148,8 @@ _SNAPSHOT_STALE_AFTER = 24 * 60 * 60
 # One id for this process, for its whole life. It names both the hold and the
 # snapshots the hold speaks for, so another process can ask "is the owner of
 # this snapshot still running?" with a single lock file rather than one per
-# snapshot. A hold per snapshot cost a descriptor per read and never gave it
-# back: ninety-odd reads exhausted the process's descriptors even though every
-# Dataset had been closed.
+# snapshot. A hold per snapshot would cost a descriptor per read, and enough
+# reads would exhaust the process's descriptors even with every Dataset closed.
 _HOLD_ID = uuid.uuid4().hex
 
 _holds: dict[Path, IO[bytes]] = {}
@@ -243,10 +233,9 @@ def _snapshot(files: list[Path], out_dir: Path) -> list[Path]:
     unchanged files would otherwise leave a directory per pass, each pinning the
     generation it linked.
 
-    Where the filesystem has no hard links, the files are *copied* instead.
-    Falling back to the originals was silent and put the race straight back;
-    paying for a copy is the honest price of the same guarantee, and it is
-    announced because it is slow.
+    Where the filesystem has no hard links, the files are *copied* instead:
+    falling back to the originals would silently bring the race back. The copy
+    is announced because it is slow.
 
     Resolved once, here, before it names anything: ``out_dir`` reaches this
     function as whatever spelling its caller used, and the ownership hold and
@@ -397,8 +386,8 @@ class OpenAdapter(Protocol):
 
     Every adapter takes the same arguments and ignores what its kind does not
     use — the same convention as :class:`~foehn.registry.DownloadAdapter`, and
-    for the same reason: the alternative is a per-kind call shape, which is the
-    ladder this replaces.
+    for the same reason: with a per-kind call shape, every caller would have to
+    know the kinds.
     """
 
     def __call__(
@@ -684,9 +673,7 @@ def _write_zarr(
     Everything a Dataset needs on its way to a store, so a caller learns one
     call rather than three. The non-CF time units have to be moved aside or the
     store throws on every later ``open_zarr``; ``rechunk`` needs dask, which the
-    'grids' extra does not install. Both used to be the registry's to sequence —
-    which meant the routing table knew the recipe, and ``cube_grib2`` stated
-    half of it a second time on its own way out.
+    'grids' extra does not install.
     """
     ds = _sanitize_noncf_time_units(ds)
     if rechunk:
@@ -859,8 +846,7 @@ def open_netcdf(files: list[Path], *, dataset: str, engine: str | None = None, *
 
     ``engine`` is passed to xarray, for a caller who needs to name a backend —
     ``h5netcdf`` where netCDF4 chokes on a particular file. Left unset, xarray
-    picks. This was a documented keyword at v0.4.0 and its removal broke calls
-    that named a backend, so it stays.
+    picks.
     """
     xr = _require_xarray()
     try:
@@ -941,7 +927,7 @@ def _time_keys(ds: xr.Dataset) -> frozenset[int]:
 
 
 # Every Zarr write mode xarray accepts. Validated before anything branches on
-# it: an unrecognised value used to fall through to the extending path, where it
+# it: an unrecognised value would fall through to the extending path, where it
 # could skip a file as already stored or take the in-place region update.
 _ZARR_MODES = ("w", "w-", "a", "a-", "r+")
 ZarrMode = Literal["w", "w-", "a", "a-", "r+"]
@@ -961,8 +947,8 @@ def _cube_times(xr: ModuleType, store: Path) -> frozenset[int]:
     """The timestamps an existing cube already holds, or nothing if it has none.
 
     A store that cannot be opened is treated as holding nothing: the append then
-    behaves exactly as it did before this check existed, rather than failing on
-    the way to a write that would have worked.
+    skips no timestep, rather than failing on the way to a write that would have
+    worked.
     """
     if not store.exists():
         return frozenset()
@@ -1074,9 +1060,9 @@ _RADAR_NAME_RE = re.compile(
 def _one_file_per_observation(files: list[Path]) -> list[Path]:
     """Keep one revision of each observation: the best quality, then the newest file.
 
-    Two files for one observation used to be appended as two equal timestamps,
-    and the next append then "revised" the pair with whichever came first —
-    putting the superseded values back over the correction. Names that do not
+    Appended as two equal timestamps, two files for one observation would let the
+    next append "revise" the pair with whichever comes first — putting the
+    superseded values back over the correction. Names that do not
     follow the convention are kept as they are; the unique-axis rule in
     :func:`cube_radar` still applies to them.
     """

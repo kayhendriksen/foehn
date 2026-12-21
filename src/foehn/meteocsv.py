@@ -265,11 +265,9 @@ def parse_csv_bytes(
 def scan_standard_csv(path: Path, *, schema_overrides: dict[str, type[pl.DataType]] | None = None) -> pl.LazyFrame:
     """Lazily scan one standard MeteoSwiss CSV, without reading it.
 
-    The lazy half of :func:`parse_csv_bytes`, which is the eager one. The convert
-    stage used to spell these options out itself — the last kind whose conventions
-    were stated above this module — because the dtype-drift retry is wrapped
-    around the scan. That retry is the convert stage's: it re-runs the sink, and
-    passes the widened types back in through *schema_overrides*.
+    The lazy half of :func:`parse_csv_bytes`, which is the eager one. The
+    dtype-drift retry around the scan is the convert stage's: it re-runs the
+    sink, and passes the widened types back in through *schema_overrides*.
 
     A wider schema window than the eager path's, on purpose: a scan pays for the
     inferred rows once per file rather than holding the file, and the converter's
@@ -505,8 +503,7 @@ class _IndoorCsvOptions(TypedDict):
 
 
 # Comma-separated, with the timestamp split across four integer columns. Stated
-# once, for both the eager read and the lazy scan — the load path and the convert
-# stage each used to spell them out.
+# once, for both the eager read and the lazy scan.
 _INDOOR_CSV_OPTIONS: _IndoorCsvOptions = {
     "separator": ",",
     "infer_schema_length": 10_000,

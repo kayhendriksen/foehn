@@ -68,9 +68,9 @@ def _run_datetime_filter(match: str | None) -> str | None:
     A forecast item's ``datetime`` is its *valid* time — the run plus the lead
     time — not the run. So only a match carrying both (``<run>-<lead>-``) pins
     one instant, narrowing forecast_icon_ch1 to the ~800 items valid then. A
-    match with the run alone used to be sent as the run time, which finds the
-    field only at lead 0 and otherwise fell back to the full walk; it now walks
-    by window instead (see :func:`_list_by_window`).
+    match with the run alone walks by window instead (see
+    :func:`_list_by_window`): sent as an instant, the run time finds the field
+    only at lead 0.
 
     Only reached for a kind whose :attr:`GridReader.run_datetime` says its
     ``datetime`` means that. The other listings are small anyway (radar_precip is

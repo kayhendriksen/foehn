@@ -117,23 +117,19 @@ STAC_API_BASE = "https://data.geo.admin.ch/api/stac/v1"
 #
 # Kinds whose filenames do not carry the standard
 # ogd-{key}_{station}_{granularity}[_{timeslice}].csv pattern, so there is no
-# granularity to filter on. Derived from the kind rather than listed separately,
-# which is what NO_GRANULARITY_COLLECTIONS used to be.
+# granularity to filter on. Derived from the kind rather than listed separately.
 NO_GRANULARITY_KINDS = frozenset({DatasetKind.PREAMBLE_CSV, DatasetKind.ARCHIVE_CSV, DatasetKind.FORECAST_CSV})
 
 # Kinds whose files carry no ``reference_timestamp`` column and derive one from
 # something else in the row. Stated here because both the load path and the
 # convert stage need it and neither can ask the registry — it sits above them.
-# It was a ``dataset == "forecast_local"`` comparison at four sites, three of
-# them in a function that had already resolved the kind.
 DERIVED_TIMESTAMP_KINDS = frozenset({DatasetKind.FORECAST_CSV})
 
 
 def collection_id(dataset: str) -> str:
-    """Return a dataset's **Collection**, or raise the message every caller used to write.
+    """Return a dataset's **Collection**, or raise a message the caller can act on.
 
-    ``api`` spelled this guard out at six entry points because the layers below
-    raised a bare ``KeyError``, which is not a sentence a caller can act on.
+    The layers below would raise a bare ``KeyError``.
     """
     try:
         return COLLECTIONS[dataset]
@@ -194,19 +190,12 @@ TIME_SLICES = frozenset(TIME_SLICE_LABELS)
 ROLLING_TIME_SLICES = frozenset({"now", "recent"})
 
 DEFAULT_TIME_SLICE = "recent"
-"""What a caller who names no time slice gets.
-
-The token was written at four code sites — the :class:`~foehn.readers.Filters`
-field, its builder, ``registry.download`` and the CLI — and again as prose in
-four docstrings. One of them is the whole vocabulary's default; the rest were
-copies of it.
-"""
+"""What a caller who names no time slice gets."""
 
 # The granularity segment's vocabulary — the ``_t``/``_h``/``_d``/``_m``/``_y``
 # documented at the top of this module. Which of them a given dataset actually
 # has is ``COLLECTION_META[...]["frequencies"]``; this is the whole alphabet, and
-# the single source for it (the MCP layer used to carry its own copy of the
-# tokens, and then its own prose gloss of them).
+# the single source for it.
 GRANULARITY_LABELS: dict[str, str] = {
     "t": "10-minute, near real-time",
     "h": "hourly",
@@ -221,8 +210,7 @@ GRANULARITIES = frozenset(GRANULARITY_LABELS)
 # reports a category and filters on one but never routes on it — which is why
 # this is a label table and not a :class:`DatasetKind`. Category B exists
 # upstream but is unreleased, so it has no row: a letter here is a letter
-# ``foehn list --category`` and the MCP catalogue will offer. Both used to keep
-# their own copy, one as a dict and one as a set.
+# ``foehn list --category`` and the MCP catalogue will offer.
 CATEGORY_LABELS: dict[str, str] = {
     "A": "Ground-based measurements",
     "C": "Climate data",

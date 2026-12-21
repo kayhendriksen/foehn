@@ -118,9 +118,7 @@ _TIME_GROUPS = {
 # of noise, and every one of them costs the model context.
 _AGGREGATE_DECIMALS = 3
 
-# What every tool docstring below is filled from. ``load_data`` and
-# ``describe_data`` used to name the granularity and time-slice tokens as prose,
-# directly under the comment above saying they would not.
+# What every tool docstring below is filled from.
 _VOCABULARY = {
     "loadable": ", ".join(_LOADABLE_DATASETS),
     "categories": options(CATEGORY_LABELS),
@@ -850,7 +848,7 @@ def describe_grid(
 
     # The Dataset is closed before this returns and nothing derived from it
     # survives, so its read snapshot can go with it. Kept until exit, as an
-    # ordinary read's must be, a server that runs for days kept one per call.
+    # ordinary read's must be, a server that runs for days would hold one per call.
     with registry.transient_snapshots():
         ds = foehn.open_dataset(dataset, match=match, variables=variables, data_dir=_grid_data_dir())
         try:

@@ -4,11 +4,6 @@ One :func:`stac_download` engine configured per dataset kind, plus the two kinds
 that do not list STAC at all and ship a ZIP instead. Every adapter here has the
 shape :class:`~foehn.registry.DownloadAdapter` names, so the registry row holds
 one whichever path a kind takes.
-
-Was ``client`` — a name :file:`CONTEXT.md` tells you not to use (the **Fetcher**
-entry ends "_Avoid_: client, session, transport"), on the one module in the tree
-that makes no HTTP call itself. It also held the state files and the ZIP guards,
-which are :mod:`foehn.state` and :mod:`foehn.archives` now.
 """
 
 from __future__ import annotations
@@ -50,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 
 def _banner(title: str, out_dir: Path) -> None:
-    """The four download paths each printed this by hand, ten lines in total."""
+    """Announce one download path, and where its files go."""
     logger.info("%s", "=" * 60)
     logger.info("%s", title)
     logger.info("Output dir: %s", out_dir)
@@ -211,12 +206,9 @@ def stac_download(
 ) -> Callable[..., DownloadResult]:
     """Build the download adapter for a kind whose assets come from a STAC listing.
 
-    ``download_collection``, ``download_grib2`` and ``download_netcdf`` were the
-    same body three times — list, drop what has not been restated since last run,
-    pick the assets, hand them to :func:`~foehn.transfer.fetch_all`. Only the
-    arguments below ever differed, and two of them were being re-derived from the
-    dataset key inside the loop rather than stated by the kind: whether to keep
-    only the newest forecast run, and whether the metadata pass runs first.
+    These kinds share one body — list, drop what has not been restated since last
+    run, pick the assets, hand them to :func:`~foehn.transfer.fetch_all` — and
+    differ only in the arguments below.
 
     Returns a :class:`~foehn.registry.DownloadAdapter`, so the odd kinds that do
     not list STAC at all (the ZIP-shipped ones) stay expressible as plain
@@ -234,8 +226,8 @@ def stac_download(
         list_items: How to list the Collection, for a kind whose plain walk is
             too slow — the GRIB2 forecasts are one item per file. Defaults to
             :meth:`~foehn.fetch.Fetcher.items`. Not a ``max_items`` shortcut:
-            the API lists oldest first, so a truncated walk only ever reached the
-            oldest run, whose files were already expiring.
+            the API lists oldest first, so a truncated walk only reaches the
+            oldest run, whose files are already expiring.
         excludes: Drop assets whose name contains this, e.g. the ensemble
             members of a forecast run.
         time_sliced: Whether ``time_slice`` narrows this kind's assets. False
@@ -320,10 +312,10 @@ def stac_download(
                         store.pop(asset.href, None)
 
             # Files a previous run left half-replaced are fetched again whatever
-            # the freshness rule says. Without this a retry found both current —
-            # the collection states no ``updated``, or the half-written file's
-            # mtime is newer than it — skipped everything, called that success
-            # and cleared a marker over a cache it had not repaired.
+            # the freshness rule says. Without this a retry can find both current
+            # — the collection states no ``updated``, or the half-written file's
+            # mtime is newer than it — skip everything, call that success and
+            # clear a marker over a cache it has not repaired.
             if force:
                 run_skip = None
             else:
@@ -396,10 +388,9 @@ def _download_metadata_assets(
 ) -> DownloadResult:
     """Fetch metadata files conditionally, as the data files are.
 
-    They were fetched in full on every run, with no ETag sent — the inventory
-    alone is megabytes — and rewritten whether or not anything had changed.
-    The ETag transition is this pass's own and prunes nothing: what is still
-    listed is the data pass's to decide.
+    The inventory alone is megabytes, too much to send again when unchanged. The
+    ETag transition is this pass's own and prunes nothing: what is still listed
+    is the data pass's to decide.
     """
     out_dir = workspace.bronze(dataset)
     with coherence.refresh_lock(out_dir):
@@ -440,9 +431,7 @@ def download_normals_zip(
     """Download the C6 climate normals ZIP and extract it.
 
     A :class:`~foehn.registry.DownloadAdapter` that never lists STAC: this is the
-    one dataset MeteoSwiss publishes as a fixed-URL ZIP rather than a collection,
-    which is why it used to be a special case in the CLI, in the to-parquet
-    command and in the Databricks ingest script instead of a row.
+    one dataset MeteoSwiss publishes as a fixed-URL ZIP rather than a collection.
     """
     out_dir = workspace.bronze(dataset)
     asset = Asset.from_stac("normals", {"href": CLIMATE_NORMALS_ZIP_URL})

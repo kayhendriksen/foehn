@@ -311,14 +311,11 @@ class _ReadOnlyList(list[Any]):
 class _ReadOnlyDict(dict[str, Any]):
     """A dict that refuses mutation but is still a dict to ``json`` and ``==``.
 
-    The compatibility views need both halves and ``MappingProxyType`` only gives
-    one. As a proxy they were immutable but not value-compatible:
-    ``json.dumps(COLLECTION_META)`` raised, and comparing a row against the
-    literal a caller wrote at v0.4.0 was quietly False. As plain dicts they were
-    value-compatible but no longer immutable, and one stray
-    ``COLLECTIONS["smn"] = ...`` silently repointed a dataset for the rest of
-    the process. A dict subclass is both: the C JSON encoder and ``==`` see the
-    dict storage, while every mutating method is closed off.
+    The compatibility views need both halves. ``MappingProxyType`` is immutable,
+    but ``json.dumps`` raises on it. A plain dict is mutable, and one stray
+    ``COLLECTIONS["smn"] = ...`` would silently repoint a dataset for the rest
+    of the process. A dict subclass is both: the C JSON encoder and ``==`` see
+    the dict storage, while every mutating method is closed off.
     """
 
     __slots__ = ()
