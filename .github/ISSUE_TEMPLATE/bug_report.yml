@@ -24,7 +24,7 @@ body:
         The smallest command or Python snippet that shows the problem. Include the full error output.
         MeteoSwiss data changes daily, so name the dataset, station and dates involved.
       placeholder: |
-        foehn load smn --station BER --frequency d --year 2025
+        foehn load smn --station BER --frequency d --time-slice historical --year 2025
       render: shell
     validations:
       required: true

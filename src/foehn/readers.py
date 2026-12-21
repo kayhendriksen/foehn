@@ -13,13 +13,14 @@ back a complete one.
 
 from __future__ import annotations
 
+import contextlib
 import io
-import re
 import threading
 import zipfile
-from collections.abc import Callable, Iterable
+import zlib
+from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time
 from typing import Any, Protocol
 
 import polars as pl
@@ -30,9 +31,11 @@ from foehn.assets import assets_of, collection_assets, hrefs, select
 from foehn.collections import COLLECTIONS, DEFAULT_TIME_SLICE, forecast_parameter_from_filename
 from foehn.fetch import DEFAULT_WORKERS, Fetcher, worker_pool
 from foehn.meteocsv import (
+    csv_columns,
     decode_meteoswiss_csv,
     derive_timestamp,
     indoor_station,
+    join_forecast_frames,
     parse_climate_scenarios_csv,
     parse_csv_bytes,
     parse_forecast_points,
@@ -41,9 +44,6 @@ from foehn.meteocsv import (
     source_columns_for,
     utf8_meteoswiss_csv,
 )
-
-# A ``date_to`` of exactly "YYYY-MM-DD" names a whole day, not its midnight.
-_BARE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # The ``sort`` vocabulary ``Filters`` enforces, for every front end to render from.
 SORT_ORDERS = ("asc", "desc")
@@ -67,8 +67,12 @@ class Filters:
     time_slices: tuple[str, ...] = (DEFAULT_TIME_SLICE,)
     year: tuple[int, ...] | None = None
     month: tuple[int, ...] | None = None
-    date_from: str | None = None
-    date_to: str | None = None
+    date_from: datetime | None = None
+    """The first instant to keep, UTC without an offset."""
+
+    date_to: datetime | None = None
+    """The last instant to keep, likewise. For a bare day, the last one of that day."""
+
     columns: tuple[str, ...] | None = None
     drop_null: str | None = None
     sort: str | None = None
@@ -100,17 +104,14 @@ class Filters:
         An empty list means "no filter", not "match nothing" — the latter is
         never what a caller wants.
         """
-        months = _as_tuple(month)
-        start = _parse_date_bound(date_from, "date_from")
-        end = _parse_date_bound(date_to, "date_to")
         filters = cls(
             stations=_lower_set(station),
             granularities=_lower_set(frequency),
             time_slices=_as_tuple(time_slice) or (DEFAULT_TIME_SLICE,),
             year=_as_tuple(year),
-            month=months,
-            date_from=_normalized_date_bound(date_from, start),
-            date_to=_normalized_date_bound(date_to, end),
+            month=_as_tuple(month),
+            date_from=_parse_date_bound(date_from, "date_from", bare_day=time.min),
+            date_to=_parse_date_bound(date_to, "date_to", bare_day=time.max),
             columns=_as_tuple(columns or None),
             drop_null=drop_null,
             sort=sort,
@@ -135,19 +136,8 @@ class Filters:
             raise ValueError("workers must be greater than zero.")
         if self.max_bytes is not None and self.max_bytes < 1:
             raise ValueError("max_bytes must be greater than zero, or None for no ceiling.")
-        start = _parse_date_bound(self.date_from, "date_from")
-        end = _parse_date_bound(self.date_to, "date_to")
-        if start is not None and end is not None and self.date_to is not None:
-            # A bare date_to is the whole of that day — apply_time_filters bounds
-            # it at the next midnight — so a date_from later that day is inside
-            # it. Compared against midnight, the valid query was refused.
-            if _BARE_DATE_RE.match(self.date_to):
-                end += timedelta(days=1)
-                out_of_order = start >= end
-            else:
-                out_of_order = start > end
-            if out_of_order:
-                raise ValueError("date_from must be before or equal to date_to.")
+        if self.date_from is not None and self.date_to is not None and self.date_from > self.date_to:
+            raise ValueError("date_from must be before or equal to date_to.")
 
     @property
     def has_calendar_filter(self) -> bool:
@@ -171,10 +161,17 @@ def _as_tuple(value: str | int | Iterable[str] | Iterable[int] | None) -> tuple[
     return tuple(value) or None
 
 
-def _parse_date_bound(value: str | None, label: str) -> datetime | None:
-    """Validate an ISO date/datetime and return a comparable UTC-naive value."""
+def _parse_date_bound(value: str | None, label: str, *, bare_day: time) -> datetime | None:
+    """Parse an ISO date or datetime as UTC without an offset, as the timestamps are.
+
+    A day on its own, in any ISO spelling, means all of it, so it is read at
+    *bare_day*. Read at midnight, a ``date_to`` dropped every hourly and 10-minute
+    reading of the day it names.
+    """
     if value is None:
         return None
+    with contextlib.suppress(ValueError):
+        return datetime.combine(date.fromisoformat(value), bare_day)
     try:
         parsed = datetime.fromisoformat(value)
     except ValueError:
@@ -184,26 +181,14 @@ def _parse_date_bound(value: str | None, label: str) -> datetime | None:
     return parsed
 
 
-def _normalized_date_bound(value: str | None, parsed: datetime | None) -> str | None:
-    """Spell a whole day as YYYY-MM-DD; express datetimes as UTC-naive for Polars."""
-    if value is None or parsed is None:
-        return None
-    try:
-        # Every ISO spelling of a day, not only the dashed one: "20250831" read
-        # as a datetime is that day's midnight, which drops the day's readings.
-        return date.fromisoformat(value).isoformat()
-    except ValueError:
-        return parsed.isoformat()
-
-
 class ReadAdapter(Protocol):
     """How one :class:`~foehn.collections.DatasetKind` fetches and parses its frame."""
 
     def __call__(self, dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.DataFrame: ...
 
 
-def _require_columns(df: pl.DataFrame, names: list[str], label: str) -> None:
-    """Raise ValueError naming any of *names* the loaded frame doesn't have.
+def _require_columns(available: Iterable[str], names: Iterable[str], label: str) -> None:
+    """Raise ValueError naming any of *names* that are not among the *available* columns.
 
     Silently ignoring an unknown column turns a mistyped MeteoSwiss shortcode
     (``tre200dO`` for ``tre200d0``) into a plausible-looking wrong answer: the
@@ -212,11 +197,22 @@ def _require_columns(df: pl.DataFrame, names: list[str], label: str) -> None:
     error, especially on the MCP surface where the caller is an LLM guessing
     parameter names.
     """
-    missing = [n for n in names if n not in df.columns]
-    if not missing:
-        return
-    available = ", ".join(sorted(df.columns))
-    raise ValueError(f"Unknown column(s) {missing} in {label}=. This dataset has: {available}")
+    known = set(available)
+    missing = [n for n in names if n not in known]
+    if missing:
+        raise ValueError(f"Unknown column(s) {missing} in {label}=. This dataset has: {', '.join(sorted(known))}")
+
+
+def _require_filter_columns(available: Iterable[str], filters: Filters) -> None:
+    """Check every column *filters* names, for a reader that did not read them all.
+
+    :meth:`Reader.finish` sees only the columns such a reader kept, and would
+    list those as everything the dataset has.
+    """
+    known = set(available)
+    if filters.drop_null:
+        _require_columns(known, [filters.drop_null], "drop_null")
+    _require_columns(known, filters.columns or (), "columns")
 
 
 @dataclass(frozen=True)
@@ -250,12 +246,12 @@ class Reader:
         """
         df = apply_time_filters(df, filters)
         if filters.drop_null:
-            _require_columns(df, [filters.drop_null], "drop_null")
+            _require_columns(df.columns, [filters.drop_null], "drop_null")
             df = df.filter(pl.col(filters.drop_null).is_not_null())
         if filters.sort in ("asc", "desc"):
             df = df.sort(self.sort_column, descending=(filters.sort == "desc"))
         if filters.columns:
-            _require_columns(df, list(filters.columns), "columns")
+            _require_columns(df.columns, filters.columns, "columns")
             keep = [c for c in self.key_columns if c in df.columns]
             keep += [c for c in filters.columns if c not in keep]
             df = df.select(keep)
@@ -287,17 +283,9 @@ def apply_time_filters(df: pl.DataFrame, filters: Filters) -> pl.DataFrame:
     # files parse ``reference_timestamp`` as a Date, and comparing Date vs the
     # Datetime literal would raise. Date→Datetime and Datetime→Datetime are both safe.
     if filters.date_from is not None:
-        df = df.filter(pl.col(ts).cast(pl.Datetime) >= pl.lit(filters.date_from).str.to_datetime())
+        df = df.filter(pl.col(ts).cast(pl.Datetime) >= filters.date_from)
     if filters.date_to is not None:
-        bound = pl.lit(filters.date_to).str.to_datetime()
-        if _BARE_DATE_RE.match(filters.date_to):
-            # A bare "YYYY-MM-DD" means the whole of that day. Comparing <= the
-            # parsed midnight is right for d/m/y (timestamps sit at 00:00) but
-            # silently drops every 10-minute and hourly reading after 00:00, so
-            # bound the day exclusively at the next midnight instead.
-            df = df.filter(pl.col(ts).cast(pl.Datetime) < bound.dt.offset_by("1d"))
-        else:
-            df = df.filter(pl.col(ts).cast(pl.Datetime) <= bound)
+        df = df.filter(pl.col(ts).cast(pl.Datetime) <= filters.date_to)
     return df
 
 
@@ -424,18 +412,26 @@ def _read_csv_hrefs(
         wanted_columns |= source_columns_for(dataset)
 
     budget = _Budget(dataset, filters.max_bytes)
+    # Every column the files hold, read or not. Filled from the worker threads.
+    published: set[str] = set()
 
     def _fetch(href: str) -> pl.DataFrame:
         budget.check()
-        body = budget.spend(fetcher.get(href, timeout=60).body)
-        frame = parse_csv_bytes(utf8_meteoswiss_csv(body), metadata_types, wanted_columns=wanted_columns)
+        # Made bytes once, for the two reads below; a memoryview would be copied by each.
+        content = bytes(utf8_meteoswiss_csv(budget.spend(fetcher.get(href, timeout=60).body)))
+        if wanted_columns is not None:
+            published.update(csv_columns(content) or ())
+        frame = parse_csv_bytes(content, metadata_types, wanted_columns=wanted_columns)
         frame = derive_timestamp(frame, dataset)
         if "reference_timestamp" in frame.columns:
             frame = apply_time_filters(frame, filters)
         return frame
 
     df = pl.concat(_fetch_frames(_fetch, csv_hrefs, filters.workers), how="diagonal_relaxed")
-    return derive_timestamp(df, dataset)
+    df = derive_timestamp(df, dataset)
+    if wanted_columns is not None:
+        _require_filter_columns(published.union(df.columns), filters)
+    return df
 
 
 def read_standard(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.DataFrame:
@@ -500,10 +496,11 @@ def read_forecast(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.Dat
     run = select(assets_of(items, suffixes=(".csv",)), latest_run=True)
     if not run:
         raise ValueError(f"No forecast CSV files found for {dataset!r}.")
+    parameters = {name for asset in run if (name := forecast_parameter_from_filename(asset.name)) is not None}
     if filters.columns:
         wanted = {*filters.columns, *([filters.drop_null] if filters.drop_null else [])}
         # Narrow only when something is left: a column that names no parameter
-        # is reported by the column check in ``finish``, not as a missing run.
+        # is reported by the column check below, not as a missing run.
         narrowed = [asset for asset in run if forecast_parameter_from_filename(asset.name) in wanted]
         run = narrowed or run
     points = _forecast_points(dataset, filters.stations, fetcher) if filters.stations is not None else None
@@ -517,7 +514,12 @@ def read_forecast(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.Dat
             frame = frame.join(points, on=list(points.columns), how="semi")
         return apply_time_filters(derive_timestamp(frame, dataset), filters)
 
-    return pl.concat(_fetch_frames(_fetch, hrefs(run), filters.workers), how="align")
+    frames = _fetch_frames(_fetch, hrefs(run), filters.workers)
+    df = join_forecast_frames(frames)
+    _require_filter_columns(parameters.union(df.columns), filters)
+    # The join derives the timestamp again, last. Leave it where each file has it.
+    first = frames[0].columns
+    return df.select(*first, pl.exclude(first))
 
 
 def read_preamble(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.DataFrame:
@@ -542,6 +544,24 @@ def read_preamble(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.Dat
     return pl.concat(_fetch_frames(_fetch, csv_hrefs, filters.workers), how="diagonal_relaxed")
 
 
+@contextlib.contextmanager
+def _readable_zip(archive: bytes, source: str) -> Generator[zipfile.ZipFile]:
+    """Open a downloaded ZIP, reporting a damaged one as a ValueError that names it.
+
+    Around the reads as well as the open: a member's own damage only shows when
+    it is decompressed. ``BadZipFile`` is no kind of ValueError or OSError, so it
+    reached callers as a traceback, and "File is not a zip file" says neither
+    which file nor what to do.
+    """
+    try:
+        with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+            yield zf
+    except (zipfile.BadZipFile, zlib.error) as exc:
+        raise ValueError(
+            f"{source} is not a readable ZIP archive ({exc}). The download may be damaged; retry."
+        ) from exc
+
+
 def read_archive(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.DataFrame:
     """A single ZIP of per-station CSVs (indoor scenarios).
 
@@ -560,7 +580,7 @@ def read_archive(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.Data
     archive = _Budget(dataset, filters.max_bytes).spend(fetcher.get(zip_href, timeout=300).body)
 
     frames: list[pl.DataFrame] = []
-    with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+    with _readable_zip(archive, asset_filename(zip_href)) as zf:
         # Everything below is parsed in memory — refuse a decompression bomb.
         check_zip_size(zf, asset_filename(zip_href))
         # Asked of the names, before any member is read: an unwanted station's

@@ -57,6 +57,12 @@ class DownloadResult:
     skipped: int = 0
     failed: int = 0
     filenames: list[str] = field(default_factory=list)
+    listed_nothing: bool = False
+    """The Collection listed no file of this kind, so this run says nothing about what changed.
+
+    Not a failure: the hail radar is empty out of season. But a cursor moved past
+    an empty listing would skip whatever was restated before it.
+    """
 
     def __add__(self, other: DownloadResult) -> DownloadResult:
         """Combine two results, for callers that run more than one pass.
@@ -70,6 +76,7 @@ class DownloadResult:
             skipped=self.skipped + other.skipped,
             failed=self.failed + other.failed,
             filenames=self.filenames + other.filenames,
+            listed_nothing=self.listed_nothing or other.listed_nothing,
         )
 
 
@@ -103,6 +110,21 @@ def exists(_asset: Asset, filepath: Path) -> bool:
     gridded read path share the rule.
     """
     return filepath.exists()
+
+
+def skip_except(skip: SkipRule | None, forced: set[str]) -> SkipRule:
+    """*skip*, but never for a file whose generation is in question.
+
+    When a Collection omits ``updated``, or states it in a form that will not
+    parse, every local file counts as current. A retry then skipped the files it
+    was there to repair, and clearing their marker on that "success" released
+    the mix untouched.
+    """
+
+    def decide(asset: Asset, path: Path) -> bool:
+        return path.name not in forced and skip is not None and skip(asset, path)
+
+    return decide
 
 
 # How far a file's mtime may sit below the ``updated`` it was dated with and
@@ -221,6 +243,10 @@ def materialization_current(asset: Asset, out_dir: Path) -> bool:
         return False
     if asset.updated and recorded.get("updated") != asset.updated:
         return False
+    # A marker without the list says nothing about them, and is taken at its word.
+    members = recorded.get("members")
+    if isinstance(members, list) and not all((out_dir / str(name)).is_file() for name in members):
+        return False
     if legacy:
         # Accepting it is not enough: the URL it holds can carry a query token,
         # and it was written world-readable. Rewrite it before saying "current",
@@ -277,9 +303,17 @@ def materialize_archive(
             label="archive",
         )
         safe_extract(staged_dir / asset.name, staged_dir)
+        # The archive itself is not a member: deleting it to save space is fine.
+        members = sorted(
+            path.relative_to(staged_dir).as_posix()
+            for path in staged_dir.rglob("*")
+            if path.is_file() and path != staged_dir / asset.name
+        )
         atomicwrite.write_text(
             staged_dir / _MATERIALIZATION_MARKER,
-            json.dumps({"href_sha256": _href_digest(asset.href), "updated": asset.updated}, sort_keys=True),
+            json.dumps(
+                {"href_sha256": _href_digest(asset.href), "updated": asset.updated, "members": members}, sort_keys=True
+            ),
             mode=atomicwrite.PRIVATE_FILE_MODE,
         )
     return result
@@ -454,5 +488,6 @@ __all__ = [
     "fetch_all",
     "materialization_current",
     "materialize_archive",
+    "skip_except",
     "stream_to_disk",
 ]

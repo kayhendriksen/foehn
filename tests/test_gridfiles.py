@@ -18,11 +18,13 @@ from foehn.gridfiles import (
     _list_by_window,
     _product_range_hint,
     _run_datetime_filter,
+    _stac_instant,
+    _temporal_extent,
     ensure_grid_files,
     list_forecast,
 )
 from foehn.workspace import Workspace
-from tests.fakes import InMemoryFetcher
+from tests.fakes import InMemoryFetcher, stac_asset, stac_item
 
 
 def _items_for(*filenames):
@@ -198,7 +200,7 @@ def test_grid_listing_accepts_a_cached_walk(tmp_path):
 
     ensure_grid_files("surface_derived_grid", Workspace(tmp_path), match="rhiresd", fetcher=fake)
 
-    assert [cache for _, cache, _, _ in fake.listings] == [True]
+    assert [cache for _, cache, _ in fake.listings] == [True]
 
 
 def test_run_datetime_filter_reads_the_valid_time():
@@ -251,7 +253,7 @@ def test_ensure_grid_files_narrows_forecast_listing_by_run(tmp_path):
         fetcher=fake,
     )
 
-    assert [dt for _, _, dt, _ in fake.listings] == ["2026-05-23T15:00:00Z"]
+    assert [dt for _, _, dt in fake.listings] == ["2026-05-23T15:00:00Z"]
 
 
 def test_ensure_grid_files_falls_back_when_filtered_listing_misses(tmp_path):
@@ -264,8 +266,8 @@ def test_ensure_grid_files_falls_back_when_filtered_listing_misses(tmp_path):
     class _FilteredMiss(InMemoryFetcher):
         """Server-side filter finds nothing; the full walk does."""
 
-        def items(self, collection_id, *, cache=False, datetime_filter=None, max_items=None):
-            found = super().items(collection_id, cache=cache, datetime_filter=datetime_filter, max_items=max_items)
+        def items(self, collection_id, *, cache=False, datetime_filter=None):
+            found = super().items(collection_id, cache=cache, datetime_filter=datetime_filter)
             return [] if datetime_filter else found
 
     fake = _FilteredMiss()
@@ -753,8 +755,8 @@ def _windowed(extent, by_window):
     """A fetcher whose collection spans *extent* and lists *by_window[window]* per window."""
 
     class _Windowed(InMemoryFetcher):
-        def items(self, collection_id, *, cache=False, datetime_filter=None, max_items=None):
-            self.listings.append((collection_id, cache, datetime_filter, max_items))
+        def items(self, collection_id, *, cache=False, datetime_filter=None):
+            self.listings.append((collection_id, cache, datetime_filter))
             return list(by_window.get(datetime_filter, []))
 
     fake = _Windowed()
@@ -773,7 +775,7 @@ def test_a_forecast_listing_is_walked_in_parallel_windows_and_deduplicated():
 
     items = _list_by_window("ch.meteoschweiz.ogd-forecasting-icon-ch1", fake)
 
-    assert sorted(dt for _, _, dt, _ in fake.listings) == [first, second]
+    assert sorted(dt for _, _, dt in fake.listings) == [first, second]
     assert [item["id"] for item in items] == ["valid-at-00", "valid-at-01"]
 
 
@@ -807,7 +809,7 @@ def test_an_unreachable_collection_falls_back_to_the_plain_walk():
     items = list_forecast("ch.meteoschweiz.ogd-forecasting-icon-ch1", fake)
 
     assert len(items) == 1
-    assert [dt for _, _, dt, _ in fake.listings] == [None]
+    assert [dt for _, _, dt in fake.listings] == [None]
 
 
 def test_the_miss_hints_stay_quiet_when_there_is_nothing_to_name():
@@ -860,3 +862,33 @@ def test_an_expired_radar_match_names_the_range_of_that_product(tmp_path):
             max_files=1,
             fetcher=fake,
         )
+
+
+def test_one_file_listed_twice_is_one_file(tmp_path):
+    """Counted twice, it exceeded the one file a radar or GRIB2 read may match."""
+    href = "https://data.geo.admin.ch/cpc2613000000_00060.001.h5"
+    item = stac_item("day", href)
+    item["assets"]["again"] = stac_asset(href)
+
+    files = ensure_grid_files(
+        "radar_precip",
+        Workspace(tmp_path),
+        suffixes=(".h5",),
+        match="cpc2613",
+        max_files=1,
+        fetcher=_fake([item]),
+    )
+
+    assert [path.name for path in files] == ["cpc2613000000_00060.001.h5"]
+
+
+@pytest.mark.parametrize("offset", ["+02:00", "Z", ""])
+def test_a_published_extent_is_read_in_utc(offset):
+    """Windows are requested as ...Z, so an offset has to be applied and not cut off."""
+    interval = [[f"2026-01-01T02:00:00{offset}", f"2026-01-01T05:00:00{offset}"]]
+
+    bounds = _temporal_extent({"extent": {"temporal": {"interval": interval}}})
+
+    assert bounds is not None
+    hours = (0, 3) if offset == "+02:00" else (2, 5)
+    assert [_stac_instant(bound) for bound in bounds] == [f"2026-01-01T0{hour}:00:00Z" for hour in hours]

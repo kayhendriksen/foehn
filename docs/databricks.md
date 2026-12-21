@@ -38,6 +38,19 @@ Set your Databricks workspace URL via the standard unified-auth env var (or a `~
 export DATABRICKS_HOST=https://adb-xxx.azuredatabricks.net
 ```
 
+Create the catalog, schema and volume before the first run. Every job starts by
+downloading into the volume, so it has to exist by then. The names below are the
+bundle's defaults for the `prod` target; `dev` uses the catalog `dev`:
+
+```sql
+CREATE CATALOG IF NOT EXISTS main;
+CREATE SCHEMA IF NOT EXISTS main.meteoswiss;
+CREATE VOLUME IF NOT EXISTS main.meteoswiss.landing;
+```
+
+The identity that runs the jobs needs to read and write files in the volume and
+to create tables in the schema.
+
 ---
 
 ## Deploy

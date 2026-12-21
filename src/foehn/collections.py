@@ -231,6 +231,11 @@ def options(labels: dict[str, str]) -> str:
     return ", ".join(f'"{token}" ({label})' for token, label in labels.items())
 
 
+# What a radar composite's filename may end in, for the download, the reader and
+# the Delta index alike: one that accepts fewer reports "no data" over files that
+# are there.
+RADAR_SUFFIXES = (".h5", ".hdf5")
+
 # MeteoSwiss chunks the high-frequency historical series by decade, so the slice
 # is not always the trailing segment: ``ogd-smn_ber_t_historical_2000-2009.csv``.
 # Only a bare decade range is accepted as that trailing segment, which keeps the

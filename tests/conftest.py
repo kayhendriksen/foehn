@@ -41,6 +41,14 @@ def fetcher(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _skip_without_required_modules(request):
+    """Skip a test marked ``requires`` where one of the modules it names cannot be imported."""
+    for marker in request.node.iter_markers("requires"):
+        for module in marker.args:
+            pytest.importorskip(module)
+
+
+@pytest.fixture(autouse=True)
 def _clear_process_caches():
     """Reset foehn's process-level memoisation between tests.
 

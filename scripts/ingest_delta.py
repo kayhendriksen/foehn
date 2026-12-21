@@ -40,10 +40,9 @@ from typing import TYPE_CHECKING
 import polars as pl
 
 from foehn import coherence, registry
-from foehn.collections import GRANULARITY_LABELS, ROLLING_TIME_SLICES, DatasetKind, kind
+from foehn.collections import GRANULARITY_LABELS, RADAR_SUFFIXES, ROLLING_TIME_SLICES, DatasetKind, kind
 from foehn.meteocsv import (
     combine_frames,
-    group_csv_files,
     load_metadata_types,
     read_dataset_csv,
     read_metadata_csv,
@@ -296,7 +295,7 @@ def _ingest_collection(
     Returns how many tables were written, skipped, and failed.
     """
     metadata_types = load_metadata_types(csv_dir)
-    groups = group_csv_files(csv_dir, key)
+    groups = coherence.group_csv_files(csv_dir, key)
 
     tally = _ingest_metadata(spark, key, csv_dir, catalog, schema)
     tally += _retire_delta(spark, key, csv_dir, catalog, schema)
@@ -384,14 +383,14 @@ def _ingest_radar(
 
     for key in keys:
         h5_dir = bronze_base / key
-        if not h5_dir.exists() or not any(h5_dir.glob("*.h5")):
+        if not h5_dir.exists() or not any(path.name.endswith(RADAR_SUFFIXES) for path in h5_dir.iterdir()):
             print(f"  --  {key:25s} skipped (no data)", flush=True)
             tally.skipped += 1
             continue
 
         new_df = (
             spark.read.format("binaryFile")
-            .option("pathGlobFilter", "*.h5")
+            .option("pathGlobFilter", f"*{{{','.join(RADAR_SUFFIXES)}}}")
             .load(str(h5_dir))
             .selectExpr(
                 "path",
@@ -527,7 +526,6 @@ def main() -> None:
     from pyspark.sql import SparkSession
 
     spark = SparkSession.builder.appName("foehn-ingest").getOrCreate()
-    spark.conf.set("spark.databricks.delta.schema.autoMerge.enabled", "true")
 
     # Unity Catalog DDL — only available on Databricks, skip for local spark-submit.
     on_databricks = "DATABRICKS_RUNTIME_VERSION" in os.environ

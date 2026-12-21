@@ -129,7 +129,9 @@ def _reap_stale_stages(path: Path) -> None:
 
 
 def _stage_name(path: Path, suffix: str) -> Path:
-    return path.parent / f"{_STAGE_PREFIX}{uuid.uuid4().hex}-{path.name}{suffix}"
+    # Only the end of the target's name, which is there for a person looking at
+    # the directory: a stage can itself be staged, and filesystems cap a name at 255.
+    return path.parent / f"{_STAGE_PREFIX}{uuid.uuid4().hex}-{path.name[-40:]}{suffix}"
 
 
 def _new_stage_file(path: Path, suffix: str) -> Path:

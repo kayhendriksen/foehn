@@ -57,6 +57,67 @@ changes**. The same notes are published with each
 
 ### Bug fixes
 
+- **`to_zarr(mode="a")` no longer overwrites the store.** Only radar cubes were
+  appended to. For NetCDF grids, GRIB2 and single radar fields, a write of the
+  same shape silently replaced the earlier data, and a single radar field could
+  be stored under a date days away. Later timesteps now extend NetCDF grids and
+  GRIB2 cubes along `time`, and anything that would change existing data raises
+  `ValueError`. If you have used `mode="a"` on these, check that the store still
+  holds its earlier timesteps, and rebuild it if not.
+- **`to_zarr` refuses a `store=`/`--out` path that is not a Zarr store.** Pointed
+  at an ordinary directory, it deleted everything in it.
+- Radar cubes stay in time order when an older timestep is appended. It used to
+  land at the end, and selecting a time range then raised `KeyError`. A cube left
+  that way is repaired by the next append.
+- `foehn list --output-format csv` works for every filter. It failed for
+  categories D and E and for the TXT, NetCDF, GRIB2 and HDF5 formats.
+- Output redirected to a file or pipe is always UTF-8. On Windows it used the
+  system code page, and `foehn list`, `metadata` and `load` failed on the first
+  character that lacks.
+- Short output into a pipe whose reader has gone (`foehn list | true`) exits
+  quietly with status 141, instead of printing `BrokenPipeError` and exiting 120.
+- The error for an unknown `columns=` or `drop_null=` lists all of the dataset's
+  columns. It listed only the ones the query had asked for.
+- A damaged `climate_scenarios_indoor` archive is a `ValueError` naming the file,
+  not a `BadZipFile` traceback.
+- **A listing foehn could not read is an error, not an empty collection.** A
+  page without a list of items ended the listing early and passed for the whole
+  of it, and pages that linked back to one another never ended. `foehn download`
+  also no longer records a dataset as checked when its listing comes back empty:
+  files published in the meantime were then never downloaded.
+- **A partly downloaded local forecast run no longer replaces a complete one.**
+  After two such runs in a row, `foehn to-parquet` and the Delta ingest took them
+  for the usual size, and wrote a table without the missing parameters.
+- **A failed `--full-refresh` of a ZIP dataset is finished by the next run.** It
+  used to be reported as up to date, leaving the damaged files in place. A file
+  missing from an extracted archive is restored as well.
+- A radar cube refuses to mix products or accumulation periods, and an append no
+  longer replaces a CombiPrecip timestep with one of lower quality. Both are
+  recorded in the store, so a cube written before this has no protection for the
+  timesteps it already holds.
+- A blank `match=` is refused. `stack=True` on a radar dataset would have
+  downloaded the whole collection for it.
+- `--output` replaces a file only once the new one is complete. A full disk used
+  to leave half a file in place of the previous one.
+- `-q` or `-v` given both before and after the subcommand counts twice, as
+  `-qq` does. Only the last one counted.
+- A year-9999 `date_to` no longer raises `OverflowError`.
+- A file that is replaced by one of the same name at another address and later
+  put back is downloaded again. The old copy was kept.
+- A station CSV with a header and no rows no longer turns the timestamps of the
+  whole table into text.
+- Local forecast files that share an extra column are joined on the forecast's
+  own keys. Rows were doubled when the extra column differed.
+- `foehn to-parquet` finds the files an indoor-scenario archive keeps in folders,
+  as `foehn.load` does, and counts only successful conversions as converted.
+- Radar files ending in `.hdf5`, and a grid file listed twice, can be opened.
+- Coordinates of two forecast datasets opened in one session are independent.
+  Changing one changed the other.
+- `foehn.open_dataset("climate_normals")` says what to use instead. It pointed
+  to `foehn.load`, which does not read that dataset either.
+- The Databricks bundle no longer sets Spark's `autoMerge` option, which
+  serverless compute may refuse. Each table write already asks for the schema
+  changes it needs.
 - Ctrl-C during a CSV download keeps the progress made: the next run skips the
   files that finished instead of downloading them all again.
 - A date bound written without dashes (`date_to="20250831"`) covers the whole

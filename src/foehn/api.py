@@ -486,6 +486,11 @@ def to_zarr(
             different one.
             Replacement mode is staged; ``"a"`` writes in place so its work and
             temporary disk use scale with the new data, without rollback on interruption.
+            ``"a"`` only adds: timesteps later than the store's last, or variables
+            on the same coordinates. Anything that would change what the store
+            holds raises ValueError, except that a radar cube also takes revised
+            and older timesteps. In every mode, a ``store`` path holding something
+            other than a Zarr store is refused.
         stack: Assemble the matched files into one cube, using whichever method
             the dataset's kind uses — radar stacks CombiPrecip timesteps into a
             ``(time, y, x)`` cube incrementally (dask-free, one timestep in

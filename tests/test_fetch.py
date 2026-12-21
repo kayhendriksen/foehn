@@ -100,19 +100,6 @@ def test_items_rejects_untrusted_next_link():
         fetcher.items("ch.test.collection")
 
 
-def test_items_max_items_stops_before_following_next():
-    """The ephemeral collections only want the newest page — don't walk thousands."""
-    features = [_item(f"i{n}") for n in range(3)]
-    fetcher, session = _fetcher_with(
-        _json_response(_page(features, next_url="https://data.geo.admin.ch/api/stac/v1/page2"))
-    )
-
-    result = fetcher.items("ch.test.collection", max_items=2)
-
-    assert [i["id"] for i in result] == ["i0", "i1"]
-    assert session.get.call_count == 1  # did not follow next
-
-
 def test_items_cache_serves_second_call_from_cache():
     fetcher, session = _fetcher_with(_json_response(_page([_item()])))
 
@@ -134,20 +121,6 @@ def test_items_without_cache_always_refetches():
     second = fetcher.items("ch.test.collection")
 
     assert [i["id"] for i in second] == ["new"]
-    assert session.get.call_count == 2
-
-
-def test_items_max_items_result_is_not_cached():
-    """A truncated listing must not be served later as if it were complete."""
-    fetcher, session = _fetcher_with(
-        _json_response(_page([_item("a"), _item("b")])),
-        _json_response(_page([_item("a"), _item("b")])),
-    )
-
-    fetcher.items("ch.test.collection", cache=True, max_items=1)
-    full = fetcher.items("ch.test.collection", cache=True)
-
-    assert len(full) == 2
     assert session.get.call_count == 2
 
 
@@ -666,3 +639,22 @@ def test_a_truncated_stream_is_an_error_and_leaves_no_file(cut_short, tmp_path):
 def test_a_truncated_body_is_an_error(cut_short):
     with pytest.raises(FetchError):
         HttpFetcher(retries=0).get(cut_short)
+
+
+def test_a_page_that_is_not_a_page_of_items_is_an_error():
+    """Read as an empty page, an error body ended the walk, and the rest of the listing looked unpublished."""
+    fetcher, _session = _fetcher_with(
+        _json_response(_page([_item()], "https://data.geo.admin.ch/api/stac/v1/collections/c/items?cursor=1")),
+        _json_response({"code": 500, "description": "try again later"}),
+    )
+
+    with pytest.raises(FetchError, match="did not return a page of items"):
+        fetcher.items("c")
+
+
+def test_pages_that_link_back_to_one_another_are_an_error():
+    pages = [f"https://data.geo.admin.ch/api/stac/v1/collections/c/items?cursor={n}" for n in (1, 2, 1)]
+    fetcher, _session = _fetcher_with(*(_json_response(_page([_item()], url)) for url in pages))
+
+    with pytest.raises(FetchError, match="loops"):
+        fetcher.items("c")

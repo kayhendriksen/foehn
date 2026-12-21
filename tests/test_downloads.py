@@ -12,6 +12,7 @@ import pytest
 from conftest import make_zip
 
 from foehn import coherence, registry
+from foehn.collections import CLIMATE_NORMALS_ZIP_URL, COLLECTIONS
 from foehn.downloads import download_indoor_zip, download_metadata, download_normals_zip
 from foehn.fetch import FetchError
 from foehn.state import load_etags, save_etags
@@ -730,7 +731,7 @@ def test_ephemeral_downloads_walk_the_whole_listing_uncached(tmp_path, dataset, 
     registry.download(dataset, Workspace(tmp_path), fetcher=fake)
 
     assert fake.listings
-    assert {(cache, max_items) for _, cache, _, max_items in fake.listings} == {(False, None)}
+    assert {cache for _, cache, _ in fake.listings} == {False}
 
 
 # --- the static listing path (registry: NETCDF_GRID) ---
@@ -856,7 +857,7 @@ def test_indoor_zip_reports_nothing_when_the_collection_has_no_archive(tmp_path)
 
     result = download_indoor_zip("climate_scenarios_indoor", Workspace(tmp_path), fetcher=fake)
 
-    assert result == DownloadResult()
+    assert result == DownloadResult(listed_nothing=True)
     assert fake.streams == []
 
 
@@ -1028,9 +1029,9 @@ def test_forcing_a_refresh_works_for_a_kind_with_no_skip_rule():
     """Some kinds fetch everything every time; forcing must still mean forcing."""
     from pathlib import Path
 
-    from foehn.downloads import _skip_except
+    from foehn.transfer import skip_except
 
-    decide = _skip_except(None, {"a.nc"})
+    decide = skip_except(None, {"a.nc"})
 
     assert decide(None, Path("a.nc")) is False
     assert decide(None, Path("b.nc")) is False
@@ -1246,11 +1247,9 @@ download_normals_zip('climate_normals', workspace, force=True, fetcher=fetcher)
 
     offline = _fake()
     offline.fail(CLIMATE_NORMALS_ZIP_URL, FetchError("offline"))
-    if force:
-        with pytest.raises(FetchError, match="offline"):
-            download_normals_zip("climate_normals", workspace, force=True, fetcher=offline)
-    else:
-        assert download_normals_zip("climate_normals", workspace, fetcher=offline).skipped == 1
+    # Forced or not: the killed refresh was a repair, and it is still unfinished.
+    with pytest.raises(FetchError, match="offline"):
+        download_normals_zip("climate_normals", workspace, force=force, fetcher=offline)
 
     assert (target / "sample.txt").read_text() == "previous complete data"
     assert not backup.exists()
@@ -1352,3 +1351,105 @@ def test_an_interrupted_metadata_pass_keeps_the_etags_it_earned(tmp_path):
         registry.download("smn", workspace, workers=1, fetcher=fake)
 
     assert load_etags(workspace) == {first: "etag-1"}
+
+
+# --- Forecast runs left incomplete ---
+
+
+def _publish_run(fake, run, *, previous=()):
+    """Add one two-parameter run to the listing, and return its URLs."""
+    urls = [f"https://data.geo.admin.ch/vnut12.lssw.{run}.{name}.csv" for name in ("temp", "rain")]
+    for url, name in zip(urls, ("temp", "rain"), strict=True):
+        fake.add_body(url, f"point_id;point_type_id;Date;{name}\n1;1;202612211200;{int(run[-4:-2])}\n")
+    fake.add_items(COLLECTIONS["forecast_local"], [stac_item("day", *previous, *urls)])
+    return urls
+
+
+def test_partial_forecast_runs_do_not_displace_the_complete_one(tmp_path):
+    """Two failed downloads in a row outnumbered the complete run, and passed for the usual size."""
+    workspace = Workspace(tmp_path)
+    fake = _fake([])
+    listed = _publish_run(fake, "202612210000")
+    assert registry.download("forecast_local", workspace, fetcher=fake).failed == 0
+
+    for run in ("202612210300", "202612210600"):
+        urls = _publish_run(fake, run, previous=listed)
+        fake.fail(urls[1])
+        assert registry.download("forecast_local", workspace, fetcher=fake).failed == 1
+        listed += urls
+
+    (files,) = coherence.group_csv_files(workspace.bronze("forecast_local"), "forecast_local").values()
+    assert [path.name.split(".")[2] for path in files] == ["202612210000"] * 2
+
+    # Fetched at last, the newest run is the one to convert; nothing older is left to wait for.
+    fake.errors.clear()
+    assert registry.download("forecast_local", workspace, fetcher=fake).failed == 0
+    (files,) = coherence.group_csv_files(workspace.bronze("forecast_local"), "forecast_local").values()
+    assert [path.name.split(".")[2] for path in files] == ["202612210600"] * 2
+    assert coherence.read_pending(workspace.bronze("forecast_local")) == set()
+
+
+# --- One filename, several addresses ---
+
+
+def test_a_file_put_back_at_its_first_address_is_fetched_again(tmp_path):
+    """The first address answered 304 for bytes the second one had since replaced."""
+    collection = COLLECTIONS["smn"]
+    urls = [f"https://data.geo.admin.ch/{folder}/{collection}/ogd-smn_ber_d_recent.csv" for folder in "ab"]
+    fake = _fake([])
+    for url in urls:
+        fake.add_body(url, f"station_abbr\n{url}\n", etag=f"etag-{url}")
+
+    for day, url in enumerate((urls[0], urls[1], urls[0]), start=1):
+        fake.add_items(collection, [stac_item("ber", url, updated=f"2026-03-0{day}T00:00:00Z")])
+        # Incremental, so the listing is partial and prunes no ETag.
+        registry.download("smn", Workspace(tmp_path), since="2026-01-01T00:00:00Z", fetcher=fake)
+
+    assert urls[0] in (Workspace(tmp_path).bronze("smn") / "ogd-smn_ber_d_recent.csv").read_text()
+
+
+# --- Archives that need repair ---
+
+
+def _archive(fake, dataset):
+    """Serve *dataset*'s ZIP, and return its URL."""
+    url = "https://data.geo.admin.ch/indoor.csv.zip"
+    if dataset == "climate_normals":
+        url = CLIMATE_NORMALS_ZIP_URL
+    else:
+        fake.add_items(COLLECTIONS[dataset], [stac_item("archive", url)])
+    fake.add_body(url, make_zip({"a.txt": b"good", "folder/b.txt": b"good"}))
+    return url
+
+
+@pytest.mark.parametrize("dataset", ["climate_normals", "climate_scenarios_indoor"])
+def test_a_forced_archive_refresh_that_failed_is_finished_by_the_next_run(tmp_path, dataset):
+    workspace = Workspace(tmp_path)
+    fake = _fake([])
+    url = _archive(fake, dataset)
+    registry.download(dataset, workspace, fetcher=fake)
+    damaged = workspace.bronze(dataset) / "a.txt"
+    damaged.write_bytes(b"dam")
+    fake.fail(url)
+    with pytest.raises(FetchError):
+        registry.download(dataset, workspace, force=True, fetcher=fake)
+
+    fake.errors.clear()
+    assert registry.download(dataset, workspace, fetcher=fake).downloaded == 1
+    assert damaged.read_bytes() == b"good"
+    assert registry.download(dataset, workspace, fetcher=fake).skipped == 1
+
+
+@pytest.mark.parametrize("dataset", ["climate_normals", "climate_scenarios_indoor"])
+def test_a_missing_archive_member_is_restored_but_a_removed_zip_is_not_missed(tmp_path, dataset):
+    workspace = Workspace(tmp_path)
+    fake = _fake([])
+    url = _archive(fake, dataset)
+    registry.download(dataset, workspace, fetcher=fake)
+
+    (workspace.bronze(dataset) / url.rsplit("/", 1)[-1]).unlink(missing_ok=True)
+    assert registry.download(dataset, workspace, fetcher=fake).skipped == 1
+
+    (workspace.bronze(dataset) / "folder" / "b.txt").unlink()
+    assert registry.download(dataset, workspace, fetcher=fake).downloaded == 1
+    assert (workspace.bronze(dataset) / "folder" / "b.txt").read_bytes() == b"good"

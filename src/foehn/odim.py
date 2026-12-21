@@ -106,14 +106,12 @@ def open_composite(xr: ModuleType, path: Path, *, data: bytes | None = None) -> 
         if "how" in f and "MeteoSwiss" in f["how"]:
             long_name = _attr(f["how"]["MeteoSwiss"], "long_name", "")
 
-    # Physical values: scale, then mask the ODIM sentinels (NaN/Inf-safe).
+    # Physical values: scale, then replace the ODIM sentinels. Compared exactly,
+    # which holds for either infinity; a NaN sentinel equals nothing and needs no
+    # help, since scaling leaves NaN as it is. nodata last, so it wins a tie.
     values = offset + gain * raw
-    nodata_mask = np.isnan(raw) if np.isnan(nodata) else (raw == nodata)
-    values[nodata_mask] = np.nan
-    if np.isinf(undetect):
-        values[np.isinf(raw)] = 0.0
-    elif not np.isnan(undetect):
-        values[raw == undetect] = 0.0
+    values[raw == undetect] = 0.0
+    values[raw == nodata] = np.nan
 
     # Swiss LV95 cell-centre coordinates. The grid is axis-aligned in the ODIM
     # projection, so transforming the upper-left corner gives the origin; row 0

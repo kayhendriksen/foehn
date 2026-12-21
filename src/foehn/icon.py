@@ -194,8 +194,9 @@ def attach_lonlat(ds: xr.Dataset, dataset: str, workspace: Workspace, *, fetcher
         )
         return ds
     attached = ds.assign_coords(
-        lat=("values", lat, {"units": "degrees_north", "standard_name": "latitude"}),
-        lon=("values", lon, {"units": "degrees_east", "standard_name": "longitude"}),
+        # Copies: the arrays are shared by every later open, and a Dataset is its caller's to edit.
+        lat=("values", lat.copy(), {"units": "degrees_north", "standard_name": "latitude"}),
+        lon=("values", lon.copy(), {"units": "degrees_east", "standard_name": "longitude"}),
     )
     # A new Dataset, which xarray does not hand the source's closer.
     attached.set_close(ds.close)

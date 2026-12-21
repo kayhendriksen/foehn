@@ -31,13 +31,14 @@ from typing import TypedDict, TypeVar, cast
 import polars as pl
 
 from foehn.collections import (
-    COLLECTIONS,
     DERIVED_TIMESTAMP_KINDS,
     NO_GRANULARITY_KINDS,
     DatasetKind,
     forecast_run_from_filename,
+    granularity_from_filename,
     kind,
     newest_complete_run,
+    time_slice_from_filename,
 )
 
 logger = logging.getLogger(__name__)
@@ -173,6 +174,23 @@ def load_metadata_types(csv_dir: Path) -> dict[str, type[pl.DataType]]:
         return {}
 
 
+def csv_columns(content: bytes | memoryview) -> list[str] | None:
+    """The column names in a CSV's header, or None if it cannot be read.
+
+    The header line alone is parsed: wrapping the whole payload to read one line
+    costs a copy of the entire file.
+    """
+    data = content if isinstance(content, bytes) else bytes(content)
+    end = data.find(b"\n")
+    try:
+        return pl.read_csv(
+            data[: end + 1] if end != -1 else data, separator=";", n_rows=0, infer_schema_length=0
+        ).columns
+    except Exception as exc:  # noqa: BLE001 - the header only narrows the parse
+        logger.debug("Could not read CSV header (%s) — parsing every column, inferring types", exc)
+        return None
+
+
 def parse_csv_bytes(
     content: bytes | memoryview,
     metadata_types: dict[str, type[pl.DataType]] | None = None,
@@ -198,17 +216,7 @@ def parse_csv_bytes(
     # itself; a memoryview has to be materialised once, here rather than per read.
     data = content if isinstance(content, bytes) else bytes(content)
 
-    header: list[str] | None = None
-    if metadata_types or wanted_columns:
-        try:
-            # Parse the header line alone — wrapping the whole payload to read one
-            # line costs a copy of the entire file.
-            end = data.find(b"\n")
-            header = pl.read_csv(
-                data[: end + 1] if end != -1 else data, separator=";", n_rows=0, infer_schema_length=0
-            ).columns
-        except Exception as exc:  # noqa: BLE001 - the header only narrows the parse
-            logger.debug("Could not read CSV header (%s) — parsing every column, inferring types", exc)
+    header = csv_columns(data) if metadata_types or wanted_columns else None
 
     # Intersect in header order. Falling back to "everything" when nothing matches
     # keeps read_csv(columns=[]) — which is an error — off the table.
@@ -225,41 +233,39 @@ def parse_csv_bytes(
             if col in metadata_types:
                 overrides[col] = metadata_types[col]
 
-    try:
-        return pl.read_csv(
-            data,
-            separator=";",
-            infer_schema_length=100,
-            try_parse_dates=True,
-            schema_overrides=overrides or None,
-            columns=use_columns,
-        )
-    except (pl.exceptions.ComputeError, pl.exceptions.SchemaError) as e:
-        # Fallback: accumulate Float64 overrides for problematic columns.
-        last_err = e
-        while True:
-            bad_col = column_from_dtype_error(str(last_err))
-            # A column already forced to Float64 can't be widened further —
-            # bail out instead of retrying the same parse forever.
+    while True:
+        try:
+            frame = pl.read_csv(
+                data,
+                separator=";",
+                infer_schema_length=100,
+                try_parse_dates=True,
+                schema_overrides=overrides or None,
+                columns=use_columns,
+            )
+            break
+        except (pl.exceptions.ComputeError, pl.exceptions.SchemaError) as exc:
+            # Widen the column polars blamed and parse again. One already forced
+            # to Float64 can't be widened further, and one that isn't being read
+            # would be rejected as an override.
+            bad_col = column_from_dtype_error(str(exc))
             if bad_col is None or overrides.get(bad_col) == pl.Float64:
-                break
-            if use_columns is not None and bad_col not in use_columns:
-                break  # not a column we're reading; widening it would be rejected
-            overrides[bad_col] = pl.Float64
-            try:
-                return pl.read_csv(
-                    data,
-                    separator=";",
-                    infer_schema_length=100,
-                    try_parse_dates=True,
-                    schema_overrides=overrides,
-                    columns=use_columns,
-                )
-            except (pl.exceptions.ComputeError, pl.exceptions.SchemaError) as e2:
-                last_err = e2
-            except Exception:
                 raise
-        raise last_err from None
+            if use_columns is not None and bad_col not in use_columns:
+                raise
+            overrides[bad_col] = pl.Float64
+    return _with_typed_timestamp(frame) if frame.is_empty() else frame
+
+
+def _with_typed_timestamp(frame: _Frame) -> _Frame:
+    """Give a file with a header and no rows the timestamp type its siblings have.
+
+    With no date to recognise, polars reads the column as text. Stacked with a
+    station that has readings, that turned every timestamp of the table into
+    text; on its own, it failed the first calendar filter.
+    """
+    timestamp = pl.col("^reference_timestamp$").cast(pl.Datetime("us"), strict=False)
+    return cast("_Frame", frame.with_columns(timestamp))
 
 
 def scan_standard_csv(path: Path, *, schema_overrides: dict[str, type[pl.DataType]] | None = None) -> pl.LazyFrame:
@@ -273,20 +279,23 @@ def scan_standard_csv(path: Path, *, schema_overrides: dict[str, type[pl.DataTyp
     inferred rows once per file rather than holding the file, and the converter's
     groups are whole historical series.
     """
-    overrides = schema_overrides
-    if overrides:
-        try:
-            header = pl.read_csv(path, separator=";", n_rows=0, infer_schema_length=0).columns
-            overrides = {column: dtype for column, dtype in overrides.items() if column in header}
-        except Exception:  # noqa: BLE001 - the header only narrows the parse
-            overrides = None
-    return pl.scan_csv(
+    overrides: dict[str, type[pl.DataType]] = {}
+    has_rows = True
+    try:
+        head = pl.read_csv(path, separator=";", n_rows=1, infer_schema_length=0)
+    except Exception as exc:  # noqa: BLE001 - the header only narrows the parse
+        logger.debug("Could not read the header of %s (%s) — inferring every type", path.name, exc)
+    else:
+        overrides = {column: dtype for column, dtype in (schema_overrides or {}).items() if column in head.columns}
+        has_rows = not head.is_empty()
+    frame = pl.scan_csv(
         path,
         separator=";",
         try_parse_dates=True,
         schema_overrides=overrides or None,
         infer_schema_length=10_000,
     )
+    return frame if has_rows else _with_typed_timestamp(frame)
 
 
 def read_metadata_csv(path: Path) -> pl.DataFrame:
@@ -387,6 +396,7 @@ FORECAST_JOIN_KEYS = ("point_id", "point_type_id", "Date")
 def join_forecast_frames(frames: Sequence[_Frame]) -> _Frame:
     """Join one Forecast run's per-parameter files: a row per point and time.
 
+    Shared by the load path, the Parquet converter and the Delta ingestion.
     Stacked, every row held a single parameter and ~23 rows described each
     point-hour. A full join keeps a point-time that one file lacks, and stays
     lazy for LazyFrames — the explicit form of ``pl.concat(how="align")``, which
@@ -422,24 +432,18 @@ def source_columns_for(dataset: str) -> set[str]:
     return {"Date"} if kind(dataset) in DERIVED_TIMESTAMP_KINDS else set()
 
 
-def group_csv_files(csv_dir: Path, collection_key: str) -> dict[tuple[str, ...], list[Path]]:
-    """Group a collection's data CSVs by (frequency, time_slice).
+def group_csv_paths(csv_files: list[Path], collection_key: str) -> dict[tuple[str, ...], list[Path]]:
+    """Group a collection's data CSVs by (frequency, time_slice), read out of their names.
 
     MeteoSwiss names standard CSV assets
-    ``ogd-{key}_{station}_{granularity}[_{timeslice}].csv``, so the group key is
-    read out of the filename: ``ogd-smn_ber_d_recent.csv`` → ``("d", "recent")``.
-    Metadata CSVs are excluded, and collections whose filenames carry no
-    granularity segment collapse into a single unkeyed group.
+    ``ogd-{key}_{station}_{granularity}[_{timeslice}].csv``, so
+    ``ogd-smn_ber_d_recent.csv`` → ``("d", "recent")``. Metadata CSVs are
+    excluded, and collections whose filenames carry no granularity segment
+    collapse into a single unkeyed group.
 
-    Shared with the Delta ingestion script, which builds one table per group and
-    must agree with the Parquet converter on where the boundaries are — these
-    are upstream naming rules, and two copies of them drift.
+    Names only, so a remote listing groups as well as a directory does; for what
+    Bronze holds, use :func:`foehn.coherence.group_csv_files`.
     """
-    return group_csv_paths(sorted(csv_dir.glob("*.csv")), collection_key)
-
-
-def group_csv_paths(csv_files: list[Path], collection_key: str) -> dict[tuple[str, ...], list[Path]]:
-    """Group paths using the same naming rules, including paths from a remote listing."""
     csv_files = [f for f in csv_files if "_meta_" not in f.name]
     if kind(collection_key) is DatasetKind.ARCHIVE_CSV:
         csv_files = [path for path in csv_files if indoor_station(path.name) is not None]
@@ -455,17 +459,9 @@ def group_csv_paths(csv_files: list[Path], collection_key: str) -> dict[tuple[st
             groups[()] = csv_files
         return groups
 
-    # Derive the filename prefix from the collection ID (e.g. "ogd-smn").
-    prefix = COLLECTIONS[collection_key].rsplit(".", 1)[-1]
     for csv_path in csv_files:
-        suffix_part = csv_path.stem[len(prefix) + 1 :]  # e.g. "ber_d_recent"
-        parts = suffix_part.split("_")
-        group_key: tuple[str, ...]
-        if len(parts) > 2:
-            group_key = (parts[1], parts[2])  # (frequency, time_slice)
-        else:
-            group_key = (parts[1],) if len(parts) > 1 else ()  # (frequency,)
-        groups.setdefault(group_key, []).append(csv_path)
+        segments = (granularity_from_filename(csv_path.name), time_slice_from_filename(csv_path.name))
+        groups.setdefault(tuple(segment for segment in segments if segment), []).append(csv_path)
 
     return groups
 

@@ -9,6 +9,7 @@ import pytest
 from conftest import FIXTURES_DIR
 
 from foehn import registry
+from foehn.collections import RADAR_SUFFIXES
 from scripts.ingest_delta import (
     INGESTED_DATASETS,
     RADAR_PRODUCT_PATTERN,
@@ -712,6 +713,17 @@ def test_radar_product_reads_meteoswiss_lowercase_names(name, product):
     found = re.match(RADAR_PRODUCT_PATTERN, name)
     assert found is not None
     assert found.group(0).upper() == product
+
+
+@pytest.mark.parametrize("suffix", RADAR_SUFFIXES)
+def test_radar_files_are_indexed_under_every_suffix_that_is_downloaded(tmp_path, mock_spark, suffix):
+    h5_dir = tmp_path / "radar_precip"
+    h5_dir.mkdir()
+    (h5_dir / f"cpc2630112000_00060.001{suffix}").write_bytes(b"x")
+
+    _ingest_radar(mock_spark, tmp_path, "`main`", "`meteoswiss`", ("radar_precip",))
+
+    mock_spark.read.format.return_value.option.assert_called_once_with("pathGlobFilter", "*{.h5,.hdf5}")
 
 
 def test_radar_merge_backfills_products_an_earlier_run_left_empty(tmp_path, mock_spark):

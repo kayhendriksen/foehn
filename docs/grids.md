@@ -102,6 +102,7 @@ ds["TabsD"].sel(x=2_600_000, y=1_200_000, method="nearest")  # nearest grid cell
 | `variables` | `str` or `list[str]` | Restrict to these data variable(s) |
 | `match` | `str` | Keep only source files whose name contains this substring (required for GRIB2 and radar, where it must select one file) |
 | `data_dir` | `str` or `Path` | Root data directory (default `./data/meteoswiss`) |
+| `engine` | `str` | xarray backend to read the files with (default: the one for the dataset's format) |
 
 ---
 
@@ -219,6 +220,12 @@ The cube is written **incrementally** — one timestep appended at a time along
 `time` — so it stays dask-free and peak memory is a single file regardless of how
 many timesteps the match spans.
 
+A cube holds **one product**: the letters a filename starts with and, where it
+carries one, the accumulation period in minutes (`cpc…_00060`). A `match` that
+selects several is refused before anything is written, so start it with the
+letters of the product you want. A blank `match` is refused too, because it would
+select the whole collection.
+
 ---
 
 ## Writing to Zarr
@@ -263,6 +270,30 @@ With the default `mode="w"`, the complete replacement store is staged beside its
 destination and published only after a successful write. If opening, cubing,
 rechunking, or writing fails, an existing complete store is preserved.
 
+Replacing a store deletes what was at that path, so `to_zarr` refuses a `store=`
+(CLI: `--out`) that is a file, or a directory holding anything other than a Zarr
+store.
+
+### Appending
+
+`mode="a"` adds to an existing store and never changes what it already holds:
+
+- **Later timesteps** extend the `time` axis, for NetCDF grids and for GRIB2 cubes
+  (`stack=True`) that have one.
+- **Another variable** on exactly the same coordinates is added beside the others.
+- **Anything else is refused** with a `ValueError` before the store is touched:
+  timesteps that are already there or older, a different grid, a single GRIB2 or
+  radar field (it has no time axis to extend), and times the store's unit cannot
+  represent. MeteoSwiss's monthly grids each count `months since` their own
+  month, so they cannot share an axis either.
+
+The match is not trimmed for you, so narrow it to the new files:
+
+```python
+foehn.to_zarr("surface_derived_grid", match="rhiresd_ch01h.swiss.lv95_20230101", store="rain.zarr")
+foehn.to_zarr("surface_derived_grid", match="rhiresd_ch01h.swiss.lv95_20240101", store="rain.zarr", mode="a")
+```
+
 `mode="a"` writes directly into the existing store. This keeps append work and
 temporary disk usage proportional to the new data instead of copying the entire
 store first. Like other in-place append APIs, an interrupted append is not rolled
@@ -271,8 +302,12 @@ back automatically.
 A radar append checks each source file in the cumulative listing for its `match`.
 It hashes the compressed bytes and skips grid decoding for observations whose
 fingerprints match the store. A revised observation replaces the previous values
-at the same timestamp. New timestamps extend the cube. With `mode="a"`, a
-missing destination is created on the first write.
+at the same timestamp, unless CombiPrecip's quality code (the digit after the
+time in a `cpc` filename) is lower than that of the values already stored. New
+timestamps extend the cube. One older than the cube's
+last, such as a backfill, is put in its place: the cube is then rewritten once in
+time order, which temporarily needs disk space for a second copy. With `mode="a"`,
+a missing destination is created on the first write.
 
 ---
 

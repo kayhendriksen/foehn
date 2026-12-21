@@ -1,16 +1,20 @@
 """Tests for the CLI argument handling."""
 
+import os
 import re
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import patch
 
 import polars as pl
 import pytest
 
-from foehn import registry
+from foehn import cli, registry
 from foehn.cli import main
+from foehn.collections import COLLECTIONS
+from foehn.transfer import DownloadResult
 from foehn.workspace import Workspace
-from tests.fakes import InMemoryFetcher
+from tests.fakes import InMemoryFetcher, stac_collection, stac_item
 
 # The CLI no longer knows which handler serves which dataset — the registry does.
 # What is left to stub is the registry's two entry points plus the C6 climate
@@ -32,9 +36,8 @@ def _start_mocks():
         mocks[name.split(".")[-1]] = mock
     mocks["load_cursor"].return_value = None
     mocks["convert"].return_value = 0
-    # cmd_download reads result.failed from each download call to gate its cursor;
-    # give the download mock a clean (0-failure) DownloadResult by default.
-    mocks["download"].return_value.failed = 0
+    # cmd_download gates each dataset's cursor on the result it is handed.
+    mocks["download"].return_value = DownloadResult()
     return mocks, patchers
 
 
@@ -423,7 +426,6 @@ def test_a_dataset_that_fails_outright_does_not_stop_the_rest(tmp_path, capsys):
     which depends on this one — then skipped the whole day.
     """
     from foehn.fetch import FetchError
-    from foehn.transfer import DownloadResult
 
     def download(dataset, *_args, **_kwargs):
         if dataset == "smn_precip":
@@ -950,7 +952,7 @@ def test_the_librarys_log_goes_to_stderr_never_stdout(tmp_path, capsys):
     def download(*_args, **_kwargs):
         logging.getLogger("foehn.transfer").info("  [1/1] Downloaded: x.csv")
         logging.getLogger("foehn.transfer").warning("  Failed: y.csv")
-        return type("Result", (), {"failed": 0})()
+        return DownloadResult()
 
     with patch("foehn.registry.download", side_effect=download), patch("foehn.registry.convert", return_value=0):
         code, out, err = _main(["download", "smn", "--data-dir", str(tmp_path)], capsys)
@@ -966,7 +968,7 @@ def test_a_logged_error_is_labelled_and_survives_double_quiet(tmp_path, capsys):
 
     def download(*_args, **_kwargs):
         logging.getLogger("foehn.transfer").error("disk full")
-        return type("Result", (), {"failed": 0})()
+        return DownloadResult()
 
     with patch("foehn.registry.download", side_effect=download), patch("foehn.registry.convert", return_value=0):
         _, out, err = _main(["download", "smn", "-qq", "--data-dir", str(tmp_path)], capsys)
@@ -995,7 +997,7 @@ def test_quiet_silences_progress_before_or_after_the_subcommand(tmp_path, capsys
 
     def download(*_args, **_kwargs):
         logging.getLogger("foehn.transfer").info("  [1/1] Downloaded: x.csv")
-        return type("Result", (), {"failed": 0})()
+        return DownloadResult()
 
     with patch("foehn.registry.download", side_effect=download), patch("foehn.registry.convert", return_value=0):
         code, out, err = _main([*argv, "--data-dir", str(tmp_path)], capsys)
@@ -1022,7 +1024,7 @@ def test_verbose_shows_the_librarys_debug_log(tmp_path, capsys):
 
     def download(*_args, **_kwargs):
         logging.getLogger("foehn.fetch").debug("GET https://example")
-        return type("Result", (), {"failed": 0})()
+        return DownloadResult()
 
     with patch("foehn.registry.download", side_effect=download), patch("foehn.registry.convert", return_value=0):
         _, _, quiet_err = _main(["download", "smn", "--data-dir", str(tmp_path)], capsys)
@@ -1256,3 +1258,188 @@ def test_to_parquet_with_nothing_downloaded_says_so_once(tmp_path, capsys):
     assert code == 0
     assert err.count("nothing to convert") == 1
     assert "Parquet files saved to" not in err
+
+
+# --- list as CSV, whatever the filter leaves ---
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["--category", c] for c in "ACDE"] + [["--format", f] for f in ("CSV", "TXT", "NetCDF", "GRIB2", "HDF5")],
+    ids=lambda argv: argv[1],
+)
+def test_list_csv_works_for_every_filter(capsys, argv):
+    """No grid dataset has frequencies, and a column of only empty lists would not join."""
+    import io
+
+    import foehn
+
+    code, out, _ = _main(["list", *argv, "--output-format", "csv"], capsys)
+
+    assert code == 0
+    frame = pl.read_csv(io.StringIO(out), infer_schema=False)
+    key = argv[0].removeprefix("--")
+    wanted = [row for row in foehn.list_datasets() if row[key] == argv[1]]
+    assert wanted
+    assert frame["dataset"].to_list() == [row["dataset"] for row in wanted]
+    assert [f or "" for f in frame["frequencies"]] == [",".join(row["frequencies"]) for row in wanted]
+
+
+# --- stdout itself: its encoding, and a reader that has gone ---
+
+
+def _foehn(*argv, **kwargs):
+    import subprocess
+    import sys
+
+    # S603: this interpreter running the package under test, not input.
+    return subprocess.run([sys.executable, "-m", "foehn", *argv], check=False, **kwargs)  # noqa: S603
+
+
+def test_redirected_output_is_utf8_whatever_the_code_page(monkeypatch):
+    """Windows gives a redirected stdout cp1252, which has no box-drawing characters."""
+    import subprocess
+
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
+
+    done = _foehn("list", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    assert (done.returncode, done.stderr) == (0, b"")
+    assert "── A: " in done.stdout.decode("utf-8")
+
+
+def test_a_terminal_keeps_its_encoding_and_loses_only_what_it_lacks(monkeypatch):
+    """UTF-8 sent to a cp1252 terminal would garble the accents it can show."""
+    import io
+    import sys
+
+    class Terminal(io.TextIOWrapper):
+        def isatty(self):
+            return True
+
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", Terminal(raw, encoding="cp1252"))
+    with patch("foehn.cli.metadata", return_value=pl.DataFrame({"name": ["Genève"]})):
+        main(["metadata", "stations", "smn"])
+
+    assert "Genève" in raw.getvalue().decode("cp1252")
+    assert b"??????" in raw.getvalue()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a closed pipe is a different error on Windows")
+@pytest.mark.parametrize("argv", [["list"], ["version"], ["--version"], ["--help"], ["load", "--help"]], ids=" ".join)
+def test_short_output_into_a_closed_pipe_ends_quietly(argv):
+    """It was still buffered when the command finished, so only the interpreter's exit saw the pipe."""
+    import subprocess
+
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        done = _foehn(*argv, stdout=write_end, stderr=subprocess.PIPE)
+    finally:
+        os.close(write_end)
+
+    assert (done.returncode, done.stderr) == (141, b"")
+
+
+def test_a_stdout_the_command_closed_is_not_a_failure(monkeypatch):
+    """The MCP server closes stdout on its way out."""
+    import io
+    import sys
+
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    with patch("foehn.cli.metadata", side_effect=lambda *_: sys.stdout.close() or pl.DataFrame()):
+        main(["metadata", "stations", "smn"])
+
+
+# --- What a listing says about the cursor ---
+
+
+def _smn_item(fetcher, value, updated):
+    href = "https://data.geo.admin.ch/ogd-smn_ber_d_recent.csv"
+    fetcher.add_items(COLLECTIONS["smn"], [stac_item("ber", href, updated=updated)])
+    body = f"station_abbr;reference_timestamp;tre200d0\nBER;01.01.2026 00:00;{value}\n"
+    fetcher.add_body(href, body, etag=f"v{value}")
+
+
+def test_an_empty_listing_does_not_move_the_cursor(fetcher, tmp_path, monkeypatch, capsys):
+    """What was restated before the empty listing is older than a cursor moved past it, and was never fetched."""
+    fetcher.add_collection(COLLECTIONS["smn"], stac_collection(COLLECTIONS["smn"]))
+    days = iter(f"2026-03-0{day}T12:00:00+00:00" for day in (1, 3, 4))
+    monkeypatch.setattr("foehn.cli.run_watermark", lambda: next(days))
+    args = ["download", "smn", "--data-dir", str(tmp_path), "--no-parquet"]
+
+    _smn_item(fetcher, 1, "2026-03-01T00:00:00Z")
+    assert _main(args, capsys)[0] == 0
+    fetcher.add_items(COLLECTIONS["smn"], [])
+    code, _, err = _main(args, capsys)
+    # A season without hail radar is not a failed run.
+    assert code == 0
+    assert "lists no files" in err
+    _smn_item(fetcher, 2, "2026-03-02T00:00:00Z")
+    assert _main(args, capsys)[0] == 0
+
+    assert ";2" in (Workspace(tmp_path).bronze("smn") / "ogd-smn_ber_d_recent.csv").read_text()
+
+
+# --- Options ---
+
+
+@pytest.mark.parametrize(
+    ("argv", "quiet", "verbose"),
+    [
+        (["list"], 0, 0),
+        (["-q", "list"], 1, 0),
+        (["list", "-qq"], 2, 0),
+        (["-q", "list", "-q"], 2, 0),
+        (["-v", "list", "-q"], 1, 1),
+    ],
+)
+def test_counted_flags_add_up_across_the_subcommand(monkeypatch, capsys, argv, quiet, verbose):
+    seen = []
+    monkeypatch.setattr("foehn.cli.cmd_list", lambda args: seen.append((args.quiet, args.verbose)))
+
+    _main(argv, capsys)
+
+    assert seen == [(quiet, verbose)]
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "1.5"])
+def test_a_bad_number_is_described_in_words(capsys, value):
+    code, _, err = _main(["download", "smn", "--workers", value], capsys)
+
+    assert code == 2
+    assert f"must be a positive integer, got {value}" in err
+    assert "_positive_int" not in err
+
+
+# --- Exports ---
+
+
+def test_a_failed_export_keeps_the_previous_file(tmp_path, monkeypatch):
+    out = tmp_path / "out.csv"
+    out.write_text("previous")
+
+    def disk_full(_self, path):
+        Path(path).write_text("half", encoding="utf-8")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pl.DataFrame, "write_csv", disk_full)
+
+    with pytest.raises(OSError, match="disk full"):
+        cli._save_frame(pl.DataFrame({"a": [1]}), out)
+
+    assert out.read_text() == "previous"
+    assert list(tmp_path.iterdir()) == [out]
+
+
+def test_an_export_writes_through_a_link(tmp_path):
+    real = tmp_path / "real.csv"
+    real.write_text("previous")
+    link = tmp_path / "latest.csv"
+    link.symlink_to(real)
+
+    cli._save_frame(pl.DataFrame({"a": [1]}), link)
+
+    assert link.is_symlink()
+    assert real.read_text() == "a\n1\n"

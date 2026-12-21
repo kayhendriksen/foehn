@@ -27,13 +27,13 @@ def test_every_declared_dependency_is_reported():
     assert declared <= set(DEPENDENCIES)
 
 
-def test_versions_reports_installed_and_missing_dependencies():
+def test_versions_reports_installed_and_missing_dependencies(monkeypatch):
+    monkeypatch.setattr("foehn.versions.DEPENDENCIES", (*DEPENDENCIES, "not-installed"))
     info = versions()
 
     assert info["foehn"] == foehn.__version__
     assert info["dependencies"]["polars"] == pl.__version__
-    # dask is optional and not part of the test environment.
-    assert info["dependencies"]["dask"] is None
+    assert info["dependencies"]["not-installed"] is None
     json.dumps(info)  # serialisable as-is, for `foehn version --output-format json`
 
 

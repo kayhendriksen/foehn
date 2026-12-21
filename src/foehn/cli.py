@@ -18,6 +18,7 @@ hold throughout, the ones uv and ruff keep:
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import logging
 import os
@@ -29,7 +30,7 @@ from typing import TextIO
 
 import polars as pl
 
-from foehn import __version__, coherence, registry
+from foehn import __version__, atomicwrite, coherence, registry
 from foehn.api import METADATA_TABLES, list_datasets, metadata
 from foehn.collections import CATEGORIES, CATEGORY_LABELS, COLLECTIONS, DEFAULT_TIME_SLICE, suggest_dataset
 from foehn.fetch import DEFAULT_WORKERS, FetchError, default_fetcher
@@ -146,15 +147,16 @@ def _file_format(path: Path) -> str:
 def _save_frame(df: pl.DataFrame, path: Path) -> None:
     """Write a DataFrame to *path* in the format its suffix names."""
     file_format = _file_format(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if file_format == "parquet":
-        df.write_parquet(path, compression="zstd")
-    elif file_format == "csv":
-        df.write_csv(path)
-    elif file_format == "json":
-        df.write_json(path)
-    else:
-        df.write_ndjson(path)
+    # Resolved, so a link is written through rather than replaced by a file.
+    with atomicwrite.staged(path.resolve()) as tmp:
+        if file_format == "parquet":
+            df.write_parquet(tmp, compression="zstd")
+        elif file_format == "csv":
+            df.write_csv(tmp)
+        elif file_format == "json":
+            df.write_json(tmp)
+        else:
+            df.write_ndjson(tmp)
 
 
 def _print_table(df: pl.DataFrame) -> None:
@@ -185,18 +187,33 @@ def _print_table(df: pl.DataFrame) -> None:
 # --- Arguments ----------------------------------------------------------------
 
 
-def _positive_int(value: str) -> int:
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError(f"must be a positive integer, got {value}")
+def _whole_number(value: str, minimum: int, expected: str) -> int:
+    # argparse words a plain ValueError with the name of the function that raised it.
+    try:
+        number = int(value)
+    except ValueError:
+        number = minimum - 1
+    if number < minimum:
+        raise argparse.ArgumentTypeError(f"must be {expected}, got {value}")
     return number
+
+
+def _positive_int(value: str) -> int:
+    return _whole_number(value, 1, "a positive integer")
 
 
 def _non_negative_int(value: str) -> int:
-    number = int(value)
-    if number < 0:
-        raise argparse.ArgumentTypeError(f"must be zero or more, got {value}")
-    return number
+    return _whole_number(value, 0, "zero or more")
+
+
+# Marks a counted flag given after the subcommand in the parsed namespace.
+_AFTER_SUBCOMMAND = "_after_subcommand"
+
+
+def _add_up_repeats(args: argparse.Namespace) -> None:
+    """Count ``foehn -q list -q`` as the two flags it is."""
+    for name in ("quiet", "verbose"):
+        setattr(args, name, getattr(args, name) + getattr(args, name + _AFTER_SUBCOMMAND, 0))
 
 
 def _global_options(*, root: bool) -> argparse.ArgumentParser:
@@ -204,23 +221,27 @@ def _global_options(*, root: bool) -> argparse.ArgumentParser:
 
     The copies attached to each subcommand default to ``SUPPRESS``: argparse
     parses a subcommand into a fresh namespace and copies every attribute it set
-    over the parent's, so a real default there would reset a ``-q`` given before
-    the subcommand.
+    over the parent's, so a real default there would reset a ``--color`` given
+    before the subcommand. The counted flags are kept apart for the same reason,
+    and added up by :func:`_add_up_repeats`.
     """
+    after = "" if root else _AFTER_SUBCOMMAND
     parser = argparse.ArgumentParser(add_help=False)
     group = parser.add_argument_group("global options")
     group.add_argument(
         "-q",
         "--quiet",
         action="count",
-        default=0 if root else argparse.SUPPRESS,
+        dest=f"quiet{after}",
+        default=0,
         help="Print no progress; repeat (-qq) to silence warnings too",
     )
     group.add_argument(
         "-v",
         "--verbose",
         action="count",
-        default=0 if root else argparse.SUPPRESS,
+        dest=f"verbose{after}",
+        default=0,
         help="Print debug detail from the library",
     )
     group.add_argument(
@@ -306,9 +327,10 @@ def cmd_list(args: argparse.Namespace) -> None:
         _write_json(rows)
         return
     if args.output_format == "csv":
-        frame = pl.DataFrame(rows, schema=list(rows[0]) if rows else ["dataset"])
-        lists = [name for name, dtype in frame.schema.items() if isinstance(dtype, pl.List)]
-        _write_frame(frame.with_columns(pl.col(lists).list.join(",")), "csv")
+        # Joined before Polars sees them: a column of nothing but empty lists has
+        # no string type to join, and every grid dataset's frequencies are empty.
+        flat = [{k: ",".join(v) if isinstance(v, list) else v for k, v in row.items()} for row in rows]
+        _write_frame(pl.DataFrame(flat, schema=list(rows[0]) if rows else ["dataset"]), "csv")
         return
 
     if not rows:
@@ -364,7 +386,7 @@ def cmd_download(args: argparse.Namespace) -> None:
         try:
             # Convert exactly the Bronze generation this download completed.
             with coherence.refresh_lock(workspace.bronze(ds)):
-                ds_download_failures = registry.download(
+                result = registry.download(
                     ds,
                     workspace,
                     time_slice=time_slices,
@@ -372,7 +394,8 @@ def cmd_download(args: argparse.Namespace) -> None:
                     workers=args.workers,
                     force=full_refresh,
                     fetcher=fetcher,
-                ).failed
+                )
+                ds_download_failures = result.failed
                 ds_failures = 0 if ds_download_failures or args.no_parquet else registry.convert(ds, workspace)
         except Exception as exc:  # noqa: BLE001 - one Dataset's failure is reported, not allowed to stop the rest
             # Ending the run here would leave every Dataset after this one
@@ -386,7 +409,8 @@ def cmd_download(args: argparse.Namespace) -> None:
         download_failures += ds_download_failures
         failures += ds_failures
         if ds_download_failures == ds_failures == 0:
-            advance_cursor(workspace, ds, time_slices, watermark)
+            if not result.listed_nothing:
+                advance_cursor(workspace, ds, time_slices, watermark)
         else:
             # Don't advance this Dataset's cursor if anything failed — otherwise
             # the next run filters out the still-broken items as "already seen". A
@@ -690,7 +714,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  foehn load smn --station BER --frequency d\n"
             "  foehn load smn --station BER SMA --frequency h -n 50\n"
             "  foehn load smn --station BER --frequency d --output-format csv > ber.csv\n"
-            "  foehn load smn --station BER --frequency d --year 2025 -o ber-2025.parquet"
+            "  foehn load smn --station BER --frequency d --time-slice historical --year 2025 -o ber-2025.parquet"
         ),
     )
     sub_load.add_argument("dataset", help="Dataset name (e.g. 'smn')")
@@ -854,6 +878,30 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _encode_stdout() -> None:
+    """Make sure stdout can carry what the commands print.
+
+    Python encodes a redirected stdout in the locale's code page, cp1252 on most
+    Windows machines, which has neither the tables' rules nor every name in the
+    data: ``foehn list > out.txt`` died part-way. Files and pipes get UTF-8, as
+    ``--output`` writes. A terminal keeps the encoding it displays, and shows a
+    character that encoding lacks as ``?``.
+    """
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is None or codecs.lookup(sys.stdout.encoding).name == "utf-8":
+        return
+    if sys.stdout.isatty():
+        reconfigure(errors="replace")
+    else:
+        reconfigure(encoding="utf-8")
+
+
+def _flush_stdout() -> None:
+    # Closed is not an error: the MCP server closes stdout when its client goes.
+    if sys.stdout is not None and not sys.stdout.closed:
+        sys.stdout.flush()
+
+
 def _silence_stdout() -> None:
     """Point stdout at /dev/null so the interpreter's exit-time flush cannot raise again."""
     try:
@@ -864,13 +912,22 @@ def _silence_stdout() -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
+    _encode_stdout()
     parser = build_parser()
-    args = parser.parse_args(argv)
-    console = _console(args)
-    _configure_logging(console, verbose=args.verbose)
+    console = Console()
 
     try:
-        args.func(args)
+        try:
+            args = parser.parse_args(argv)
+            _add_up_repeats(args)
+            console = _console(args)
+            _configure_logging(console, verbose=args.verbose)
+            args.func(args)
+        finally:
+            # Here rather than at interpreter exit, where output short enough to
+            # still be buffered met a closed pipe too late for the handlers below
+            # to see. Around the parsing too, which prints --help and --version.
+            _flush_stdout()
     except CliError as exc:
         console.error(str(exc), hint=exc.hint)
         sys.exit(EXIT_FAILURE)
