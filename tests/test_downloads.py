@@ -252,17 +252,21 @@ def test_csv_download_prunes_stale_etags(tmp_path):
     assert etags[current] == '"v1"'
 
 
-def test_csv_download_incremental_run_does_not_prune(tmp_path):
-    """With ``since`` the item list is partial — never prune from it."""
+@pytest.mark.parametrize("failing", [False, True], ids=["clean", "failed"])
+def test_an_incremental_run_prunes_etags_only_when_it_is_clean(tmp_path, failing):
+    """``since`` narrows what is fetched, not what is listed, so it is the failure that counts."""
     stale = "https://data.geo.admin.ch/ch.meteoschweiz.ogd-smn/tst/ogd-smn_tst_d_now.csv"
     save_etags(Workspace(tmp_path), {stale: '"keep"'})
     url = "https://data.geo.admin.ch/ch.meteoschweiz.ogd-smn/tst/ogd-smn_tst_d_recent.csv"
     fake = _fake([_stac_item(url, updated="2026-02-01T00:00:00Z")])
     _serve(fake, etag='"v1"')
+    if failing:
+        fake.fail(url)
 
-    registry.download("smn", Workspace(tmp_path), since="2026-01-01T00:00:00Z", fetcher=fake)
+    result = registry.download("smn", Workspace(tmp_path), since="2026-01-01T00:00:00Z", fetcher=fake)
 
-    assert load_etags(Workspace(tmp_path))[stale] == '"keep"'
+    assert result.complete is not failing
+    assert (stale in load_etags(Workspace(tmp_path))) is failing
 
 
 def test_csv_download_since_filter(tmp_path):
@@ -1396,13 +1400,16 @@ def test_a_file_put_back_at_its_first_address_is_fetched_again(tmp_path):
     """The first address answered 304 for bytes the second one had since replaced."""
     collection = COLLECTIONS["smn"]
     urls = [f"https://data.geo.admin.ch/{folder}/{collection}/ogd-smn_ber_d_recent.csv" for folder in "ab"]
+    broken = f"https://data.geo.admin.ch/{collection}/ogd-smn_zur_d_recent.csv"
     fake = _fake([])
+    # A file that fails every time keeps the runs from being clean, so none of them
+    # drops the ETags of what is no longer listed.
+    fake.fail(broken)
     for url in urls:
         fake.add_body(url, f"station_abbr\n{url}\n", etag=f"etag-{url}")
 
     for day, url in enumerate((urls[0], urls[1], urls[0]), start=1):
-        fake.add_items(collection, [stac_item("ber", url, updated=f"2026-03-0{day}T00:00:00Z")])
-        # Incremental, so the listing is partial and prunes no ETag.
+        fake.add_items(collection, [stac_item("ber", url, broken, updated=f"2026-03-0{day}T00:00:00Z")])
         registry.download("smn", Workspace(tmp_path), since="2026-01-01T00:00:00Z", fetcher=fake)
 
     assert urls[0] in (Workspace(tmp_path).bronze("smn") / "ogd-smn_ber_d_recent.csv").read_text()

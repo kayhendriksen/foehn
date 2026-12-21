@@ -69,8 +69,6 @@ def record_listing(bronze: Path, names: list[str], *, now: datetime | None = Non
 
     Unreadable earlier evidence restarts every wait rather than shortening one.
     """
-    if not names:
-        return
     now = now or datetime.now(UTC)
     listed = set(names)
     earlier = _read(bronze)

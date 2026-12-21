@@ -60,9 +60,19 @@ class DownloadResult:
     listed_nothing: bool = False
     """The Collection listed no file of this kind, so this run says nothing about what changed.
 
-    Not a failure: the hail radar is empty out of season. But a cursor moved past
-    an empty listing would skip whatever was restated before it.
+    Not a failure: the hail radar is empty out of season.
     """
+
+    @property
+    def complete(self) -> bool:
+        """Whether this run saw everything there is and fetched all it wanted of it.
+
+        The one test of a run that later ones may build on: only then is a file that
+        is not listed really gone, and only then may ``since`` move past this run. A
+        cursor moved past a failure, or past an empty listing, skips whatever was
+        restated before it.
+        """
+        return self.failed == 0 and not self.listed_nothing
 
     def __add__(self, other: DownloadResult) -> DownloadResult:
         """Combine two results, for callers that run more than one pass.

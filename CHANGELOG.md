@@ -84,7 +84,8 @@ changes**. The same notes are published with each
   page without a list of items ended the listing early and passed for the whole
   of it, and pages that linked back to one another never ended. `foehn download`
   also no longer records a dataset as checked when its listing comes back empty:
-  files published in the meantime were then never downloaded.
+  files published in the meantime were then never downloaded. Python callers who
+  keep their own `since` can test the new `DownloadResult.complete` for the same.
 - **A partly downloaded local forecast run no longer replaces a complete one.**
   After two such runs in a row, `foehn to-parquet` and the Delta ingest took them
   for the usual size, and wrote a table without the missing parameters.

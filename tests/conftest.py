@@ -120,3 +120,32 @@ def write_odim_composite(
             dwhat.attrs["unit"] = unit
         if long_name is not None:
             f.create_group("how").create_group("MeteoSwiss").attrs["long_name"] = long_name
+
+
+def write_grib2_members(path, members):
+    """A tiny regular-grid GRIB2 file holding one field per ensemble member."""
+    eccodes = pytest.importorskip("eccodes")
+    import numpy as np
+
+    with path.open("wb") as stream:
+        for number in members:
+            gid = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+            for key, value in {
+                "Ni": 3,
+                "Nj": 2,
+                "latitudeOfFirstGridPointInDegrees": 47.0,
+                "longitudeOfFirstGridPointInDegrees": 7.0,
+                "latitudeOfLastGridPointInDegrees": 46.0,
+                "longitudeOfLastGridPointInDegrees": 9.0,
+                "iDirectionIncrementInDegrees": 1.0,
+                "jDirectionIncrementInDegrees": 1.0,
+                "shortName": "2t",
+                "productDefinitionTemplateNumber": 1,
+                "perturbationNumber": number,
+                "numberOfForecastsInEnsemble": 3,
+                "typeOfEnsembleForecast": 0 if number == 0 else 1,
+            }.items():
+                eccodes.codes_set(gid, key, value)
+            eccodes.codes_set_values(gid, np.arange(6, dtype=float) + number)
+            eccodes.codes_write(gid, stream)
+            eccodes.codes_release(gid)

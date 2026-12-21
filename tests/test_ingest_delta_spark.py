@@ -15,20 +15,26 @@ import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 
+import polars as pl
+import polars.selectors as cs
 import pytest
+from polars.testing import assert_frame_equal
 
 pytest.importorskip("pyspark", reason="pyspark not installed (the databricks extra)")
 pytest.importorskip("delta", reason="delta-spark not installed (the databricks extra)")
 
 # Imported only once pyspark is known to be there.
+import foehn
 from foehn.meteocsv import read_normals_txt
 from foehn.retention import RETIREMENT_GRACE, record_listing
+from foehn.workspace import Workspace
 from scripts.ingest_delta import (
     _ingest_climate_normals,
     _ingest_collection,
     _ingest_radar,
     _write_to_delta,
 )
+from tests.published import in_order, publish
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 CATALOG = "`spark_catalog`"
@@ -82,6 +88,42 @@ def test_a_collection_lands_as_a_commented_delta_table(spark, tmp_path):
     comments = {row["col_name"]: row["comment"] for row in spark.sql(f"DESCRIBE TABLE {table}").collect()}
     assert comments["tre200d0"] == "Param A en [°C]"
     assert spark.table(_table("smn_meta_parameters")).count() == 6  # one row per parameter in the fixture
+
+
+@pytest.mark.parametrize(
+    ("dataset", "table"),
+    [
+        ("smn", "smn_d_recent"),
+        ("forecast_local", "forecast_local"),
+        ("climate_scenarios", "climate_scenarios"),
+        ("climate_scenarios_indoor", "climate_scenarios_indoor"),
+    ],
+)
+def test_a_delta_table_reads_back_as_the_table_load_returns(spark, fetcher, tmp_path, dataset, table):
+    """test_every_kind compares what is handed to Spark; this is what comes out again."""
+    publish(fetcher, dataset, tmp_path / "published")
+    loaded = foehn.load(dataset)
+    foehn.download(dataset, data_dir=tmp_path)
+
+    tally = _ingest_collection(spark, dataset, Workspace(tmp_path).bronze(dataset), CATALOG, SCHEMA)
+
+    assert tally.failed == 0
+    stored = pl.from_arrow(spark.table(_table(table)).toArrow())
+    # An instant in Spark, UTC without saying so in foehn.
+    stored = stored.with_columns(cs.datetime().dt.convert_time_zone("UTC").dt.replace_time_zone(None))
+    assert_frame_equal(in_order(stored), in_order(loaded))
+
+
+def test_timestamps_are_stored_as_utc_whatever_the_session_time_zone(spark):
+    """Read as Zurich time, noon UTC was stored as 10:00 UTC in summer."""
+    zone = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "Europe/Zurich")
+        _write_to_delta(spark, pl.DataFrame({"at": [datetime(2026, 7, 1, 12)]}), _table("instants"))
+        spark.conf.set("spark.sql.session.timeZone", "UTC")
+        assert spark.table(_table("instants")).selectExpr("CAST(at AS STRING)").first()[0] == "2026-07-01 12:00:00"
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", zone)
 
 
 def test_a_chunked_group_is_published_whole_and_its_staging_table_dropped(spark, tmp_path):

@@ -408,14 +408,13 @@ def cmd_download(args: argparse.Namespace) -> None:
             continue
         download_failures += ds_download_failures
         failures += ds_failures
-        if ds_download_failures == ds_failures == 0:
-            if not result.listed_nothing:
-                advance_cursor(workspace, ds, time_slices, watermark)
-        else:
+        if ds_download_failures or ds_failures:
             # Don't advance this Dataset's cursor if anything failed — otherwise
             # the next run filters out the still-broken items as "already seen". A
             # failed asset within an unchanged item would never be retried.
             held_back.append(ds)
+        elif result.complete:
+            advance_cursor(workspace, ds, time_slices, watermark)
 
     if held_back:
         reasons = []
@@ -540,7 +539,7 @@ def cmd_open(args: argparse.Namespace) -> None:
         args.dataset,
         variables=args.variables,
         match=args.match,
-        data_dir=Workspace.resolve(args.data_dir).root,
+        data_dir=args.data_dir,
     )
     print(ds)
 
@@ -552,7 +551,7 @@ def cmd_to_zarr(args: argparse.Namespace) -> None:
         args.dataset,
         variables=args.variables,
         match=args.match,
-        data_dir=Workspace.resolve(args.data_dir).root,
+        data_dir=args.data_dir,
         store=args.out,
         stack=args.stack is not None,
     )

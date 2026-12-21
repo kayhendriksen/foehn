@@ -91,8 +91,9 @@ def _changed_since(updated: str, cutoff: datetime) -> bool:
 Pruner = Callable[[Path, list[Asset]], list[str]]
 """``(dataset's Bronze directory, the Collection's full listing) -> names deleted``.
 
-Called only after a clean run, with the Dataset's lock held, so nothing is
-reading or replacing the files it removes. Without one, Bronze only ever grew:
+Called only after a clean run over a listing that held files, with the Dataset's
+lock held, so nothing is reading or replacing the files it removes. Without one,
+Bronze only ever grew:
 a forecast run is ~1 GB, and a station MeteoSwiss stopped publishing kept its
 rolling files in every later table.
 """
@@ -110,9 +111,6 @@ def prune_unlisted_rolling(out_dir: Path, listed: list[Asset]) -> list[str]:
     Only those: a ``historical`` or unsliced file is still a correct record of
     what was measured, and nothing upstream will ever serve it again.
     """
-    if not listed:
-        # An empty listing is a broken one, not a Collection to empty Bronze for.
-        return []
     names = {asset.name for asset in listed}
     record_listing(out_dir, sorted(names))
     return _delete(
@@ -336,7 +334,7 @@ def stac_download(
             wanted = _after_cursor(wanted, items, cutoff, out_dir, forced)
             if since and not wanted:
                 logger.info("  Nothing changed — skipping")
-                if result.failed == 0:
+                if result.complete:
                     _prune(prune, out_dir, every)
                 return result
             names = [asset.name for asset in wanted]
@@ -395,20 +393,18 @@ def stac_download(
                 # CSV repairs are independent. Keep only unsuccessful repairs
                 # pending, so one failed station does not refetch its siblings.
                 coherence.clear(out_dir, fetched.filenames)
-            # Only a clean run, too: after a failure the partial run on disk may
-            # be the newest thing there is, and nothing is lost by waiting.
-            if result.failed == fetched.failed == 0:
+            result += fetched
+            # What is no longer listed goes, files and ETags alike, and only after a
+            # clean run: after a failure the partial run on disk may be the newest
+            # thing there is, and nothing is lost by waiting. ``every`` is the whole
+            # Collection even with ``since``, which narrows what is fetched from it.
+            if result.complete:
                 _prune(prune, out_dir, every)
-
             if etag_run is not None:
-                # Only on a clean full listing: with ``since`` the item list is
-                # partial, and after failures the universe may be incomplete.
-                # An empty one says nothing about which ETags are stale.
-                whole = since is None and fetched.failed == 0 and bool(every)
-                listed = {a.href for a in [*every, *metadata]} if whole else None
+                listed = {a.href for a in [*every, *metadata]} if result.complete else None
                 etag_run.commit(collection_id, listed=listed)
 
-        return result + fetched
+        return result
 
     return download
 

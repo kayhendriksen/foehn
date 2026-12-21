@@ -7,7 +7,7 @@ import warnings
 from unittest.mock import patch
 
 import pytest
-from conftest import write_odim_composite
+from conftest import write_grib2_members, write_odim_composite
 
 import foehn
 from foehn import grids
@@ -1654,35 +1654,6 @@ def test_a_timestep_written_twice_in_one_call_is_revised_not_duplicated(tmp_path
         assert cube["acrr"].values[0, 0, 0] == 7.0
 
 
-def _write_grib2_members(path, members):
-    """A tiny regular-grid GRIB2 file holding one field per ensemble member."""
-    eccodes = pytest.importorskip("eccodes")
-    import numpy as np
-
-    with path.open("wb") as stream:
-        for number in members:
-            gid = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
-            for key, value in {
-                "Ni": 3,
-                "Nj": 2,
-                "latitudeOfFirstGridPointInDegrees": 47.0,
-                "longitudeOfFirstGridPointInDegrees": 7.0,
-                "latitudeOfLastGridPointInDegrees": 46.0,
-                "longitudeOfLastGridPointInDegrees": 9.0,
-                "iDirectionIncrementInDegrees": 1.0,
-                "jDirectionIncrementInDegrees": 1.0,
-                "shortName": "2t",
-                "productDefinitionTemplateNumber": 1,
-                "perturbationNumber": number,
-                "numberOfForecastsInEnsemble": 3,
-                "typeOfEnsembleForecast": 0 if number == 0 else 1,
-            }.items():
-                eccodes.codes_set(gid, key, value)
-            eccodes.codes_set_values(gid, np.arange(6, dtype=float) + number)
-            eccodes.codes_write(gid, stream)
-            eccodes.codes_release(gid)
-
-
 @requires("xarray", "cfgrib", "zarr")
 def test_a_control_and_an_ensemble_file_cube_along_number(tmp_path):
     """The control file's ``number`` is a scalar; the ensemble file's is already a dimension."""
@@ -1691,8 +1662,8 @@ def test_a_control_and_an_ensemble_file_cube_along_number(tmp_path):
     from foehn.grids import cube_grib2
 
     control, ensemble = tmp_path / "ctrl.grib2", tmp_path / "perturb.grib2"
-    _write_grib2_members(control, [0])
-    _write_grib2_members(ensemble, [1, 2])
+    write_grib2_members(control, [0])
+    write_grib2_members(ensemble, [1, 2])
     store = tmp_path / "cube.zarr"
 
     cube_grib2(

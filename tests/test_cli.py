@@ -4,14 +4,17 @@ import os
 import re
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import polars as pl
 import pytest
 
+import foehn
 from foehn import cli, registry
 from foehn.cli import main
-from foehn.collections import COLLECTIONS
+from foehn.collections import COLLECTIONS, STAC_API_BASE
+from foehn.fetch import FetchError, HttpFetcher
+from foehn.state import load_cursor, load_etags
 from foehn.transfer import DownloadResult
 from foehn.workspace import Workspace
 from tests.fakes import InMemoryFetcher, stac_collection, stac_item
@@ -468,7 +471,8 @@ def test_an_interrupt_still_stops_the_whole_download(tmp_path, capsys):
 def test_an_interrupt_stops_the_download_even_when_its_progress_cannot_be_saved(tmp_path, capsys):
     """A full disk replaced the interrupt with an OSError, read as one Dataset's failure."""
     fake = InMemoryFetcher()
-    fake.any_items, fake.any_collection = [], {"assets": {}}
+    fake.any_items = [stac_item("tst", "https://data.geo.admin.ch/ogd-smn_tst_d_recent.csv")]
+    fake.any_collection = {"assets": {}}
     with (
         patch("foehn.cli.default_fetcher", return_value=fake),
         patch("foehn.downloads.fetch_all", side_effect=KeyboardInterrupt) as fetched,
@@ -1380,6 +1384,75 @@ def test_an_empty_listing_does_not_move_the_cursor(fetcher, tmp_path, monkeypatc
     assert _main(args, capsys)[0] == 0
 
     assert ";2" in (Workspace(tmp_path).bronze("smn") / "ogd-smn_ber_d_recent.csv").read_text()
+
+
+class _PagedSession:
+    """Serves a two-page smn listing over HTTP, whose second page can be made to fail with a 200."""
+
+    PAGE = "https://data.geo.admin.ch/api/stac/v1/page-2"
+    STATIONS = ("ber", "zur")
+
+    def __init__(self):
+        self.version = 1
+        self.broken = False
+
+    def _json(self, url):
+        smn = COLLECTIONS["smn"]
+        if url == f"{STAC_API_BASE}/collections/{smn}":
+            return stac_collection(smn)
+        if url == self.PAGE and self.broken:
+            return {"code": 500, "description": "try again later"}
+        station = self.STATIONS[url == self.PAGE]
+        href = f"https://data.geo.admin.ch/{smn}/ogd-smn_{station}_d_recent.csv"
+        links = [] if url == self.PAGE else [{"rel": "next", "href": self.PAGE}]
+        return {"features": [stac_item(station, href, updated=f"2026-03-0{self.version}T00:00:00Z")], "links": links}
+
+    def get(self, url, headers=None, **_kwargs):
+        response = MagicMock(status_code=200, headers={"ETag": f"v{self.version}"})
+        if url.endswith(".csv"):
+            response.content = f"version {self.version}".encode()
+            response.status_code = 304 if (headers or {}).get("If-None-Match") == f"v{self.version}" else 200
+        else:
+            response.json.return_value = self._json(url)
+        return response
+
+
+def test_a_listing_that_breaks_off_is_made_up_for_by_the_next_run(tmp_path, monkeypatch, capsys):
+    """From the HTTP response to the files, the cursor and the exit status, through both front ends.
+
+    Taken for the whole listing, the first page alone deleted the other station's
+    file and moved the cursor past the change that station had not been given yet.
+    """
+    session = _PagedSession()
+    http = HttpFetcher()
+    monkeypatch.setattr(http, "_session", lambda: session)
+    monkeypatch.setattr("foehn.fetch._default_fetcher", http)
+    days = iter(f"2026-03-0{day}T12:00:00+00:00" for day in range(1, 5))
+    monkeypatch.setattr("foehn.cli.run_watermark", lambda: next(days))
+    args = ["download", "smn", "--data-dir", str(tmp_path), "--no-parquet"]
+    workspace = Workspace(tmp_path)
+
+    def held():
+        files = {path.name: path.read_text() for path in workspace.bronze("smn").glob("*.csv")}
+        return files, load_etags(workspace), load_cursor(workspace, "smn", ["recent"])
+
+    assert _main(args, capsys)[0] == 0
+    before = held()
+    assert list(before[0].values()) == ["version 1"] * 2
+
+    session.version, session.broken = 2, True
+    code, _, err = _main(args, capsys)
+    assert code == 1
+    assert "did not return a page of items" in err
+    with pytest.raises(FetchError, match="did not return a page of items"):
+        foehn.download("smn", data_dir=tmp_path, since=before[2])
+    assert held() == before
+
+    session.broken = False
+    assert _main(args, capsys)[0] == 0
+    files, _, cursor = held()
+    assert list(files.values()) == ["version 2"] * 2
+    assert cursor != before[2]
 
 
 # --- Options ---
