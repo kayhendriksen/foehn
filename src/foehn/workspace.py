@@ -108,7 +108,8 @@ class Workspace:
 
         The name encodes both so two filtered slices of one collection do not
         overwrite each other. The order and repetition of *variables* do not
-        change what is stored, so they do not change the name. Takes the facts
+        change what is stored — :func:`~foehn.grids.select_variables` refuses the
+        selections where they would — so they do not change the name. Takes the facts
         the name is made of rather than a finished name: how they are spelled is
         this module's rule.
         """

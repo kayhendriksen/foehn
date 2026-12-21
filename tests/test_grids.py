@@ -2089,3 +2089,40 @@ def test_stores_of_different_variables_live_side_by_side(fetcher, tmp_path):
     for store, name in ((first, "a"), (second, "b")):
         with xr.open_zarr(store) as ds:
             assert set(ds.data_vars) == {name}
+
+
+@pytest.mark.parametrize(
+    "variables",
+    [["time.hour", "valid_time.hour"], ["valid_time.hour", "time.hour"], ["hour", "time.hour"], ["time.hour", "hour"]],
+)
+def test_two_selectors_that_would_share_one_name_are_refused(variables):
+    """xarray keeps the last one, so the order decided the values while the store name ignored it."""
+    xr = pytest.importorskip("xarray")
+    import numpy as np
+
+    time = np.array(["2026-01-01T00", "2026-01-01T01"], dtype="datetime64[ns]")
+    closed = []
+    ds = xr.Dataset(
+        {"pr": ("time", [1.0, 2.0]), "hour": ("time", [7, 8])},
+        coords={"time": time, "valid_time": ("time", time + np.timedelta64(5, "h"))},
+    )
+    ds.set_close(lambda: closed.append(True))
+
+    with pytest.raises(ValueError, match=r"would both be stored as 'hour'"):
+        grids.select_variables(ds, variables)
+
+    assert closed == [True]
+
+
+def test_selectors_that_keep_their_own_names_combine():
+    xr = pytest.importorskip("xarray")
+    import numpy as np
+
+    time = np.array(["2026-01-01T03"], dtype="datetime64[ns]")
+    ds = xr.Dataset({"pr": ("time", [1.0]), "a.hour": ("time", [9])}, coords={"time": time})
+
+    selected = grids.select_variables(ds, ["pr", "time.hour", "a.hour", "time.year", "pr"])
+
+    assert selected["hour"].item() == 3
+    assert selected["a.hour"].item() == 9
+    assert set(selected.variables) == {"pr", "hour", "a.hour", "year", "time"}

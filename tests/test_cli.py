@@ -1,5 +1,6 @@
 """Tests for the CLI argument handling."""
 
+import re
 from datetime import datetime
 from unittest.mock import patch
 
@@ -8,6 +9,8 @@ import pytest
 
 from foehn import registry
 from foehn.cli import main
+from foehn.workspace import Workspace
+from tests.fakes import InMemoryFetcher
 
 # The CLI no longer knows which handler serves which dataset — the registry does.
 # What is left to stub is the registry's two entry points plus the C6 climate
@@ -458,6 +461,22 @@ def test_an_interrupt_still_stops_the_whole_download(tmp_path, capsys):
 
     assert code == 130
     assert [c.args[0] for c in downloaded.call_args_list] == ["smn"]
+
+
+def test_an_interrupt_stops_the_download_even_when_its_progress_cannot_be_saved(tmp_path, capsys):
+    """A full disk replaced the interrupt with an OSError, read as one Dataset's failure."""
+    fake = InMemoryFetcher()
+    fake.any_items, fake.any_collection = [], {"assets": {}}
+    with (
+        patch("foehn.cli.default_fetcher", return_value=fake),
+        patch("foehn.downloads.fetch_all", side_effect=KeyboardInterrupt) as fetched,
+        patch("foehn.state.write_text", side_effect=OSError(28, "No space left on device")),
+    ):
+        code, _, err = _main(["download", "smn", "pollen", "--data-dir", str(tmp_path)], capsys)
+
+    assert code == 130
+    assert fetched.call_count == 1
+    assert "Could not save the progress of smn" in err
 
 
 def test_each_clean_dataset_advances_its_own_cursor(tmp_path):
@@ -1153,12 +1172,19 @@ def test_a_polars_error_is_one_line_not_a_traceback(capsys):
 # --- to-parquet: isolation, and saying what was converted ---
 
 
+def _bronze_csv(workspace, dataset, name="ber_d_recent"):
+    path = workspace.bronze(dataset) / f"ogd-{dataset}_{name}.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("station_abbr;reference_timestamp;tre200d0\nBER;01.01.2026 00:00;1.5\n", encoding="utf-8")
+
+
 def test_to_parquet_goes_on_after_a_dataset_that_raises(tmp_path, capsys):
     """The first error used to end the run, leaving every later dataset unconverted."""
 
     def convert(dataset, workspace):
         if dataset == "smn":
             raise ValueError("bad CSV")
+        _bronze_csv(workspace, dataset)
         out = workspace.parquet(dataset)
         out.mkdir(parents=True)
         (out / f"{dataset}_d.parquet").touch()
@@ -1178,8 +1204,50 @@ def test_to_parquet_names_the_datasets_it_had_nothing_to_convert_for(tmp_path, c
 
     assert code == 0
     assert "smn: nothing to convert; run 'foehn download smn' first" in err
-    assert "radar_precip: gridded datasets have no Parquet output; use 'foehn to-zarr radar_precip'" in err
+    assert "radar_precip: gridded datasets have no Parquet output" in err
     assert "Parquet files saved to" not in err
+
+
+@pytest.mark.parametrize("dataset", registry.grid_datasets())
+def test_the_to_zarr_command_to_parquet_suggests_is_one_that_runs(dataset, tmp_path, capsys):
+    """It left out ``--match``, which most grid datasets refuse to run without."""
+    _, _, err = _main(["to-parquet", dataset, "--data-dir", str(tmp_path)], capsys)
+    suggested = re.search(r"'foehn (to-zarr [^']+)'", err)
+    assert suggested is not None
+
+    with patch("foehn.grids.GridReader.open_dataset", side_effect=ValueError("reached the reader")) as opened:
+        _main([*suggested[1].split(), "--data-dir", str(tmp_path)], capsys)
+
+    assert opened.call_args.args == (dataset,)
+    assert opened.call_args.kwargs["match"] == "NAME"
+
+
+@pytest.mark.parametrize("bronze", ["absent", "empty", "metadata only"])
+def test_to_parquet_does_not_take_old_output_for_a_conversion(bronze, tmp_path, capsys):
+    """Parquet left over from an earlier run was reported as saved with nothing in Bronze."""
+    workspace = Workspace(tmp_path)
+    if bronze == "empty":
+        workspace.bronze("smn").mkdir(parents=True)
+    elif bronze == "metadata only":
+        _bronze_csv(workspace, "smn", name="meta_stations")
+    old = workspace.parquet("smn") / "smn_d_historical.parquet"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"from an earlier run")
+
+    code, _, err = _main(["to-parquet", "smn", "--data-dir", str(tmp_path)], capsys)
+
+    assert code == 0
+    assert "smn: nothing to convert; run 'foehn download smn' first" in err
+    assert "Parquet files saved to" not in err
+    assert old.read_bytes() == b"from an earlier run"
+
+
+def test_to_parquet_reports_output_that_was_already_current(tmp_path, capsys):
+    _bronze_csv(Workspace(tmp_path), "smn")
+    for _ in range(2):
+        code, _, err = _main(["to-parquet", "smn", "--data-dir", str(tmp_path)], capsys)
+        assert code == 0
+        assert "Parquet files saved to" in err
 
 
 def test_to_parquet_with_nothing_downloaded_says_so_once(tmp_path, capsys):

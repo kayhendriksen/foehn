@@ -8,8 +8,9 @@ one whichever path a kind takes.
 
 from __future__ import annotations
 
+import contextlib
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,20 @@ def _banner(title: str, out_dir: Path) -> None:
     logger.info("%s", title)
     logger.info("Output dir: %s", out_dir)
     logger.info("%s", "=" * 60)
+
+
+@contextlib.contextmanager
+def _keeping_progress(dataset: str) -> Generator[None]:
+    """Save what an interrupted batch finished, without replacing the interrupt.
+
+    Runs while an exception is on its way out. An error raised in here would
+    take its place, and ``foehn download`` would read a Ctrl-C as one Dataset's
+    failure and go on to the next. Not saving only costs a repeated download.
+    """
+    try:
+        yield
+    except Exception as exc:  # noqa: BLE001 - whatever went wrong, the interrupt matters more
+        logger.warning("  Could not save the progress of %s: %s", dataset, exc)
 
 
 def _since_instant(since: str | None) -> datetime | None:
@@ -341,10 +356,11 @@ def stac_download(
                 # Ctrl-C: keep the ETags of the files that finished, or the next
                 # run downloads every one of them again.
                 if etag_run is not None:
-                    etag_run.commit(collection_id)
-                    # An invalidated file had its ETag dropped above, so one that
-                    # is back in the store has been repaired.
-                    coherence.clear(out_dir, [a.name for a in wanted if a.href in etag_run.values])
+                    with _keeping_progress(dataset):
+                        etag_run.commit(collection_id)
+                        # An invalidated file had its ETag dropped above, so one that
+                        # is back in the store has been repaired.
+                        coherence.clear(out_dir, [a.name for a in wanted if a.href in etag_run.values])
                 raise
             # Only a run that finished can say the set is whole again.
             if coherent and fetched.failed == 0:
@@ -399,7 +415,7 @@ def _download_metadata_assets(
             for asset in assets:
                 etag_run.values.pop(asset.href, None)
         try:
-            return fetch_all(
+            result = fetch_all(
                 assets,
                 out_dir,
                 fetcher=fetcher,
@@ -408,9 +424,13 @@ def _download_metadata_assets(
                 etags=etag_run.values,
                 label="metadata file",
             )
-        finally:
-            # Also on Ctrl-C, for the files that finished before it.
-            etag_run.commit(COLLECTIONS[dataset])
+        except BaseException:
+            # Ctrl-C: keep the ETags of the files that finished before it.
+            with _keeping_progress(dataset):
+                etag_run.commit(COLLECTIONS[dataset])
+            raise
+        etag_run.commit(COLLECTIONS[dataset])
+        return result
 
 
 def download_metadata(

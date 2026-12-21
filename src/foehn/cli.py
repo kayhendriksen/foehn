@@ -430,7 +430,7 @@ def cmd_to_parquet(args: argparse.Namespace) -> None:
             continue
         if failures:
             failed = True
-        elif any(workspace.parquet(ds).glob("*.parquet")):
+        elif registry.has_sources(ds, workspace) and any(workspace.parquet(ds).glob("*.parquet")):
             converted = True
         else:
             empty.append(ds)
@@ -440,7 +440,11 @@ def cmd_to_parquet(args: argparse.Namespace) -> None:
     # found nothing at all.
     for ds in empty if args.datasets else []:
         if registry.spec(ds).is_grid:
-            console.warning(f"{ds}: gridded datasets have no Parquet output; use 'foehn to-zarr {ds}'")
+            # With --match because most of them refuse to run without it.
+            console.warning(
+                f"{ds}: gridded datasets have no Parquet output; use "
+                f"'foehn to-zarr {ds} --match NAME', where NAME is part of the filenames you want"
+            )
         else:
             console.warning(f"{ds}: nothing to convert; run 'foehn download {ds}' first")
     if converted:
