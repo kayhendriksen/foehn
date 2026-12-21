@@ -34,6 +34,7 @@ from foehn.collections import (
     DERIVED_TIMESTAMP_KINDS,
     NO_GRANULARITY_KINDS,
     DatasetKind,
+    forecast_parameter_from_filename,
     forecast_run_from_filename,
     granularity_from_filename,
     kind,
@@ -393,7 +394,22 @@ def derive_timestamp(frame: _Frame, dataset: str) -> _Frame:
 FORECAST_JOIN_KEYS = ("point_id", "point_type_id", "Date")
 
 
-def join_forecast_frames(frames: Sequence[_Frame]) -> _Frame:
+def _under_its_parameter(frame: _Frame, filename: str) -> _Frame:
+    """Name a forecast file's extra columns after its parameter: ``flag`` becomes ``flag_tre200h0``.
+
+    Every file of a run can carry a column of that name, and says something else
+    with it. Renamed in each file rather than where two of them clash, so a
+    column's name does not depend on which other files are joined.
+    """
+    parameter = forecast_parameter_from_filename(filename)
+    columns = frame.collect_schema().names()
+    if parameter not in columns:
+        return frame
+    extra = [column for column in columns if column not in {*FORECAST_JOIN_KEYS, parameter}]
+    return cast("_Frame", frame.rename({column: f"{column}_{parameter}" for column in extra}))
+
+
+def join_forecast_frames(frames: Sequence[_Frame], filenames: Sequence[str]) -> _Frame:
     """Join one Forecast run's per-parameter files: a row per point and time.
 
     Shared by the load path, the Parquet converter and the Delta ingestion.
@@ -402,15 +418,19 @@ def join_forecast_frames(frames: Sequence[_Frame]) -> _Frame:
     lazy for LazyFrames — the explicit form of ``pl.concat(how="align")``, which
     picks its keys from whatever columns the frames happen to share. A
     ``reference_timestamp`` the per-file scan derived is dropped and derived
-    once on the result, so it is neither a join key nor duplicated.
+    once on the result, so it is neither a join key nor duplicated. *filenames*
+    are the frames' own, in the same order: they say which parameter each holds.
     """
     keys = list(FORECAST_JOIN_KEYS)
-    stripped = [frame.drop("reference_timestamp", strict=False) for frame in frames]
+    stripped = [
+        _under_its_parameter(cast("_Frame", frame.drop("reference_timestamp", strict=False)), filename)
+        for frame, filename in zip(frames, filenames, strict=True)
+    ]
     joined = reduce(lambda left, right: left.join(right, on=keys, how="full", coalesce=True), stripped)
     return add_forecast_local_timestamp(cast("_Frame", joined.sort(keys)))
 
 
-def combine_frames(frames: Sequence[_Frame], dataset: str) -> _Frame:
+def combine_frames(frames: Sequence[_Frame], dataset: str, filenames: Sequence[str]) -> _Frame:
     """Combine one group's per-file frames into the group's table.
 
     Shared by the Parquet converter and the Delta ingestion script, which must
@@ -418,7 +438,7 @@ def combine_frames(frames: Sequence[_Frame], dataset: str) -> _Frame:
     joined, every other kind's files are rows and are stacked.
     """
     if kind(dataset) is DatasetKind.FORECAST_CSV:
-        return join_forecast_frames(frames)
+        return join_forecast_frames(frames, filenames)
     return pl.concat(frames, how="diagonal_relaxed")
 
 

@@ -49,7 +49,7 @@ import threading
 import time
 import uuid
 import warnings
-from collections.abc import Callable, Generator, Hashable
+from collections.abc import Callable, Generator, Hashable, Mapping
 from dataclasses import asdict, dataclass, field
 from functools import partial
 from pathlib import Path
@@ -723,13 +723,42 @@ def _reads_back(xr: ModuleType, new: xr.Variable, stored: xr.Variable) -> bool:
         return bool(decoded.equals(xr.Variable(new.dims, new.values)))
 
 
+# How MeteoSwiss writes "no dimension". Its satellite products went from the number
+# 1.0 to the text "1", so one series carries both.
+_DIMENSIONLESS = frozenset({"1.0", "1", "-"})
+
+
+def _units(ds: xr.Dataset) -> dict[Hashable, str]:
+    """The unit of each variable that states one."""
+    units = {name: str(var.attrs.get("units", "")) for name, var in ds.variables.items()}
+    return {name: "1" if unit in _DIMENSIONLESS else unit for name, unit in units.items() if unit}
+
+
+def _refuse_other_units(ds: xr.Dataset, stored: Mapping[Hashable, str], store: Path) -> None:
+    """Raise ValueError if *store* would state another unit for *ds*'s values than they are in.
+
+    xarray keeps the attributes a store has and converts nothing, so 2 cm written
+    into a store of millimetres read back as 2 mm. Numbers that state no unit are
+    refused there too. A store that states none claims nothing, and is left to be
+    extended: radar cubes written by foehn 0.5.0 are like that.
+    """
+    ours = _units(ds)
+    for name, unit in stored.items():
+        if name in ds.variables and ours.get(name) != unit:
+            raise ValueError(
+                f"{store.name} holds {str(name)!r} in {unit!r} and the data being written has it in "
+                f"{ours.get(name, 'no stated unit')!r}, which would read back as {unit!r}. {_REBUILD}"
+            )
+
+
 def _plan_append(ds: xr.Dataset, store: Path, mode: str) -> str | None:
     """The dimension to append *ds* to *store* along, or None if it only adds variables.
 
     Left to itself, xarray's append mode overwrites every variable the two share:
     writing January to a store of December left January alone. So a write that
     would change what the store holds is refused here, before anything is
-    touched. ``r+`` exists to overwrite values, so only its times are checked.
+    touched. ``r+`` exists to overwrite values, so only its times and units are
+    checked.
     """
     xr = _require_xarray()
     with _opened_store(xr, store) as existing:
@@ -741,10 +770,15 @@ def _plan_append(ds: xr.Dataset, store: Path, mode: str) -> str | None:
             # since" its own month, so two different months both read 0.
             return ours.attrs.get("units_noncf") == theirs.attrs.get("units_noncf") and ours.equals(theirs)
 
+        _refuse_other_units(ds, _units(existing), store)
         garbled = [n for n in shared if not _reads_back(xr, ds.variables[n], existing.variables[n])]
         if mode != "r+":
+            # A dimension without coordinates has only its size to compare, and
+            # xarray writes a variable of another size without complaint: the
+            # store then no longer opens.
+            resized = any(existing.sizes.get(dim, size) != size for dim, size in ds.sizes.items())
             # Smallest first, so a differing time axis settles it before any field is read.
-            if all(unchanged(name) for name in shared):
+            if not resized and all(unchanged(name) for name in shared):
                 return None
             _refuse_unless_later(ds, existing, store, unchanged)
         if garbled:
@@ -771,6 +805,14 @@ def _refuse_unless_later(
         single = "time" in overwritten and not existing["time"].dims
         hint = " It holds one timestep; to collect several, build a new store with stack=True." if single else ""
         raise ValueError(f'mode="a" would overwrite {overwritten} in {store.name}, not add to them.{hint} {_REBUILD}')
+    sizes = {
+        str(dim): (existing.sizes[dim], size)
+        for dim, size in ds.sizes.items()
+        if dim != "time" and existing.sizes.get(dim, size) != size
+    }
+    if sizes:
+        differing = ", ".join(f"{dim} ({held} in the store, {new} here)" for dim, (held, new) in sorted(sizes.items()))
+        raise ValueError(f"The data being appended is on another grid than {store.name}: {differing}. {_REBUILD}")
     if ours != theirs or "time" not in ours:
         raise ValueError(
             f"{store.name} holds {sorted(map(str, theirs))} along time and the data being appended "
@@ -1103,8 +1145,8 @@ def _source_fingerprint(data: bytes) -> str:
     return hashlib.blake2b(data, digest_size=16).hexdigest()
 
 
-def _time_axis(xr: ModuleType, store: Path) -> dict[int, int]:
-    """Where each timestep sits on an existing cube's time axis; empty if there is no cube.
+def _held(xr: ModuleType, store: Path) -> tuple[dict[int, int], dict[Hashable, str]]:
+    """Where each timestep sits on an existing cube's time axis, and its units; empty if there is no cube.
 
     Refuses an axis that repeats a timestamp. Stores written before revisions
     were resolved per observation can hold the same instant twice — once per
@@ -1112,9 +1154,10 @@ def _time_axis(xr: ModuleType, store: Path) -> dict[int, int]:
     correction. It is rebuilt, not guessed at.
     """
     if not _is_zarr_store(store):
-        return {}
+        return {}, {}
     with _opened_store(xr, store) as existing:
         stamps = _timestamps(existing) if "time" in existing.coords else []
+        units = _units(existing)
     axis = {stamp: position for position, stamp in enumerate(stamps)}
     if len(axis) < len(stamps):
         raise ValueError(
@@ -1123,7 +1166,7 @@ def _time_axis(xr: ModuleType, store: Path) -> dict[int, int]:
             'whichever copy came first. Rebuild it with mode="w" (the default), e.g. '
             'foehn.to_zarr(dataset, match=..., stack=True, mode="w").'
         )
-    return axis
+    return axis, units
 
 
 @dataclass
@@ -1145,6 +1188,17 @@ class _CubeHistory:
 
     series: str | None = None
     """The product the cube holds, or None if it was written before that was recorded."""
+
+    def raise_quality(self, key: str, quality: int | None) -> bool:
+        """Record *quality* for a timestep whose values stay as they are; whether that is news.
+
+        A better code can come with the very same bytes. Unrecorded, the timestep
+        stayed open to a later file that is worse than what it is known to hold.
+        """
+        if quality is None or quality <= self.qualities.get(key, -1):
+            return False
+        self.qualities[key] = quality
+        return True
 
     @classmethod
     def read(cls, store: Path) -> _CubeHistory:
@@ -1279,7 +1333,7 @@ def cube_radar(
     extending = mode not in {"w", "w-"}
     # Read once and kept in step below, so a call costs one pass over the axis
     # however many timesteps it revises.
-    axis = _time_axis(xr, store) if extending else {}
+    axis, units = _held(xr, store) if extending else ({}, {})
     history = _CubeHistory.read(store) if extending else _CubeHistory()
     chosen = _one_file_per_observation(files)
     history.series = _single_series(chosen, store, history.series)
@@ -1294,14 +1348,18 @@ def cube_radar(
     try:
         # Radar filenames embed a zero-padded timestamp, so lexical order is chronological.
         for path in chosen:
+            name = _RadarName.parse(path.name)
+            quality = name.quality if name is not None else None
             data = path.read_bytes()
             fingerprint = _source_fingerprint(data)
             known_time = known_times.get(fingerprint)
             # A previous file in this call may already have revised this timestamp.
-            unchanged = known_time is not None and history.sources[known_time] == fingerprint
+            if known_time is not None and history.sources[known_time] != fingerprint:
+                known_time = None
             # Each composite has one data variable. Let xarray resolve other names,
             # including virtual coordinates such as time.year.
-            if unchanged and (not requested_fields or requested_fields == {odim.composite_variable(data)}):
+            if known_time is not None and (not requested_fields or requested_fields == {odim.composite_variable(data)}):
+                changed |= history.raise_quality(known_time, quality)
                 continue
             ds = odim.open_composite(xr, path, data=data)
             if "time" not in ds.coords:
@@ -1310,14 +1368,16 @@ def cube_radar(
             # in memory. Same rule as everywhere else, hence the same call.
             ds = select_variables(ds, variables).expand_dims("time")
             ds["time"].encoding.update(_STACK_TIME_ENCODING)
+            _refuse_other_units(ds, units, store)
+            if not axis:
+                units = _units(ds)
 
             # A composite is one instant.
             (stamp,) = _timestamps(ds)
             key = str(stamp)
-            name = _RadarName.parse(path.name)
-            quality = name.quality if name is not None else None
             if stamp in axis:
                 if history.sources.get(key) == fingerprint:
+                    changed |= history.raise_quality(key, quality)
                     logger.debug("%s: already in %s and unchanged, not appending again", path.name, store.name)
                     continue
                 if quality is not None and quality < history.qualities.get(key, quality):

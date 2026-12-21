@@ -62,8 +62,10 @@ changes**. The same notes are published with each
   same shape silently replaced the earlier data, and a single radar field could
   be stored under a date days away. Later timesteps now extend NetCDF grids and
   GRIB2 cubes along `time`, and anything that would change existing data raises
-  `ValueError`. If you have used `mode="a"` on these, check that the store still
-  holds its earlier timesteps, and rebuild it if not.
+  `ValueError`. So does data in another unit than the store's, which would read
+  back as the store's own, and a variable on a grid of another size, after which
+  the store could not be opened. If you have used `mode="a"` on these, check that
+  the store still holds its earlier timesteps, and rebuild it if not.
 - **`to_zarr` refuses a `store=`/`--out` path that is not a Zarr store.** Pointed
   at an ordinary directory, it deleted everything in it.
 - Radar cubes stay in time order when an older timestep is appended. It used to
@@ -94,8 +96,8 @@ changes**. The same notes are published with each
   missing from an extracted archive is restored as well.
 - A radar cube refuses to mix products or accumulation periods, and an append no
   longer replaces a CombiPrecip timestep with one of lower quality. Both are
-  recorded in the store, so a cube written before this has no protection for the
-  timesteps it already holds.
+  recorded in the store. In a cube written before this, a timestep is protected
+  once an append has seen its file again.
 - A blank `match=` is refused. `stack=True` on a radar dataset would have
   downloaded the whole collection for it.
 - `--output` replaces a file only once the new one is complete. A full disk used
@@ -108,7 +110,9 @@ changes**. The same notes are published with each
 - A station CSV with a header and no rows no longer turns the timestamps of the
   whole table into text.
 - Local forecast files that share an extra column are joined on the forecast's
-  own keys. Rows were doubled when the extra column differed.
+  own keys. Rows were doubled when the extra column differed, and three such files
+  could not be joined at all. Each file's copy is named after its parameter, e.g.
+  `flag_tre200h0`.
 - `foehn to-parquet` finds the files an indoor-scenario archive keeps in folders,
   as `foehn.load` does, and counts only successful conversions as converted.
 - Radar files ending in `.hdf5`, and a grid file listed twice, can be opened.

@@ -358,6 +358,26 @@ def test_a_column_two_forecast_files_share_does_not_double_the_rows(fetcher):
     assert (df["temp"][0], df["rain"][0]) == (5, 5)
 
 
+def test_a_column_every_forecast_file_has_is_kept_once_per_parameter(fetcher):
+    """The second clash asked polars for a second ``flag_right``, and the load failed."""
+    collection = COLLECTIONS["forecast_local"]
+    fetcher.add_collection(collection, stac_collection(collection))
+    urls = [f"https://data.geo.admin.ch/vnut12.lssw.202612210000.{name}.csv" for name in ("aaa", "bbb", "ccc")]
+    for flag, url in enumerate(urls):
+        fetcher.add_body(url, f"point_id;point_type_id;Date;flag;{url[-7:-4]}\n1;1;202612211200;{flag};5\n")
+    fetcher.add_items(collection, [stac_item("day", *urls)])
+
+    df = foehn.load("forecast_local")
+    assert df.select("flag_aaa", "flag_bbb", "flag_ccc").rows() == [(0, 1, 2)]
+    assert not {"flag", "flag_right"} & set(df.columns)
+
+    # The name is the same whichever files are read, and says which are needed.
+    fetcher.gets.clear()
+    some = foehn.load("forecast_local", columns=["aaa", "flag_bbb"])
+    assert some.select("aaa", "flag_bbb").rows() == [(5, 1)]
+    assert [url for url in fetcher.gets if "vnut12" in url] == urls[:2]
+
+
 def test_forecast_columns_follow_the_first_file(fetcher):
     """The timestamp each file derives stays beside it, whatever joins the files."""
     collection = COLLECTIONS["forecast_local"]

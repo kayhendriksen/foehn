@@ -1607,8 +1607,8 @@ def test_the_time_axis_of_a_store_without_one_is_empty(tmp_path):
     timeless = tmp_path / "timeless.zarr"
     xr.Dataset({"v": ("x", np.arange(3.0))}, coords={"x": [0, 1, 2]}).to_zarr(timeless, consolidated=False)
 
-    assert grids._time_axis(xr, timeless) == {}
-    assert grids._time_axis(xr, tmp_path / "absent.zarr") == {}
+    assert grids._held(xr, timeless)[0] == {}
+    assert grids._held(xr, tmp_path / "absent.zarr") == ({}, {})
 
 
 @requires("xarray", "h5py", "pyproj", "zarr")
@@ -2082,6 +2082,68 @@ def test_append_adds_a_variable_on_the_same_axes(december):
         assert (ds.temp == 9).all()
 
 
+@pytest.mark.parametrize(
+    ("dims", "shape"),
+    [(("y", "x"), (2, 4)), (("time",), (30,)), (("time", "y", "x"), (31, 3, 3))],
+    ids=["static", "time", "field"],
+)
+@pytest.mark.parametrize("labelled", [True, False], ids=["coordinates", "bare"])
+def test_a_variable_of_another_size_is_refused(tmp_path, labelled, dims, shape):
+    """Without coordinates there was nothing to compare, and the store never opened again."""
+    xr = pytest.importorskip("xarray")
+    pytest.importorskip("zarr")
+    import numpy as np
+
+    store = tmp_path / "rain.zarr"
+    held = _daily("2025-12-01", 31, value=1.0)
+    grids.write_zarr(held if labelled else held.drop_vars(["time", "y", "x"]), store)
+
+    with pytest.raises(ValueError, match=r"another grid|different lengths"):
+        grids.write_zarr(xr.Dataset({"temp": (dims, np.ones(shape))}), store, mode="a")
+
+    with xr.open_zarr(store) as ds:
+        assert set(ds.data_vars) == {"rain"}
+        assert (ds.rain == 1).all()
+
+
+def _measured_in(ds, unit, name="rain"):
+    ds[name].attrs = {} if unit is None else {"units": unit}
+    return ds
+
+
+@pytest.mark.parametrize("unit", ["cm", None], ids=["other", "unstated"])
+@pytest.mark.parametrize(("mode", "first"), [("a", "2026-01-01"), ("r+", "2025-12-01")])
+def test_values_in_another_unit_are_refused(tmp_path, mode, first, unit):
+    """The store kept its own unit, so 2 cm read back as 2 mm."""
+    xr = pytest.importorskip("xarray")
+    store = tmp_path / "rain.zarr"
+    grids.write_zarr(_measured_in(_daily("2025-12-01", 31, value=1.0), "mm"), store)
+
+    with pytest.raises(ValueError, match="holds 'rain' in 'mm'"):
+        grids.write_zarr(_measured_in(_daily(first, 31, value=2.0), unit), store, mode=mode)
+
+    with xr.open_zarr(store) as ds:
+        assert ds.sizes["time"] == 31
+        assert (ds.rain == 1).all()
+
+
+@pytest.mark.parametrize(
+    ("held", "added"),
+    [("mm", "mm"), (1.0, "1"), (None, "mm")],
+    ids=["same", "dimensionless-respelled", "store-states-none"],
+)
+def test_units_that_do_not_contradict_the_store_are_appended(tmp_path, held, added):
+    """MeteoSwiss's satellite series changed how they write "no dimension" along the way."""
+    xr = pytest.importorskip("xarray")
+    store = tmp_path / "rain.zarr"
+    grids.write_zarr(_measured_in(_daily("2025-12-01", 31, value=1.0), held), store)
+
+    grids.write_zarr(_measured_in(_daily("2026-01-01", 31, value=2.0), added), store, mode="a")
+
+    with xr.open_zarr(store) as ds:
+        assert ds.sizes["time"] == 62
+
+
 @pytest.mark.parametrize("mode", ["a", "r+"])
 def test_times_the_stores_unit_cannot_hold_are_refused(december, mode):
     """xarray wrote 06:00 as "6" beside "days since", so it read back as six days later."""
@@ -2318,6 +2380,66 @@ def test_an_append_keeps_the_better_combiprecip_revision(tmp_path):
         grids.cube_radar([source], store, mode="a")
         with xr.open_zarr(store) as cube:
             assert cube["acrr"].values.ravel().tolist() == [expected] * 6
+
+
+@requires("xarray", "h5py", "pyproj", "zarr")
+@pytest.mark.parametrize("variables", [None, ["acrr", "x"]], ids=["whole", "decoded-to-select"])
+def test_a_better_quality_code_counts_even_when_the_values_are_the_same(tmp_path, variables):
+    """The identical file was skipped with its code, so a poorer revision replaced it later."""
+    import xarray as xr
+
+    first = _composite(tmp_path, "cpc2613000000_00060.001.h5", "000000", 42.0)
+    best = tmp_path / "cpc2613000009_00060.001.h5"
+    best.write_bytes(first.read_bytes())
+    poorer = _composite(tmp_path, "cpc2613000001_00060.001.h5", "000000", 1.0)
+    store = tmp_path / "cube.zarr"
+
+    grids.cube_radar([first], store, variables=variables)
+    for source in (best, poorer, first):
+        grids.cube_radar([source], store, mode="a", variables=variables)
+
+    assert list(grids._CubeHistory.read(store).qualities.values()) == [9]
+    with xr.open_zarr(store) as cube:
+        assert cube["acrr"].values.ravel().tolist() == [42.0] * 6
+
+
+@requires("xarray", "h5py", "pyproj", "zarr")
+@pytest.mark.parametrize("time", ["000500", "000000"], ids=["new-timestep", "revision"])
+def test_a_composite_in_another_unit_is_refused(tmp_path, time):
+    import xarray as xr
+
+    values = [[1.0] * 3] * 2
+    first, other = tmp_path / "cpc2613000001_00060.001.h5", tmp_path / f"cpc26130{time[:4]}2_00060.001.h5"
+    write_odim_composite(first, unit="mm", values=values)
+    write_odim_composite(other, unit="cm", values=values, time=time)
+    store = tmp_path / "cube.zarr"
+    grids.cube_radar([first], store)
+
+    with pytest.raises(ValueError, match="holds 'acrr' in 'mm'"):
+        grids.cube_radar([other], store, mode="a")
+    if time != "000000":
+        with pytest.raises(ValueError, match="holds 'acrr' in 'mm'"):
+            grids.cube_radar([first, other], tmp_path / "new.zarr")
+
+    with xr.open_zarr(store) as cube:
+        assert cube.sizes["time"] == 1
+
+
+@requires("xarray", "h5py", "pyproj", "zarr")
+def test_a_cube_from_before_units_were_recorded_is_still_extended(tmp_path):
+    """foehn 0.5.0 did not read a composite's unit, so its cubes state none."""
+    import xarray as xr
+
+    first, second = tmp_path / "cpc2613000001_00060.001.h5", tmp_path / "cpc2613000051_00060.001.h5"
+    write_odim_composite(first)
+    write_odim_composite(second, unit="mm", time="000500")
+    store = tmp_path / "cube.zarr"
+    grids.cube_radar([first], store)
+
+    grids.cube_radar([first, second], store, mode="a")
+
+    with xr.open_zarr(store) as cube:
+        assert cube.sizes["time"] == 2
 
 
 @requires("xarray", "h5py", "pyproj", "zarr")

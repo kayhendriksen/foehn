@@ -282,10 +282,11 @@ store.
   (`stack=True`) that have one.
 - **Another variable** on exactly the same coordinates is added beside the others.
 - **Anything else is refused** with a `ValueError` before the store is touched:
-  timesteps that are already there or older, a different grid, a single GRIB2 or
-  radar field (it has no time axis to extend), and times the store's unit cannot
-  represent. MeteoSwiss's monthly grids each count `months since` their own
-  month, so they cannot share an axis either.
+  timesteps that are already there or older, a different grid, values in another
+  unit than the store's, a single GRIB2 or radar field (it has no time axis to
+  extend), and times the store's unit cannot represent. MeteoSwiss's monthly
+  grids each count `months since` their own month, so they cannot share an axis
+  either.
 
 The match is not trimmed for you, so narrow it to the new files:
 

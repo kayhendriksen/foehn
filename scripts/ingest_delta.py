@@ -114,14 +114,13 @@ def _scan_and_collect(dataset: str, files: list[Path], metadata_types: dict[str,
     collect fails — e.g. when a column has mixed types that only the
     fallback's per-column Float64 override can handle.
     """
+    names = [path.name for path in files]
     lazy_frames = [scan_dataset_csv(path, dataset, metadata_types=metadata_types) for path in files]
-
-    combined = combine_frames(lazy_frames, dataset)
     try:
-        return combined.collect(engine="streaming")
+        return combine_frames(lazy_frames, dataset, names).collect(engine="streaming")
     except (pl.exceptions.ComputeError, pl.exceptions.SchemaError):
         frames = [read_dataset_csv(path, dataset, metadata_types=metadata_types) for path in files]
-        return combine_frames(frames, dataset)
+        return combine_frames(frames, dataset, names)
 
 
 # What a Delta column name may not contain unless the table maps its columns by name.

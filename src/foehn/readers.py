@@ -18,7 +18,7 @@ import io
 import threading
 import zipfile
 import zlib
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Collection, Generator, Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from typing import Any, Protocol
@@ -477,6 +477,11 @@ def _forecast_points(dataset: str, stations: frozenset[str], fetcher: Fetcher) -
     return points
 
 
+def _adds_any(parameter: str | None, columns: Collection[str]) -> bool:
+    """Whether *parameter*'s file adds one of *columns*: its own, or an extra one named after it."""
+    return parameter is not None and any(c == parameter or c.endswith(f"_{parameter}") for c in columns)
+
+
 def read_forecast(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.DataFrame:
     """Newest Forecast run: one row per point and time, every parameter a column.
 
@@ -501,7 +506,7 @@ def read_forecast(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.Dat
         wanted = {*filters.columns, *([filters.drop_null] if filters.drop_null else [])}
         # Narrow only when something is left: a column that names no parameter
         # is reported by the column check below, not as a missing run.
-        narrowed = [asset for asset in run if forecast_parameter_from_filename(asset.name) in wanted]
+        narrowed = [asset for asset in run if _adds_any(forecast_parameter_from_filename(asset.name), wanted)]
         run = narrowed or run
     points = _forecast_points(dataset, filters.stations, fetcher) if filters.stations is not None else None
     budget = _Budget(dataset, filters.max_bytes)
@@ -515,10 +520,10 @@ def read_forecast(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.Dat
         return apply_time_filters(derive_timestamp(frame, dataset), filters)
 
     frames = _fetch_frames(_fetch, hrefs(run), filters.workers)
-    df = join_forecast_frames(frames)
+    df = join_forecast_frames(frames, [asset.name for asset in run])
     _require_filter_columns(parameters.union(df.columns), filters)
     # The join derives the timestamp again, last. Leave it where each file has it.
-    first = frames[0].columns
+    first = [column for column in frames[0].columns if column in df.columns]
     return df.select(*first, pl.exclude(first))
 
 

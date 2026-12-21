@@ -3,7 +3,7 @@
 For the tests that hold several stages to the same answer: a fixture each would
 let the stages disagree without any test noticing. The tabular ones carry the
 irregularities the stages have to agree on — a station with no rows, a value that
-is missing, a point-time one parameter file lacks, a column two of them share, an
+is missing, a point-time one parameter file lacks, a column they all share, an
 archive with a folder.
 """
 
@@ -32,6 +32,7 @@ _TABLES: dict[str, dict[str, str | bytes]] = {
     },
     "forecast_local": {
         "vnut12.lssw.202612210000.rre150h0.csv": "point_id;point_type_id;Date;flag;rre150h0\n1;1;202612210100;1;0.2\n",
+        "vnut12.lssw.202612210000.sre000h0.csv": "point_id;point_type_id;Date;flag;sre000h0\n1;1;202612210200;3;60\n",
         "vnut12.lssw.202612210000.tre200h0.csv": (
             "point_id;point_type_id;Date;flag;tre200h0\n1;1;202612210100;2;10.5\n1;1;202612210200;2;11\n"
         ),

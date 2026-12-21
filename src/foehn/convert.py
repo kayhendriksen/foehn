@@ -211,7 +211,7 @@ def _convert_standard_group(collection_key: str, metadata_types: dict[str, type[
         while True:
             try:
                 lazy_frames = [scan_standard_csv(f, schema_overrides=overrides) for f in group.sources]
-                combined = combine_frames(lazy_frames, collection_key)
+                combined = combine_frames(lazy_frames, collection_key, [f.name for f in group.sources])
                 combined = derive_timestamp(combined, collection_key)
                 _write_parquet_atomic(combined, group)
                 break
