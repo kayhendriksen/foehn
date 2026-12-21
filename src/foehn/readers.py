@@ -1,20 +1,14 @@
 """The three tabular read paths, and the query they all take.
 
-``download`` and ``convert`` route through :mod:`foehn.registry`; loading used to
-route through an if-ladder in ``api`` instead, because hoisting the readers into
-the registry would have inverted ``registry → api``. The fix was not to hoist but
-to drop: these readers depend on ``assets``, ``archives``, ``meteocsv`` and
-``fetch``, never on ``api``, so they sit *below* the registry and
+These readers depend on ``assets``, ``archives``, ``meteocsv`` and ``fetch``,
+never on ``api``, so they sit *below* :mod:`foehn.registry` and
 :class:`~foehn.registry.KindSpec` can carry a ``load`` adapter beside its
-``download`` and ``convert`` ones. All three pipeline stages now route the
-same way.
+``download`` and ``convert`` ones.
 
 Each :class:`Reader` fetches, parses and then finishes its frame: the filters
 that apply uniformly — ``drop_null``, ``columns``, ``sort``, ``limit`` and the
-calendar predicates — run in :meth:`Reader.finish`. They used to run in
-``api.load`` instead, which meant ``registry.load`` handed back a half-filtered
-frame and the two schema facts that pass needs, ``key_columns`` and
-``sort_column``, sat on ``KindSpec`` where only ``api`` ever read them.
+calendar predicates — run in :meth:`Reader.finish`, so ``registry.load`` hands
+back a complete one.
 """
 
 from __future__ import annotations
@@ -26,7 +20,7 @@ import zipfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Protocol
+from typing import Any, Protocol
 
 import polars as pl
 
@@ -59,12 +53,9 @@ SORT_ORDERS = ("asc", "desc")
 class Filters:
     """One load query, normalised.
 
-    The eleven filter arguments used to be spelled out at every level: the public
-    ``load``, each of the three readers, both shared filter passes, the CLI's
-    kwargs ladder and both MCP tools. Packing them once — behind the public
-    signature, which is unchanged — means the readers take one parameter, and the
-    station/granularity normalisation that was written out three times happens
-    here instead.
+    The filter arguments are packed once, behind the public keyword signature, so
+    the readers take one parameter and station/granularity normalisation happens
+    in one place.
     """
 
     stations: frozenset[str] | None = None
@@ -107,9 +98,7 @@ class Filters:
         """Normalise the public keyword arguments into one value.
 
         An empty list means "no filter", not "match nothing" — the latter is
-        never what a caller wants, and the MCP layer used to strip empty lists on
-        ``load()``'s behalf. The archive and preamble readers used to read an
-        empty list the other way and error out; they now agree with the main path.
+        never what a caller wants.
         """
         months = _as_tuple(month)
         start = _parse_date_bound(date_from, "date_from")
@@ -174,7 +163,7 @@ def _lower_set(value: str | list[str] | None) -> frozenset[str] | None:
     return frozenset(v.strip().lower() for v in ([value] if isinstance(value, str) else value))
 
 
-def _as_tuple(value: str | int | Iterable[str] | Iterable[int] | None) -> tuple | None:
+def _as_tuple(value: str | int | Iterable[str] | Iterable[int] | None) -> tuple[Any, ...] | None:
     if value is None:
         return None
     if isinstance(value, (str, int)):
@@ -235,11 +224,9 @@ class Reader:
     """How one tabular :class:`~foehn.collections.DatasetKind` becomes a DataFrame.
 
     Constructed in :data:`~foehn.registry.KINDS`, exactly as
-    :class:`~foehn.grids.GridReader` is. ``key_columns`` and ``sort_column`` used
-    to sit on :class:`~foehn.registry.KindSpec` instead — they are facts about
-    the frame a reader produces, and they lived a layer above the reader only
-    because the post-filter did. Both are here now, so the reader finishes its
-    own frame and ``registry.load`` hands back a complete one.
+    :class:`~foehn.grids.GridReader` is. ``key_columns`` and ``sort_column`` are
+    facts about the frame a reader produces, so they are here rather than on
+    :class:`~foehn.registry.KindSpec`, and the reader finishes its own frame.
     """
 
     read: ReadAdapter
@@ -386,7 +373,7 @@ def _refuse_unknown_stations(dataset: str, wanted: frozenset[str] | None, availa
         raise ValueError(f"No such station in {dataset!r}: station={unknown}. {hint}")
 
 
-def _items_for_stations(dataset: str, filters: Filters, fetcher: Fetcher) -> list[dict]:
+def _items_for_stations(dataset: str, filters: Filters, fetcher: Fetcher) -> list[dict[str, Any]]:
     """The Collection's items, one per station, narrowed to the requested ones."""
     items = fetcher.items(COLLECTIONS[dataset])
     if filters.stations is None:

@@ -3,14 +3,8 @@
 The listing comes back from :mod:`foehn.fetch` as raw STAC dicts, because what
 a time slice or a forecast run *is* belongs to MeteoSwiss, not to the transport.
 Turning those dicts into :class:`Asset` values, and picking the ones a call
-wants, happens here — in one place rather than in each caller.
-
-Before this module, every download and load path walked ``item["assets"]``
-itself, stripped the query string itself, and re-derived the slice and run from
-the filename itself. The forecast-run rule in particular — collect the runs,
-take ``max()``, keep only that one — was written out twice, once in the CSV
-download path and once in the load path, and had to stay in step for the two to
-agree on which forecast you get.
+wants, happens here — in one place rather than in each caller, so the download
+and load paths agree on which forecast you get.
 """
 
 from __future__ import annotations
@@ -18,6 +12,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Any
 
 from foehn._urls import asset_filename, is_plain_filename
 from foehn.collections import (
@@ -36,8 +31,7 @@ class Asset:
 
     ``href`` keeps its query string, because that is what has to be fetched;
     every other field is derived from the query-stripped name, because that is
-    what carries meaning. Callers that used to hold a bare href string had to
-    remember which of the two they were holding at each step.
+    what carries meaning.
     """
 
     href: str
@@ -54,7 +48,7 @@ class Asset:
     forecast_run: str | None
 
     @classmethod
-    def from_stac(cls, key: str, asset: dict, *, item_id: str = "", item_updated: str = "") -> Asset:
+    def from_stac(cls, key: str, asset: dict[str, Any], *, item_id: str = "", item_updated: str = "") -> Asset:
         href = asset.get("href", "")
         name = asset_filename(href)
         return cls(
@@ -77,7 +71,7 @@ class Asset:
 
 
 def assets_of(
-    items: Iterable[dict],
+    items: Iterable[dict[str, Any]],
     *,
     suffixes: tuple[str, ...] | None = None,
     contains: str | None = None,
@@ -114,7 +108,7 @@ def assets_of(
 
 
 def collection_assets(
-    collection: dict,
+    collection: dict[str, Any],
     *,
     suffixes: tuple[str, ...] | None = None,
     contains: str | None = None,
@@ -178,7 +172,7 @@ def hrefs(assets: Iterable[Asset]) -> list[str]:
     return [a.href for a in assets]
 
 
-def other_extensions(items: Iterable[dict]) -> set[str]:
+def other_extensions(items: Iterable[dict[str, Any]]) -> set[str]:
     """Extensions present in *items* — for telling a caller what a collection does hold."""
     return {ext for a in assets_of(items) if (ext := a.extension)}
 

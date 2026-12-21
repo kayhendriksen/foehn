@@ -4,19 +4,15 @@
 pool, destination de-duplication, per-asset failure isolation, ETag bookkeeping,
 atomic writes and the counting that produces a :class:`DownloadResult`.
 
-Before this module that loop was written five times — once in each of the four
-download paths in ``client``, and once more in ``grids.ensure_grid_files``. All five
-were the same body; only three things ever varied, and they are the three
-parameters :func:`fetch_all` takes:
+Every download path shares :func:`fetch_all`. Three things vary between them, and
+they are its parameters:
 
 * which assets to skip without asking the network (``skip``),
 * how one asset becomes one file (``write``),
 * whether a failed asset is counted or fatal (``on_error``).
 
-The duplication also showed in the interface: ``DownloadResult.total_assets``
-used to mean something different depending on which of the five produced it, so
-a caller had to know its provenance to read the field. With one producer it has
-one meaning, and ``downloaded + skipped + failed == total_assets`` holds.
+With one producer, ``DownloadResult.total_assets`` has one meaning, and
+``downloaded + skipped + failed == total_assets`` holds.
 """
 
 from __future__ import annotations
@@ -66,8 +62,7 @@ class DownloadResult:
         """Combine two results, for callers that run more than one pass.
 
         The standard CSV path downloads collection metadata and item data as two
-        passes and reports them as one; both of its callers used to sum the
-        fields by hand, and only one of them summed all of them.
+        passes and reports them as one.
         """
         return DownloadResult(
             total_assets=self.total_assets + other.total_assets,
@@ -104,9 +99,8 @@ SkipRule = Callable[[Asset, Path], bool]
 def exists(_asset: Asset, filepath: Path) -> bool:
     """A :data:`SkipRule` for static assets: fetch each one once.
 
-    Lives here rather than with either caller: it was defined identically in the
-    download paths and in the gridded read path, which is one rule and two places
-    for it to change.
+    Lives here rather than with either caller: the download paths and the
+    gridded read path share the rule.
     """
     return filepath.exists()
 
@@ -161,7 +155,7 @@ def _date_by_revision(path: Path, asset: Asset) -> None:
     and :func:`already_current` took it for the correction from then on. Dated
     by the ``updated`` that chose it, the correction is newer and gets fetched.
     Best effort: where the filesystem refuses, the file keeps its completion
-    time, which is what every file had before.
+    time.
     """
     revision = _upstream_revision(asset)
     if revision is None:
@@ -204,9 +198,9 @@ _MATERIALIZATION_MARKER = ".foehn-complete.json"
 def _href_digest(href: str) -> str:
     """Identify a source URL without keeping it.
 
-    The marker only ever compares this for equality, and the URL it used to hold
-    verbatim can carry a query token. A digest answers the same question and
-    leaves no credential on disk.
+    The marker only ever compares this for equality, and the URL can carry a
+    query token. A digest answers the same question and leaves no credential on
+    disk.
     """
     return hashlib.sha256(href.encode("utf-8")).hexdigest()
 

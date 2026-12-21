@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import polars as pl
 
@@ -56,7 +56,7 @@ __all__ = [
 ]
 
 
-def list_datasets() -> list[dict]:
+def list_datasets() -> list[dict[str, Any]]:
     """Return metadata about all available datasets.
 
     Each dict has keys: ``dataset``, ``collection_id``, ``category``, ``subcategory``,
@@ -421,12 +421,10 @@ def open_dataset(
 def _stack_flag(stack: bool | str | None) -> bool:  # noqa: FBT001 - normalises the caller's value; not a flag
     """Normalise ``stack=`` and reject a value that means nothing.
 
-    v0.4.0 typed this ``str | None`` and defaulted to None, so ``stack=None``
-    was an ordinary way to spell "do not cube" — and it took ``"auto"``/``"time"``
-    and raised ValueError on anything else. Narrowing it to a bool made every
-    other string truthy instead, so ``stack="bogus"`` quietly cubed; rejecting
-    None then broke a call that had always been valid. Both v0.4.0 tokens still
-    resolve to True — the dataset's kind decides the method now.
+    None and the strings ``"auto"`` and ``"time"`` are v0.4.0's values, still
+    accepted: None means False and both strings mean True, since the dataset's
+    kind decides the method. Any other string is refused rather than read as
+    truthy, or ``stack="bogus"`` would quietly cube.
     """
     if stack is None:
         return False

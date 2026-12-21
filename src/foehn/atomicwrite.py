@@ -6,11 +6,6 @@ leaves nothing rather than a truncated file with a fresh mtime — which the ski
 rules above it read as "already done" and never retry. Incremental Zarr appends
 are explicitly in-place and do not use this replacement primitive.
 
-One rule, stated once. It used to be written out four times: the download
-engine's byte writer, the streaming fetcher, the Parquet converter, and the run
-state, which reached into the download engine for it. Three suffixes and three
-docstrings, all reasoning their way to the same thing.
-
 This knows only about the filesystem and the portable locking primitive below
 it. Staging names share one namespace so abandoned artifacts can be recognised
 and reaped without touching unrelated dotfiles.
@@ -67,7 +62,7 @@ def _umask_applied(*, directory: bool, near: Path) -> int:
 
     ``touch()`` and ``mkdir()`` rather than ``os.open``/``os.mkdir`` with an
     explicit 0o666/0o777 mask. The result is identical — those are the defaults
-    the kernel then masks — but the permissive mask is no longer written here,
+    the kernel then masks — but the permissive mask is not written here,
     which is both what a reader should see and what the "overly permissive file
     permissions" analysis is looking for.
 
@@ -275,9 +270,8 @@ def staged_directory(path: Path) -> Generator[Path]:
     materialization. A backup left by process termination is restored on entry.
 
     The previous generation is parked under ``_BACKUP_PREFIX``, inside foehn's
-    own namespace. It used to be a plain ``<target>.previous`` sibling, which
-    publication is free to move and delete — so a user directory that happened
-    to carry that name was destroyed by publishing next to it.
+    own namespace. Publication moves and deletes it, so under a plain name like
+    ``<target>.previous`` it could destroy a user's own directory.
     """
     backup_path = path.with_name(_BACKUP_PREFIX + path.name)
     path.parent.mkdir(parents=True, exist_ok=True)

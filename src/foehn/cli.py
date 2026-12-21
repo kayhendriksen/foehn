@@ -375,10 +375,10 @@ def cmd_download(args: argparse.Namespace) -> None:
                 ).failed
                 ds_failures = 0 if ds_download_failures or args.no_parquet else registry.convert(ds, workspace)
         except Exception as exc:  # noqa: BLE001 - one Dataset's failure is reported, not allowed to stop the rest
-            # A listing that failed after its retries used to end the whole run:
-            # every Dataset after it went undownloaded, and a scheduled ingest
-            # that depends on this command skipped the day. Its cursor is held
-            # back like any other failure, so the next run tries it again.
+            # Ending the run here would leave every Dataset after this one
+            # undownloaded, and a scheduled ingest that depends on this command
+            # would skip the day. Its cursor is held back like any other
+            # failure, so the next run tries it again.
             console.error(f"{ds}: {exc}")
             errored += 1
             held_back.append(ds)
@@ -454,8 +454,7 @@ def cmd_to_parquet(args: argparse.Namespace) -> None:
 
 def cmd_metadata(args: argparse.Namespace) -> None:
     # Which tables exist is api.METADATA_TABLES, and so is what argparse accepts
-    # below — the ladder this replaced also carried an else branch that argparse's
-    # own ``choices`` made unreachable.
+    # below.
     df = metadata(args.dataset, args.table)
 
     if args.output_format != "table":
@@ -558,7 +557,7 @@ def cmd_version(args: argparse.Namespace) -> None:
 # --- Logging ------------------------------------------------------------------
 
 
-class _FoehnCliHandler(logging.StreamHandler):
+class _FoehnCliHandler(logging.StreamHandler[TextIO]):
     """Marker subclass so repeat invocations can find and reuse *our* handler.
 
     A plain ``StreamHandler`` would be indistinguishable from one an embedding
@@ -634,7 +633,7 @@ Documentation: {DOCS_URL}"""
 
 
 def _subcommand(
-    subparsers: argparse._SubParsersAction,
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     name: str,
     *,
     help: str,  # noqa: A002 - argparse's own keyword
@@ -814,10 +813,9 @@ def build_parser() -> argparse.ArgumentParser:
         const="auto",
         choices=["auto", "time"],
         default=None,
-        # The dataset's kind now decides how to cube, so the value carries
-        # nothing --stack on its own does not. It is still accepted because
-        # v0.4.0 documented `--stack time` and `--stack auto`, and turning the
-        # option into a bare flag made every such command line fail outright.
+        # The dataset's kind decides how to cube, so the value carries nothing
+        # --stack on its own does not. It is still accepted because v0.4.0
+        # documented `--stack time` and `--stack auto`.
         help="Combine the matched files into one cube. Takes no value; 'auto' and 'time' are accepted "
         "for compatibility with v0.4 and choose nothing the dataset's kind does not already decide",
     )

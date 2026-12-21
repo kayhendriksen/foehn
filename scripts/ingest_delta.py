@@ -56,8 +56,8 @@ from foehn.workspace import Workspace
 if TYPE_CHECKING:
     from pyspark.sql import SparkSession
 
-# Every dataset that is not a grid — climate_normals included, which used to be
-# appended by hand because it converts to Parquet without being loadable.
+# Every dataset that is not a grid — climate_normals included, which converts to
+# Parquet without being loadable.
 INGESTED_DATASETS = registry.non_grid_datasets()
 
 # Collections where historical data can exceed available memory.
@@ -310,8 +310,8 @@ def _ingest_collection(
         table = f"{catalog}.{schema}.`{tbl_name}`"
 
         if "historical" in group_key and not historical:
-            # The daily pass used to rebuild these every day once a backfill
-            # had left them in Bronze — SMN's alone is ~20 GB of 10-minute
+            # A backfill leaves these in Bronze, and the daily pass must not
+            # rebuild them every day — SMN's alone is ~20 GB of 10-minute
             # values, read in one piece because only --historical chunks it.
             print(f"  --  {tbl_name:25s}   skipped (historical; ingested by --historical)", flush=True)
             tally.skipped += 1
@@ -586,8 +586,8 @@ def main() -> None:
 def _finish(total: Tally) -> None:
     """Print the summary, and exit non-zero if any table failed.
 
-    Failures used to be counted as skips and the script returned normally, so the
-    scheduled job reported success over stale or incomplete tables.
+    Returning normally would have the scheduled job report success over stale or
+    incomplete tables.
     """
     print(f"\nDone — {total.written} tables written, {total.skipped} skipped, {total.failed} failed.")
     if total.failed:

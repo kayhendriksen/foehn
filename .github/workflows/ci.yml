@@ -60,7 +60,7 @@ jobs:
       # Nothing verified them before this job existed.
       # ty is pinned in the pyproject dev group, so Dependabot bumps it there.
       - run: uv sync --locked --group dev --python 3.12
-      - run: uv run --no-sync ty check src/
+      - run: uv run --no-sync ty check src/ scripts/
 
   test:
     runs-on: ubuntu-latest

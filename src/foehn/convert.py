@@ -125,10 +125,10 @@ def _is_up_to_date(group: ConversionGroup) -> bool:
 def run_conversions(groups: Iterable[ConversionGroup], convert_one: ConvertOne, *, label: str) -> int:
     """Run each group's conversion, skipping outputs that are already current.
 
-    The four converters below each used to carry their own copy of this: the
-    mtime up-to-date check, the converted/skipped/failed counters, the per-group
-    try/except and the summary line. What actually differs between them is how a
-    frame is built — which is ``convert_one``, and stays with each kind.
+    Shared by the four converters below: the mtime up-to-date check, the
+    converted/skipped/failed counters, the per-group try/except and the summary
+    line. What differs between them is how a frame is built — which is
+    ``convert_one``, and stays with each kind.
 
     Returns:
         Total failures: groups that raised, plus the source-level failures the

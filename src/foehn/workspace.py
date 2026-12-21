@@ -2,15 +2,8 @@
 
 One module owns the layout — **Bronze**, Parquet, Zarr and the two state files —
 and one rule resolves its root: the caller's argument, else ``$FOEHN_DATA_DIR``,
-else ``./data/meteoswiss``.
-
-Before this, ``Path.cwd() / "data" / "meteoswiss"`` was written at seven call
-sites and only one of them — the CLI — read the environment variable, so the
-same environment sent ``foehn download`` and ``foehn.download()`` to different
-directories. ``data_dir / "bronze"`` was written at more sites still, and the
-ETag store was placed at whatever ``output_dir.parent`` a caller happened to
-pass: give the download path an arbitrary output directory and its state landed
-a level above that, rather than in the workspace it belonged to.
+else ``./data/meteoswiss``. One rule, so the same environment sends ``foehn
+download`` and ``foehn.download()`` to the same directory.
 
 Sits below everything and imports nothing of foehn's. The public functions keep
 taking ``data_dir=`` and build one of these; everything inside foehn takes the
