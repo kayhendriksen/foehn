@@ -666,10 +666,10 @@ _REBUILD = 'Write to another store, or pass mode="w" to replace this one.'
 
 
 def _is_zarr_store(path: Path) -> bool:
-    """Whether *path* is the root of a Zarr group or array, by what its metadata says.
+    """Whether *path* is the root of a Zarr group or array, and Zarr can read it as one.
 
-    Not by the name alone: this is what lets ``mode="w"`` delete a directory, and
-    any folder can hold a file called ``zarr.json``.
+    Not by a file's name, nor by what it claims to be: this is what lets
+    ``mode="w"`` delete a directory, and any folder can hold a ``zarr.json``.
     """
 
     def metadata(name: str) -> dict[str, Any]:
@@ -680,9 +680,26 @@ def _is_zarr_store(path: Path) -> bool:
         return found if isinstance(found, dict) else {}
 
     v3 = metadata("zarr.json")
-    if v3.get("zarr_format") == 3 and v3.get("node_type") in {"group", "array"}:
-        return True
-    return any(metadata(name).get("zarr_format") == 2 for name in (".zgroup", ".zarray"))
+    kind = v3.get("node_type") if v3.get("zarr_format") == 3 else None
+    if kind not in ("group", "array"):
+        in_v2 = {".zgroup": "group", ".zarray": "array"}
+        kind = next((kind for name, kind in in_v2.items() if metadata(name).get("zarr_format") == 2), None)
+    if kind is None:
+        return False
+    try:
+        import zarr
+    except ImportError:
+        return True  # nothing can be written without it, so nothing is replaced either
+    try:
+        if kind == "group":
+            # Its own metadata is what counts. A damaged summary of its members does
+            # not make it any less of a store, and replacing it repairs that.
+            zarr.open_group(str(path), mode="r", use_consolidated=False)
+        else:
+            zarr.open_array(str(path), mode="r")
+    except Exception:  # noqa: BLE001 - it raises whatever the missing or odd entry trips up
+        return False
+    return True
 
 
 def _refuse_a_foreign_target(store: Path) -> None:
@@ -876,6 +893,7 @@ def _write_zarr(
     *,
     rechunk: dict[str, int] | None = None,
     append_dim: str | None = None,
+    zarr_format: int | None = None,
 ) -> None:
     """Write inside a staged replacement or directly into an append target.
 
@@ -908,7 +926,7 @@ def _write_zarr(
         if append_dim is not None:
             ds.to_zarr(store, mode=zarr_mode, append_dim=append_dim)
         else:
-            ds.to_zarr(store, mode=zarr_mode)
+            ds.to_zarr(store, mode=zarr_mode, zarr_format=zarr_format)
 
 
 def write_zarr(
@@ -1528,10 +1546,17 @@ def _restore_time_order(xr: ModuleType, store: Path, stamps: list[int]) -> None:
     if order == list(range(len(stamps))):
         return
     logger.info("Rewriting %s in time order: it holds timesteps added after later ones", store.name)
+    import zarr
+
+    # In the format it has: the compressors of one are not valid in the other.
+    zarr_format = zarr.open_group(str(store), mode="r").metadata.zarr_format
     with atomicwrite.staged_directory(store) as staged, _opened_store(xr, store, chunks=None) as cube:
         for start in range(0, len(order), _REORDER_BLOCK):
             block = cube.isel(time=order[start : start + _REORDER_BLOCK]).load()
-            _write_zarr(block, staged, "a" if start else "w", append_dim="time" if start else None)
+            if start:
+                _write_zarr(block, staged, "a", append_dim="time")
+            else:
+                _write_zarr(block, staged, "w", zarr_format=zarr_format)
         _carry_over(store, staged)
 
 

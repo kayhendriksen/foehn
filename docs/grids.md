@@ -273,7 +273,9 @@ rechunking, or writing fails, an existing complete store is preserved.
 
 Replacing a store deletes what was at that path, so `to_zarr` refuses a `store=`
 (CLI: `--out`) that is a file, or a directory holding anything other than a Zarr
-store. It cannot be the directory the downloads go to either.
+store. It cannot be the directory the downloads go to either. A path that is a
+symbolic link is written through: the store it points to is replaced, and the link
+stays.
 
 ### Appending
 

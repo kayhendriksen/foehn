@@ -1,6 +1,7 @@
 """Tests for the gridded read path (foehn.open_dataset)."""
 
 import contextlib
+import json
 import os
 import time
 import warnings
@@ -2529,6 +2530,56 @@ def test_a_backfill_keeps_what_else_the_store_holds(tmp_path):
     assert len(grids._CubeHistory.read(store).sources) == 2
 
 
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@requires("xarray", "h5py", "pyproj", "zarr")
+def test_a_backfill_keeps_the_format_of_the_store(tmp_path, zarr_format):
+    """Rewritten in the default one, a v2 cube failed over its compressor, and stayed out of order for good."""
+    import xarray as xr
+    import zarr
+
+    def stored():
+        root = zarr.open_group(str(store), mode="r")
+        return root.metadata.zarr_format, root["acrr"].compressors, root["acrr"].chunks
+
+    late = [
+        _composite(tmp_path, f"cpc26130{hour}009_00060.001.h5", f"{hour}0000", float(hour)) for hour in ("05", "06")
+    ]
+    store = tmp_path / "cube.zarr"
+    with zarr.config.set({"default_zarr_format": zarr_format}):
+        grids.cube_radar(late, store)
+    xr.Dataset({"mean": ("y", [7.0, 8.0])}).to_zarr(store, group="stats", mode="a", zarr_format=zarr_format)
+    before = stored()
+    assert before[0] == zarr_format
+
+    grids.cube_radar([_composite(tmp_path, "cpc2613002009_00060.001.h5", "020000", 2.0)], store, mode="a")
+
+    assert _cube_values(store) == [2.0, 5.0, 6.0]
+    assert stored() == before
+    assert len(grids._CubeHistory.read(store).sources) == 3
+    with xr.open_zarr(store, group="stats") as stats:
+        assert stats["mean"].values.tolist() == [7.0, 8.0]
+
+
+@pytest.mark.parametrize("mode", ["a", "w"])
+@requires("xarray", "h5py", "pyproj", "zarr")
+def test_a_store_reached_through_a_link_is_rewritten_where_it_is(fetcher, tmp_path, mode):
+    """The link became a store of its own, and the one it had led to was left behind."""
+    base = tmp_path / "bronze" / "radar_precip"
+    for hour in ("02", "05"):
+        write_odim_composite(base / f"cpc26130{hour}00.h5", time=f"{hour}0000", values=[[float(hour)] * 3] * 2)
+    store = tmp_path / "disk" / "real.zarr"
+    link = tmp_path / "cube.zarr"
+    fetcher.any_items = _items_for("cpc261300200.h5", "cpc261300500.h5")
+    to_zarr("radar_precip", data_dir=tmp_path, match="cpc2613005", store=store, stack=True)
+    link.symlink_to(store, target_is_directory=True)
+
+    to_zarr("radar_precip", data_dir=tmp_path, match="cpc2613002", store=link, stack=True, mode=mode)
+
+    assert link.is_symlink()
+    assert _cube_values(store) == ([2.0, 5.0] if mode == "a" else [2.0])
+    assert [path.name for path in store.parent.iterdir() if not path.name.startswith(".foehn-publish")] == ["real.zarr"]
+
+
 # --- Writing over something that is not a store ---
 
 
@@ -2564,6 +2615,39 @@ def test_a_file_named_like_zarr_metadata_does_not_make_a_store(tmp_path, name, c
         to_zarr("radar_precip", data_dir=tmp_path, match="cpc26130", store=target)
 
     assert (target / "thesis.txt").read_text() == "years of work"
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        (".zarray", {"zarr_format": 2}),
+        (".zarray", {"zarr_format": 2, "shape": [2], "chunks": [2], "dtype": None, "fill_value": 0, "order": "C"}),
+        ("zarr.json", {"zarr_format": 3, "node_type": "array"}),
+        ("zarr.json", {"zarr_format": 3, "node_type": "group", "attributes": 5}),
+        ("zarr.json", {"zarr_format": 3, "node_type": ["group"]}),
+        ("zarr.json", {"node_type": "group"}),
+    ],
+)
+@requires("zarr")
+def test_metadata_zarr_cannot_read_does_not_make_a_store(tmp_path, name, content):
+    """Saying what it is was enough for the directory around it to be deleted, whatever was missing."""
+    target = tmp_path / "Documents"
+    target.mkdir()
+    (target / "thesis.txt").write_text("years of work")
+    (target / name).write_text(json.dumps(content))
+
+    with pytest.raises(ValueError, match="not a Zarr store"):
+        to_zarr("radar_precip", data_dir=tmp_path, match="cpc26130", store=target)
+
+    assert (target / "thesis.txt").read_text() == "years of work"
+
+
+@requires("zarr")
+def test_a_store_with_a_damaged_summary_of_its_members_can_still_be_replaced(tmp_path):
+    content = {"zarr_format": 3, "node_type": "group", "consolidated_metadata": 5}
+    (tmp_path / "zarr.json").write_text(json.dumps(content))
+
+    assert grids._is_zarr_store(tmp_path)
 
 
 @requires("zarr")

@@ -71,12 +71,15 @@ changes**. The same notes are published with each
 - **`to_zarr` refuses a `store=`/`--out` path that is not a Zarr store.** Pointed
   at an ordinary directory, it deleted everything in it. A file that is only named
   like Zarr's metadata, such as `zarr.json`, does not make a directory a store.
-  The path is checked again right before it is replaced, and cannot be where the
-  downloads themselves go.
+  Neither does metadata that Zarr cannot read. The path is checked again right
+  before it is replaced, and cannot be where the downloads themselves go.
+- **A store or download folder reached through a symbolic link stays there.**
+  Replacing it, or putting a radar cube back in time order, turned the link into a
+  second copy and left the original as it was.
 - Radar cubes stay in time order when an older timestep is appended. It used to
   land at the end, and selecting a time range then raised `KeyError`. A cube left
   that way is repaired by the next append. Other groups and files in the store are
-  kept.
+  kept, and so is its Zarr format.
 - `foehn list --output-format csv` works for every filter. It failed for
   categories D and E and for the TXT, NetCDF, GRIB2 and HDF5 formats.
 - Output redirected to a file or pipe is always UTF-8. On Windows it used the

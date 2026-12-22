@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
-from foehn.atomicwrite import staged, staged_directory, write_bytes, write_text
+from foehn.atomicwrite import recover_directory, staged, staged_directory, write_bytes, write_text
 from foehn.workspace import Workspace
 
 
@@ -244,6 +244,33 @@ def test_a_hidden_neighbour_named_after_the_target_is_not_reaped(tmp_path, write
         (tmp / "x" if tmp.is_dir() else tmp).write_text("complete")
 
     assert [(path / "mine.txt").read_text() for path in mine] == ["keep me"] * 4
+
+
+def test_a_directory_reached_through_a_link_is_replaced_where_it_is(tmp_path):
+    """A download folder on another disk: the link became a folder, and the disk kept the old files."""
+    real, link = tmp_path / "disk" / "normals", tmp_path / "normals"
+    real.mkdir(parents=True)
+    (real / "old").write_text("x")
+    link.symlink_to(real, target_is_directory=True)
+
+    with staged_directory(link) as staged_path:
+        (staged_path / "new").write_text("complete")
+
+    assert link.is_symlink()
+    assert [path.name for path in real.iterdir()] == ["new"]
+
+
+def test_an_interrupted_replacement_is_recovered_through_a_link(tmp_path):
+    real, link = tmp_path / "disk" / "normals", tmp_path / "normals"
+    real.mkdir(parents=True)
+    (real / "old").write_text("x")
+    link.symlink_to(real, target_is_directory=True)
+    real.replace(real.with_name(".foehn-previous-normals"))  # killed between the two renames
+
+    recover_directory(link)
+
+    assert (link / "old").read_text() == "x"
+    assert link.is_symlink()
 
 
 def test_a_target_is_checked_again_right_before_it_is_replaced(tmp_path):

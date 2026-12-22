@@ -247,6 +247,7 @@ def recover_directory(path: Path) -> None:
     Checking first is safe because a publication's backup only exists while its
     publisher holds the same dataset lock, or after that publisher was killed.
     """
+    path = path.resolve()  # where staged_directory puts the backup
     backup_path = path.with_name(_BACKUP_PREFIX + path.name)
     if backup_path.exists():
         with _directory_lock(path.parent):
@@ -269,7 +270,11 @@ def staged_directory(path: Path, *, check: Callable[[Path], None] | None = None)
     ``check`` is called with *path* right before what is there is deleted, and
     raises to keep it. Asking only before the build is not enough: a build can
     take minutes, and the directory can fill up meanwhile.
+
+    A link is written through. Replaced by a directory, it would leave whoever
+    opens the place it pointed to with the old contents.
     """
+    path = path.resolve()
     backup_path = path.with_name(_BACKUP_PREFIX + path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
     _reap_stale_stages(path)
