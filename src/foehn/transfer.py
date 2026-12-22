@@ -123,21 +123,6 @@ def exists(_asset: Asset, filepath: Path) -> bool:
     return filepath.exists()
 
 
-def skip_except(skip: SkipRule | None, forced: set[str]) -> SkipRule:
-    """*skip*, but never for a file whose generation is in question.
-
-    When a Collection omits ``updated``, or states it in a form that will not
-    parse, every local file counts as current. A retry then skipped the files it
-    was there to repair, and clearing their marker on that "success" released
-    the mix untouched.
-    """
-
-    def decide(asset: Asset, path: Path) -> bool:
-        return path.name not in forced and skip is not None and skip(asset, path)
-
-    return decide
-
-
 # How far a file's mtime may sit below the ``updated`` it was dated with and
 # still count as that revision. A filesystem that keeps whole (or even) seconds
 # rounds the date down, and without slack it would read as stale on every run.
@@ -577,6 +562,5 @@ __all__ = [
     "materialization_current",
     "materialize_archive",
     "refuse_a_shared_directory",
-    "skip_except",
     "stream_to_disk",
 ]

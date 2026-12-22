@@ -77,8 +77,8 @@ ds = foehn.open_dataset("climate_scenarios_grid", match="_pr_", variables="pr")
 > `climate_scenarios_grid` that's roughly 900 MB up front. Array *values* are
 > then read lazily from the local copy. On later calls foehn checks the current
 > STAC asset metadata: an unchanged asset reuses the cache and a newer `updated`
-> timestamp refreshes it. If that metadata check is temporarily offline, an
-> existing complete local file remains usable. There is no byte-range read of
+> timestamp refreshes it. If MeteoSwiss cannot be reached, a complete local file
+> is used and foehn warns that it could not check for a newer one. There is no byte-range read of
 > the remote file. Use `match=` to avoid pulling parameters you don't need.
 >
 > A match that spans several files stays lazy only when

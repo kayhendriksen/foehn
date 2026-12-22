@@ -4,7 +4,9 @@ The cache is this module's own internal seam, so its tests read it directly.
 They used to read it from ``test_grids``, across a module they did not own.
 """
 
+import json
 import logging
+import threading
 import warnings
 from pathlib import Path
 from unittest.mock import patch
@@ -12,6 +14,7 @@ from unittest.mock import patch
 import pytest
 
 from foehn import icon
+from foehn.bronze import MARKER, hold
 from foehn.fetch import FetchError
 from foehn.icon import _COORDS_CACHE, constants_file, unstructured_lonlat
 from foehn.workspace import Workspace
@@ -33,7 +36,8 @@ def test_ensure_constants_file_falls_back_to_cache_when_metadata_is_unreachable(
     f.write_bytes(b"x")
 
     fake = _fake()
-    result = constants_file("forecast_icon_ch1", Workspace(tmp_path), fetcher=fake)
+    with pytest.warns(UserWarning, match=f"using {f.name} without checking the collection"):
+        result = constants_file("forecast_icon_ch1", Workspace(tmp_path), fetcher=fake)
 
     assert len(fake.collection_calls) == 1
     assert result == f
@@ -307,6 +311,58 @@ def test_a_restated_constants_asset_is_refreshed(tmp_path):
     assert path.read_bytes() == b"new"
 
 
+def test_a_constants_file_that_is_no_longer_listed_is_still_used(tmp_path):
+    out_dir = tmp_path / "bronze" / "forecast_icon_ch1"
+    out_dir.mkdir(parents=True)
+    path = out_dir / "horizontal_constants_icon-ch1-eps.grib2"
+    path.write_bytes(b"x")
+    (out_dir / "icon-ch1-eps-202605231500-0-t_2m-ctrl.grib2").write_bytes(b"a field, not the grid")
+    fake = _fake()
+    fake.any_collection = {"assets": {}}
+
+    assert constants_file("forecast_icon_ch1", Workspace(tmp_path), fetcher=fake) == path
+
+
+def test_a_pending_constants_file_is_not_used_when_the_collection_is_unreachable(tmp_path):
+    """The rule for every grid read: what a stopped refresh left behind is not to be trusted."""
+    out_dir = tmp_path / "bronze" / "forecast_icon_ch1"
+    out_dir.mkdir(parents=True)
+    path = out_dir / "horizontal_constants_icon-ch1-eps.grib2"
+    path.write_bytes(b"unknown generation")
+    (out_dir / MARKER).write_text(json.dumps({"pending": [path.name]}))
+
+    with pytest.raises(FetchError, match="not safe to read"):
+        constants_file("forecast_icon_ch1", Workspace(tmp_path), fetcher=_fake())
+
+
+def test_the_constants_file_cannot_be_replaced_while_it_is_read(tmp_path):
+    xr = pytest.importorskip("xarray")
+    cfgrib = pytest.importorskip("cfgrib")
+    out_dir = tmp_path / "bronze" / "forecast_icon_ch1"
+    out_dir.mkdir(parents=True)
+    (out_dir / "horizontal_constants_icon-ch1-eps.grib2").write_bytes(b"x")
+    fake = _fake()
+    fake.any_collection = {"assets": {}}
+    acquired = threading.Event()
+
+    def refresh_elsewhere():
+        with hold(out_dir):
+            acquired.set()
+
+    other = threading.Thread(target=refresh_elsewhere)
+
+    def parse(*_, **__):
+        other.start()
+        assert not acquired.wait(0.2)
+        return [xr.Dataset({"tlat": ("values", [46.0]), "tlon": ("values", [7.0])})]
+
+    with patch.object(cfgrib, "open_datasets", side_effect=parse):
+        unstructured_lonlat("forecast_icon_ch1", Workspace(tmp_path), fetcher=fake)
+
+    other.join(10)
+    assert acquired.is_set()
+
+
 def test_a_failed_constants_refresh_falls_back_to_the_complete_cache(tmp_path):
     out_dir = tmp_path / "bronze" / "forecast_icon_ch1"
     out_dir.mkdir(parents=True)
@@ -317,7 +373,7 @@ def test_a_failed_constants_refresh_falls_back_to_the_complete_cache(tmp_path):
     fake.any_collection = {"assets": {path.name: {"href": href, "updated": "2100-01-01T00:00:00+00:00"}}}
     fake.fail(href)
 
-    with pytest.warns(UserWarning, match="using the local cache"):
+    with pytest.warns(UserWarning, match="using the complete local cache"):
         result = constants_file("forecast_icon_ch1", Workspace(tmp_path), fetcher=fake)
 
     assert result == path

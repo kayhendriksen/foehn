@@ -1175,18 +1175,6 @@ def test_a_retry_does_not_clear_a_cache_it_never_repaired(tmp_path):
     assert not coherence.blocked(out_dir, [first.name, second.name])
 
 
-def test_forcing_a_refresh_works_for_a_kind_with_no_skip_rule():
-    """Some kinds fetch everything every time; forcing must still mean forcing."""
-    from pathlib import Path
-
-    from foehn.transfer import skip_except
-
-    decide = skip_except(None, {"a.nc"})
-
-    assert decide(None, Path("a.nc")) is False
-    assert decide(None, Path("b.nc")) is False
-
-
 def test_concurrent_csv_refreshes_of_one_dataset_cannot_split_file_and_etag(tmp_path):
     """An older response replaced a newer file, then the newer run committed its ETag.
 
