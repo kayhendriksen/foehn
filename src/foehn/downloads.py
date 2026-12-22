@@ -141,8 +141,16 @@ def prune_superseded_runs(out_dir: Path, listed: list[Asset]) -> list[str]:
         run = forecast_run_from_filename(name)
         return run is not None and run < keep_from
 
-    # Files an older run never got are not coming any more.
-    coherence.clear(out_dir, [name for name in coherence.read_pending(out_dir) or () if superseded(name)])
+    # Files an older run never got are not coming any more, nor is one of this run
+    # that upstream has renamed since. Still awaited, it kept the run unfinished,
+    # and the older one that conversion would have fallen back on goes below.
+    names = {asset.name for asset in listed}
+    settled = [
+        name
+        for name in coherence.read_pending(out_dir) or ()
+        if superseded(name) or (forecast_run_from_filename(name) == keep_from and name not in names)
+    ]
+    coherence.clear(out_dir, settled)
     return _delete([path for path in sorted(out_dir.glob("*.csv")) if superseded(path.name)])
 
 
@@ -438,6 +446,7 @@ def _download_metadata_assets(
         if force:
             for asset in assets:
                 etag_run.values.pop(asset.href, None)
+        _forget_other_sources(etag_run.values, assets, COLLECTIONS[dataset])
         try:
             result = fetch_all(
                 assets,

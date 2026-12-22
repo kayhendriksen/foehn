@@ -67,7 +67,8 @@ changes**. The same notes are published with each
   the store could not be opened. If you have used `mode="a"` on these, check that
   the store still holds its earlier timesteps, and rebuild it if not.
 - **`to_zarr` refuses a `store=`/`--out` path that is not a Zarr store.** Pointed
-  at an ordinary directory, it deleted everything in it.
+  at an ordinary directory, it deleted everything in it. A file that is only named
+  like Zarr's metadata, such as `zarr.json`, does not make a directory a store.
 - Radar cubes stay in time order when an older timestep is appended. It used to
   land at the end, and selecting a time range then raised `KeyError`. A cube left
   that way is repaired by the next append.
@@ -90,14 +91,16 @@ changes**. The same notes are published with each
   keep their own `since` can test the new `DownloadResult.complete` for the same.
 - **A partly downloaded local forecast run no longer replaces a complete one.**
   After two such runs in a row, `foehn to-parquet` and the Delta ingest took them
-  for the usual size, and wrote a table without the missing parameters.
+  for the usual size, and wrote a table without the missing parameters. A run is
+  also no longer held back by a file MeteoSwiss renamed after it failed to download.
 - **A failed `--full-refresh` of a ZIP dataset is finished by the next run.** It
   used to be reported as up to date, leaving the damaged files in place. A file
   missing from an extracted archive is restored as well.
 - A radar cube refuses to mix products or accumulation periods, and an append no
   longer replaces a CombiPrecip timestep with one of lower quality. Both are
   recorded in the store. In a cube written before this, a timestep is protected
-  once an append has seen its file again.
+  once an append has seen its file again. A damaged record is refused, and one that
+  cannot be saved is an error.
 - A blank `match=` is refused. `stack=True` on a radar dataset would have
   downloaded the whole collection for it.
 - `--output` replaces a file only once the new one is complete. A full disk used
@@ -106,7 +109,7 @@ changes**. The same notes are published with each
   `-qq` does. Only the last one counted.
 - A year-9999 `date_to` no longer raises `OverflowError`.
 - A file that is replaced by one of the same name at another address and later
-  put back is downloaded again. The old copy was kept.
+  put back is downloaded again, metadata included. The old copy was kept.
 - A station CSV with a header and no rows no longer turns the timestamps of the
   whole table into text.
 - Local forecast files that share an extra column are joined on the forecast's

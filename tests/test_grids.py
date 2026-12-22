@@ -1094,16 +1094,89 @@ def test_grib2_honours_an_explicit_engine(tmp_path):
     assert opened.call_args.kwargs["engine"] == "cfgrib-custom"
 
 
-def test_source_fingerprints_tolerate_a_store_they_cannot_read(tmp_path):
-    """Bookkeeping must never be the thing that fails a good write."""
-    from foehn.grids import _CubeHistory
+def _hourly_cube(tmp_path):
+    """A cube of two CombiPrecip hours at the best quality, and a poorer file for the first."""
+    good = [_composite(tmp_path, f"cpc261300{hour}009_00060.001.h5", f"0{hour}0000", 42.0 + hour) for hour in range(2)]
+    store = tmp_path / "cube.zarr"
+    grids.cube_radar(good, store)
+    return store, _composite(tmp_path, "cpc2613000001_00060.001.h5", "000000", 1.0)
 
-    broken = tmp_path / "broken.zarr"
-    broken.mkdir()
-    (broken / "zarr.json").write_text("{ not json")
 
-    assert _CubeHistory.read(broken) == _CubeHistory()
-    _CubeHistory(sources={"1": "x"}).write(broken)  # logs and moves on
+def _cube_values(store):
+    import xarray as xr
+
+    with xr.open_zarr(store) as cube:
+        return cube["acrr"].values[:, 0, 0].tolist()
+
+
+@requires("xarray", "h5py", "pyproj", "zarr")
+@pytest.mark.parametrize(
+    ("name", "damaged"),
+    [
+        ("foehn_qualities", {"123": None}),
+        ("foehn_qualities", None),
+        ("foehn_sources", ["1"]),
+        ("foehn_sources", {"123": 5}),
+        ("foehn_series", 5),
+    ],
+)
+def test_a_cube_with_a_damaged_record_is_refused(tmp_path, name, damaged):
+    """One bad entry discarded the whole record, and the poorer file replaced the better one."""
+    import zarr
+
+    store, poorer = _hourly_cube(tmp_path)
+    attrs = zarr.open_group(str(store), mode="r+").attrs
+    attrs[name] = {**attrs[name], **damaged} if isinstance(damaged, dict) else damaged
+
+    with pytest.raises(ValueError, match=rf"damaged record.*{name}"):
+        grids.cube_radar([poorer], store, mode="a")
+    assert _cube_values(store) == [42.0, 43.0]
+
+    # The way out the message names, for a cube that cannot be built again.
+    del attrs[name]
+    grids.cube_radar([_composite(tmp_path, "cpc2613002009_00060.001.h5", "020000", 44.0)], store, mode="a")
+    assert _cube_values(store) == [42.0, 43.0, 44.0]
+
+
+@requires("xarray", "h5py", "pyproj", "zarr")
+def test_a_record_that_cannot_be_saved_is_an_error_and_costs_no_other_timestep(tmp_path):
+    """It failed in silence, after the append had already wiped what the store recorded."""
+    from zarr.core.attributes import Attributes
+
+    store, poorer = _hourly_cube(tmp_path)
+    later = _composite(tmp_path, "cpc2613002009_00060.001.h5", "020000", 44.0)
+
+    with (
+        patch.object(Attributes, "update", side_effect=OSError(28, "No space left")),
+        pytest.raises(OSError, match="No"),
+    ):
+        grids.cube_radar([later], store, mode="a")
+    grids.cube_radar([poorer], store, mode="a")
+
+    assert _cube_values(store) == [42.0, 43.0, 44.0]
+
+
+@requires("xarray", "h5py", "pyproj", "zarr")
+def test_an_interrupt_is_not_replaced_by_a_failure_to_record(tmp_path, caplog):
+    from zarr.core.attributes import Attributes
+
+    store, _ = _hourly_cube(tmp_path)
+    later = [_composite(tmp_path, f"cpc261300{hour}009_00060.001.h5", f"0{hour}0000", 1.0) for hour in (2, 3)]
+    opened = grids.odim.open_composite
+
+    def interrupted(xr, path, **kwargs):
+        if path == later[1]:
+            raise KeyboardInterrupt
+        return opened(xr, path, **kwargs)
+
+    with (
+        patch.object(grids.odim, "open_composite", interrupted),
+        patch.object(Attributes, "update", side_effect=OSError(28, "No space left")),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        grids.cube_radar(later, store, mode="a")
+
+    assert "Could not record what cube.zarr holds" in caplog.text
 
 
 @requires("xarray", "h5py", "pyproj", "zarr")
@@ -2310,6 +2383,39 @@ def test_a_directory_that_is_not_a_store_is_never_written_over(tmp_path, mode, s
 
     assert [path.name for path in target.rglob("*")] == ["sub", "thesis.txt"]
     assert fake.streams == []  # refused before the download
+
+
+@pytest.mark.parametrize("name", ["zarr.json", ".zgroup", ".zarray", ".zmetadata"])
+@pytest.mark.parametrize("content", ["{}", "[]", "not json", '{"zarr_format": 3}', None])
+def test_a_file_named_like_zarr_metadata_does_not_make_a_store(tmp_path, name, content):
+    """The name alone was enough for ``mode="w"`` to delete the directory around it."""
+    target = tmp_path / "Documents"
+    target.mkdir()
+    (target / "thesis.txt").write_text("years of work")
+    if content is None:
+        (target / name).mkdir()
+    else:
+        (target / name).write_text(content)
+
+    with pytest.raises(ValueError, match="not a Zarr store"):
+        to_zarr("radar_precip", data_dir=tmp_path, match="cpc26130", store=target)
+
+    assert (target / "thesis.txt").read_text() == "years of work"
+
+
+@requires("zarr")
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("root", ["group", "array"])
+def test_a_real_store_of_either_format_is_recognised(tmp_path, zarr_format, root):
+    import zarr
+
+    store = tmp_path / "x.zarr"
+    if root == "group":
+        zarr.open_group(str(store), mode="w", zarr_format=zarr_format)
+    else:
+        zarr.create_array(str(store), shape=(2,), dtype="f4", zarr_format=zarr_format)
+
+    assert grids._is_zarr_store(store)
 
 
 def test_a_file_is_never_written_over(tmp_path):

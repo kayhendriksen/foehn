@@ -18,7 +18,7 @@ from foehn.fetch import FetchError
 from foehn.state import load_etags, save_etags
 from foehn.transfer import DownloadResult
 from foehn.workspace import Workspace
-from tests.fakes import InMemoryFetcher, stac_item
+from tests.fakes import InMemoryFetcher, stac_collection, stac_item
 
 # --- Helpers ---
 
@@ -477,6 +477,41 @@ def test_a_partial_newer_run_is_kept_beside_the_complete_one(tmp_path):
     registry.download("forecast_local", Workspace(tmp_path), fetcher=_fake(_forecast_listing(*complete, *partial)))
 
     assert _files(bronze) == sorted([*complete, *partial])
+
+
+@pytest.mark.parametrize("since", [None, "2026-07-21T00:00:00Z"], ids=["full", "incremental"])
+def test_a_parameter_renamed_during_a_failed_run_does_not_hold_the_run_back(tmp_path, since):
+    """The old name was awaited for good, and the run before it, the only usable one, was deleted."""
+    bronze, workspace = tmp_path / "bronze" / "forecast_local", Workspace(tmp_path)
+
+    def run(day, *params):
+        return [f"vnut12.lssw.202607{day}0600.{param}.csv" for param in params]
+
+    before = run(20, "temp", "rain")
+    registry.download("forecast_local", workspace, fetcher=_fake(_forecast_listing(*before)))
+    fake = _fake(_forecast_listing(*before, *run(21, "temp", "rain")))
+    fake.fail(f"https://data.geo.admin.ch/x/{run(21, 'rain')[0]}")
+    assert registry.download("forecast_local", workspace, fetcher=fake).failed == 1
+    assert [path.name for path in coherence.group_csv_files(bronze, "forecast_local")[()]] == sorted(before)
+
+    renamed = run(21, "precip", "temp")
+    fake = _fake(_forecast_listing(*before, *renamed))
+    assert registry.download("forecast_local", workspace, since=since, fetcher=fake).complete
+
+    assert _files(bronze) == renamed
+    assert [path.name for path in coherence.group_csv_files(bronze, "forecast_local")[()]] == renamed
+
+
+def test_a_newer_unfinished_run_still_waits_for_what_it_misses(tmp_path):
+    """Only the run a download settles on is settled: a partial one would pass for complete."""
+    complete = [f"vnut12.lssw.202607210000.{param}.csv" for param in ("aaa", "bbb")]
+    partial, missing = "vnut12.lssw.202607210600.aaa.csv", "vnut12.lssw.202607210600.bbb.csv"
+    bronze = _bronze(tmp_path, "forecast_local", partial)
+    coherence.mark(bronze, [missing])
+
+    registry.download("forecast_local", Workspace(tmp_path), fetcher=_fake(_forecast_listing(*complete, partial)))
+
+    assert coherence.read_pending(bronze) == {missing}
 
 
 def test_a_forecast_listing_with_no_runs_prunes_nothing(tmp_path):
@@ -1413,6 +1448,23 @@ def test_a_file_put_back_at_its_first_address_is_fetched_again(tmp_path):
         registry.download("smn", Workspace(tmp_path), since="2026-01-01T00:00:00Z", fetcher=fake)
 
     assert urls[0] in (Workspace(tmp_path).bronze("smn") / "ogd-smn_ber_d_recent.csv").read_text()
+
+
+def test_metadata_put_back_at_its_first_address_is_fetched_again(tmp_path):
+    """The same for the metadata files, which are fetched in a pass of their own."""
+    collection = COLLECTIONS["smn"]
+    data = f"https://data.geo.admin.ch/{collection}/ogd-smn_ber_d_recent.csv"
+    urls = [f"https://data.geo.admin.ch/{folder}/{collection}/ogd-smn_meta_parameters.csv" for folder in "ab"]
+    fake = _fake([stac_item("ber", data, updated="2026-01-01T00:00:00Z")])
+    for url in urls:
+        fake.add_body(url, f"parameter_shortname\n{url}\n", etag=f"etag-{url}")
+
+    for url in (urls[0], urls[1], urls[0]):
+        fake.add_collection(collection, stac_collection(collection, url))
+        # Nothing new, so the run ends before it would drop the ETags of unlisted files.
+        registry.download("smn", Workspace(tmp_path), since="2026-02-01T00:00:00Z", fetcher=fake)
+
+    assert urls[0] in (Workspace(tmp_path).bronze("smn") / "ogd-smn_meta_parameters.csv").read_text()
 
 
 # --- Archives that need repair ---

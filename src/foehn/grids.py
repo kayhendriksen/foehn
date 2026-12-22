@@ -41,6 +41,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import re
@@ -50,7 +51,7 @@ import time
 import uuid
 import warnings
 from collections.abc import Callable, Generator, Hashable, Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from types import ModuleType
@@ -654,16 +655,28 @@ def _sanitize_noncf_time_units(ds: xr.Dataset) -> xr.Dataset:
     return ds
 
 
-# What marks a directory as Zarr: v3's one metadata file, and v2's for a group
-# or a bare array.
-_ZARR_MARKERS = ("zarr.json", ".zgroup", ".zarray", ".zmetadata")
-
 # How every refused append ends: what the caller can do instead.
 _REBUILD = 'Write to another store, or pass mode="w" to replace this one.'
 
 
 def _is_zarr_store(path: Path) -> bool:
-    return any((path / marker).exists() for marker in _ZARR_MARKERS)
+    """Whether *path* is the root of a Zarr group or array, by what its metadata says.
+
+    Not by the name alone: this is what lets ``mode="w"`` delete a directory, and
+    any folder can hold a file called ``zarr.json``.
+    """
+
+    def metadata(name: str) -> dict[str, Any]:
+        try:
+            found = json.loads((path / name).read_bytes())
+        except (OSError, ValueError):
+            return {}
+        return found if isinstance(found, dict) else {}
+
+    v3 = metadata("zarr.json")
+    if v3.get("zarr_format") == 3 and v3.get("node_type") in {"group", "array"}:
+        return True
+    return any(metadata(name).get("zarr_format") == 2 for name in (".zgroup", ".zarray"))
 
 
 def _refuse_a_foreign_target(store: Path) -> None:
@@ -1189,43 +1202,72 @@ class _CubeHistory:
     series: str | None = None
     """The product the cube holds, or None if it was written before that was recorded."""
 
-    def raise_quality(self, key: str, quality: int | None) -> bool:
-        """Record *quality* for a timestep whose values stay as they are; whether that is news.
+    def raise_quality(self, key: str, quality: int | None) -> None:
+        """Record *quality* for a timestep whose values stay as they are, if it is better.
 
         A better code can come with the very same bytes. Unrecorded, the timestep
         stayed open to a later file that is worse than what it is known to hold.
         """
-        if quality is None or quality <= self.qualities.get(key, -1):
-            return False
-        self.qualities[key] = quality
-        return True
+        if quality is not None and quality > self.qualities.get(key, -1):
+            self.qualities[key] = quality
 
     @classmethod
     def read(cls, store: Path) -> _CubeHistory:
-        """The recorded history, or an empty one: it only saves work, and never fails a write."""
-        try:
-            import zarr
+        """The recorded history. Empty where there is no store, or an older foehn recorded none.
 
-            attrs: dict[str, Any] = dict(zarr.open_group(str(store), mode="r").attrs)
-            return cls(
-                sources={str(key): str(value) for key, value in (attrs.get("foehn_sources") or {}).items()},
-                qualities={str(key): int(value) for key, value in (attrs.get("foehn_qualities") or {}).items()},
-                series=attrs.get("foehn_series"),
-            )
-        except Exception as exc:  # noqa: BLE001 - without it a timestep is rewritten, which is only slower
-            logger.debug("Could not read the history of %s (%s)", store, exc)
+        One that is there and makes no sense is refused. Taken for an empty one, it
+        let a poorer revision or another product into a cube it was protecting.
+        """
+        if not _is_zarr_store(store):
             return cls()
+        import zarr
+
+        attrs: dict[str, Any] = dict(zarr.open_group(str(store), mode="r").attrs)
+        sources, qualities = attrs.get("foehn_sources", {}), attrs.get("foehn_qualities", {})
+        series = attrs.get("foehn_series")
+        readable = {
+            "foehn_sources": isinstance(sources, dict) and all(isinstance(v, str) for v in sources.values()),
+            "foehn_qualities": isinstance(qualities, dict) and all(type(v) is int for v in qualities.values()),
+            "foehn_series": series is None or isinstance(series, str),
+        }
+        if damaged := [name for name, fine in readable.items() if not fine]:
+            raise ValueError(
+                f"{store.name} has a damaged record of what it holds ({', '.join(damaged)} in its attributes), so "
+                f"nothing would stop a poorer or foreign file from replacing good data. {_REBUILD} "
+                "To extend it without that record, delete the attribute."
+            )
+        return cls(sources, qualities, series)
+
+    def attributes(self) -> dict[str, Any]:
+        """This history as it is kept in a store. A copy, to be compared with later."""
+        return {
+            "foehn_sources": dict(self.sources),
+            "foehn_qualities": dict(self.qualities),
+            "foehn_series": self.series,
+        }
 
     def write(self, store: Path) -> None:
-        """Record this history. Last, because xarray restates the group's attributes on every append."""
-        try:
-            import zarr
+        """Record this history in *store*."""
+        import zarr
 
-            history: dict[str, Any] = asdict(self)
-            attrs = zarr.open_group(str(store), mode="r+").attrs
-            attrs.update({f"foehn_{name}": value for name, value in history.items()})
-        except Exception as exc:  # noqa: BLE001 - never worth failing a good write over
-            logger.debug("Could not record the history of %s (%s)", store, exc)
+        zarr.open_group(str(store), mode="r+").attrs.update(self.attributes())
+
+    @contextlib.contextmanager
+    def kept_in(self, store: Path) -> Generator[None]:
+        """Record in *store* what changes in here, also when it ends in an error."""
+        before = self.attributes()
+        try:
+            yield
+        except BaseException:
+            # What stopped it is what the caller has to hear about, Ctrl-C above all.
+            if self.attributes() != before:
+                try:
+                    self.write(store)
+                except Exception as exc:  # noqa: BLE001 - the error on its way out matters more
+                    logger.warning("Could not record what %s holds (%s)", store.name, exc)
+            raise
+        if self.attributes() != before:
+            self.write(store)
 
 
 # Radar composites are named product, observation time, then a per-product code:
@@ -1344,8 +1386,8 @@ def cube_radar(
     requested = {variables} if isinstance(variables, str) else set(variables or ())
     requested_fields = requested - {"time", "x", "y"}
 
-    written = changed = False
-    try:
+    written = False
+    with history.kept_in(store):
         # Radar filenames embed a zero-padded timestamp, so lexical order is chronological.
         for path in chosen:
             name = _RadarName.parse(path.name)
@@ -1359,7 +1401,7 @@ def cube_radar(
             # Each composite has one data variable. Let xarray resolve other names,
             # including virtual coordinates such as time.year.
             if known_time is not None and (not requested_fields or requested_fields == {odim.composite_variable(data)}):
-                changed |= history.raise_quality(known_time, quality)
+                history.raise_quality(known_time, quality)
                 continue
             ds = odim.open_composite(xr, path, data=data)
             if "time" not in ds.coords:
@@ -1377,7 +1419,7 @@ def cube_radar(
             key = str(stamp)
             if stamp in axis:
                 if history.sources.get(key) == fingerprint:
-                    changed |= history.raise_quality(key, quality)
+                    history.raise_quality(key, quality)
                     logger.debug("%s: already in %s and unchanged, not appending again", path.name, store.name)
                     continue
                 if quality is not None and quality < history.qualities.get(key, quality):
@@ -1389,16 +1431,16 @@ def cube_radar(
                 # "a" against a path that does not exist yet creates the store, and there
                 # is no axis to extend on that first write.
                 creating = write_mode in {"w", "w-"} or not store.exists()
+                # xarray replaces the store's attributes with these on every append, so
+                # they carry the history: a run killed here must not leave the other
+                # timesteps unprotected. Without this one, which is not written yet.
+                ds.attrs.update(history.attributes())
                 _write_zarr(ds, store, write_mode, append_dim=None if creating else "time")
                 axis[stamp] = len(axis)
                 written = True
-            changed = True
             history.sources[key] = fingerprint
             if quality is not None:
                 history.qualities[key] = quality
-    finally:
-        if changed:
-            history.write(store)
 
     if extending and mode != "r+":
         _restore_time_order(xr, store, list(axis))
