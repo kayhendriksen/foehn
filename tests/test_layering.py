@@ -166,7 +166,14 @@ def test_reading_bronze_does_not_depend_on_replacing_it():
     """What converts, ingests or opens local files needs the lock, not the transfer code."""
     assert _imports("bronze") == {"_locking", "atomicwrite", "collections", "meteocsv"}
     importers = {module for module, deps in _graph().items() if "coherence" in deps}
-    assert importers == {"downloads", "gridfiles"}
+    assert importers == {"downloads", "gridfiles", "refresh"}
+
+
+def test_only_the_refresh_modules_and_the_registry_reach_the_transfer_code():
+    """A download adapter says which files it wants; how they are replaced is ``refresh``'s."""
+    importers = {module for module, deps in _graph().items() if "refresh" in deps}
+    assert importers == {"downloads"}
+    assert _imports("refresh") & {"registry", "downloads", "gridfiles", "grids", "convert", "retention"} == set()
 
 
 def test_the_run_state_does_not_depend_on_the_download_engine():

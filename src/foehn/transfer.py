@@ -536,12 +536,13 @@ def fetch_all(
                             "  [%d/%d] FAILED: %s — %s", i, total, safe_url(asset.href), redact_urls(str(exc))
                         )
                         continue
+                    # The ETag first: a caller may save both when it is told of the file.
+                    _record_etag(etags, asset, outcome)
                     if finished is not None:
                         finished(asset.name)
                     if not outcome.downloaded:
                         skipped += 1
                         continue
-                    _record_etag(etags, asset, outcome)
                     downloaded += 1
                     filenames.append(asset.name)
                     logger.info("  [%d/%d] Downloaded: %s", i, total, asset.name)

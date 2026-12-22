@@ -145,9 +145,14 @@ The local cache of raw downloaded files, one directory per **Dataset**. What
 `download()` writes and what the grid readers read from.
 _Avoid_: raw, landing (the Databricks ingest script's word for the same place)
 
+**Refresh**:
+Bringing a **Dataset**'s **Bronze** files up to MeteoSwiss's current listing. It
+either finishes or leaves **Pending files**.
+_Avoid_: sync, update
+
 **Pruner**:
-The rule by which a clean download removes superseded files from a CSV **Dataset
-kind**'s **Bronze**. Grid kinds have none.
+The rule that says which files in a CSV **Dataset kind**'s **Bronze** are superseded.
+A clean **Refresh** removes those. Grid kinds have none.
 
 **Generation**:
 The state one finished refresh leaves a set of **Bronze** files in. A set at one

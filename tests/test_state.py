@@ -238,3 +238,19 @@ def test_the_run_watermark_leaves_room_for_clock_skew():
 
     assert timedelta(minutes=5) <= CURSOR_SKEW_MARGIN
     assert before - CURSOR_SKEW_MARGIN <= watermark <= after - CURSOR_SKEW_MARGIN
+
+
+def test_an_etag_earned_again_after_an_earlier_save_is_stored(tmp_path):
+    """Dropped for a repair and saved as dropped, the same ETag looked unchanged from the start."""
+    workspace = Workspace(tmp_path)
+    save_etags(workspace, {"a": "1", "b": "2"})
+    run = EtagRun.begin(workspace)
+    run.values.clear()
+    run.values["b"] = "2"
+    run.commit("collection")
+    assert load_etags(workspace) == {"b": "2"}
+
+    run.values["a"] = "1"
+    run.commit("collection")
+
+    assert load_etags(workspace) == {"a": "1", "b": "2"}
