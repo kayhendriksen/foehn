@@ -40,9 +40,9 @@ from foehn.convert import (
 from foehn.downloads import (
     download_indoor_zip,
     download_normals_zip,
-    prune_other_runs,
-    prune_unlisted_rolling,
+    other_runs,
     stac_download,
+    unlisted_rolling,
 )
 from foehn.fetch import DEFAULT_WORKERS, Fetcher
 from foehn.gridfiles import ensure_grid_files, list_forecast
@@ -61,7 +61,7 @@ from foehn.grids import (
 # Re-exported for the front ends, which reach the grid path through this module
 # only: a caller that closes what it opens can give its read snapshots back.
 from foehn.grids import transient_snapshots as transient_snapshots
-from foehn.transfer import DownloadResult, already_current, csv_to_disk
+from foehn.transfer import DownloadResult
 
 if TYPE_CHECKING:
     import polars as pl
@@ -109,33 +109,23 @@ ConvertAdapter = Callable[[str, Workspace], int]
 _download_csv = stac_download(
     suffixes=(".csv",),
     title="Collection",
-    label="CSV",
-    write=csv_to_disk,
-    etags=True,
     time_sliced=True,
     with_metadata=True,
-    prune=prune_unlisted_rolling,
+    prune=unlisted_rolling,
 )
 
 _download_forecast_csv = stac_download(
     suffixes=(".csv",),
     title="Collection",
-    label="CSV",
-    write=csv_to_disk,
-    etags=True,
     # Forecast filenames carry no time slice; the newest run bounds them instead.
     latest_run=True,
     with_metadata=True,
-    prune=prune_other_runs,
+    prune=other_runs,
 )
 
 _download_netcdf = stac_download(
     suffixes=(".nc", ".tif", ".zip"),
     title="NetCDF collection",
-    # Read and explicit download paths share the same freshness rule. If an
-    # upstream asset is restated under its old name, both paths refresh it.
-    skip=already_current,
-    coherent=True,
 )
 
 # MeteoSwiss overwrites the ephemeral collections' files in place (CombiPrecip
@@ -151,21 +141,15 @@ _download_netcdf = stac_download(
 _download_grib2 = stac_download(
     suffixes=(".grib2", ".grib"),
     title="GRIB2 collection",
-    label="binary file",
-    skip=already_current,
     list_items=partial(list_forecast, cache=False),
     excludes="-perturb",
     latest_run=True,
-    coherent=True,
 )
 
 # Radar items are days, ~16 of them, so the full listing is one page.
 _download_radar = stac_download(
     suffixes=RADAR_SUFFIXES,
     title="Radar collection",
-    label="binary file",
-    skip=already_current,
-    coherent=True,
 )
 
 

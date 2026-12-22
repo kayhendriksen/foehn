@@ -120,16 +120,14 @@ def test_a_source_removed_from_bronze_is_removed_from_its_table(tmp_path):
 
 
 def test_last_rolling_source_retired_by_a_listing_removes_its_output(tmp_path):
-    from foehn.assets import assets_of
-    from foehn.downloads import prune_unlisted_rolling
-
     workspace = _two_station_bronze(tmp_path)
     assert convert_to_parquet("smn", workspace) == 0
     bronze = workspace.bronze("smn")
     retained = bronze / "ogd-smn_aaa_h_recent.csv"
     shutil.copy(bronze / "ogd-smn_aaa_d_recent.csv", retained)
-    listed = assets_of([{"id": "aaa", "assets": {"hourly": {"href": f"https://data.geo.admin.ch/{retained.name}"}}}])
-    prune_unlisted_rolling(bronze, listed)
+    for source in bronze.glob("*_d_recent.csv"):
+        source.unlink()
+    record_listing(bronze, [retained.name])
 
     assert convert_to_parquet("smn", workspace) == 0
     assert (workspace.parquet("smn") / "smn_d_recent.parquet").exists()  # one listing proves nothing

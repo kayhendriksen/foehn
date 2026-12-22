@@ -95,7 +95,12 @@ class EtagRun:
         return cls(workspace, original, dict(original))
 
     def commit(self, collection_id: str, *, listed: set[str] | None = None) -> None:
-        """Merge this run's changes and optionally prune a complete Collection listing."""
+        """Merge this run's changes and optionally prune a complete Collection listing.
+
+        Can be called again as the run goes on: each call merges what changed since
+        the one before. Measured from the start instead, an ETag dropped, saved as
+        dropped and then earned again unchanged would never have been put back.
+        """
         changed = {key: value for key, value in self.values.items() if self.original.get(key) != value}
         removed = self.original.keys() - self.values.keys()
         with exclusive_lock(self.workspace.state_lock):
@@ -118,6 +123,7 @@ class EtagRun:
                 if stale:
                     logger.info("  Pruned %d stale ETag entries", len(stale))
             _save_etags_unlocked(self.workspace, current)
+        self.original = dict(self.values)
 
 
 def parse_instant(value: str) -> datetime | None:

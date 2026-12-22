@@ -109,7 +109,9 @@ def clear(out_dir: Path, names: list[str]) -> None:
 
 
 @contextmanager
-def releasing(out_dir: Path, names: Iterable[str]) -> Generator[Callable[[str], None]]:
+def releasing(
+    out_dir: Path, names: Iterable[str], *, first: Callable[[], None] | None = None
+) -> Generator[Callable[[str], None]]:
     """Release each of *names* once it has finished, however the refresh ends.
 
     Yields the function to call with the name of a finished file; one that is not
@@ -120,6 +122,9 @@ def releasing(out_dir: Path, names: Iterable[str]) -> Generator[Callable[[str], 
     *names* are for the caller to choose, and a grid file belongs there only if
     its listing says when it was updated. Released without that, it would pass
     for current beside files of a later generation, and nothing could tell.
+
+    *first* is called before each release, to save what the release relies on. If it
+    raises, the files stay pending.
 
     A record that cannot be saved only costs a repeated download, so it is logged:
     raised, it would end the refresh, or replace the interrupt already on its way.
@@ -132,10 +137,14 @@ def releasing(out_dir: Path, names: Iterable[str]) -> Generator[Callable[[str], 
         nonlocal due
         started = time.monotonic()
         try:
+            if first is not None:
+                first()
             clear(out_dir, sorted(finished))
             finished.clear()
         except Exception as exc:  # noqa: BLE001 - whatever went wrong, the refresh itself is fine
-            logger.warning("  Could not save the progress in %s: %s", out_dir, exc)
+            logger.warning("  Could not save the progress of %s: %s", out_dir.name, exc)
+            due = time.monotonic() + _SAVE_WITHIN  # not again, and warned again, for every file
+            return
         now = time.monotonic()
         due = now + min(_SAVE_WITHIN, _SAVE_COST_FACTOR * (now - started))
 

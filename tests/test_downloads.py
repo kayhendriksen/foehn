@@ -11,15 +11,15 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from conftest import make_zip
 
-from foehn import coherence, downloads, registry
+from foehn import coherence, registry
 from foehn.bronze import MARKER, _lock_path, group_csv_files, read_pending
 from foehn.collections import CLIMATE_NORMALS_ZIP_URL, COLLECTIONS
-from foehn.downloads import download_indoor_zip, download_metadata, download_normals_zip
+from foehn.downloads import download_indoor_zip, download_normals_zip
 from foehn.fetch import FetchError
 from foehn.gridfiles import ensure_grid_files
 from foehn.state import load_etags, save_etags
@@ -587,7 +587,7 @@ def test_grid_files_are_never_pruned(tmp_path):
     assert _files(bronze) == sorted(["cpc2600100000_00060.001.h5", name])
 
 
-# --- download_metadata ---
+# --- the metadata files ---
 
 
 def test_metadata_is_fetched_conditionally_like_the_data(tmp_path):
@@ -618,24 +618,82 @@ def test_a_forced_download_fetches_the_metadata_again(tmp_path):
     assert forced.downloaded == 2
 
 
-def test_download_metadata_saves_csv(tmp_path):
-    fake = _fake(collection={"assets": {"stations": {"href": "https://data.geo.admin.ch/stations.csv"}}})
-    _serve(fake, b"id;name\nTST;Test Station\n")
+def test_metadata_that_is_not_a_csv_is_left_alone(tmp_path):
+    fake = _fake([], collection={"assets": {"readme": {"href": "https://data.geo.admin.ch/README.pdf"}}})
 
-    result = download_metadata("smn", Workspace(tmp_path), fetcher=fake)
-
-    assert (tmp_path / "bronze" / "smn" / "stations.csv").exists()
-    assert result.downloaded == 1
-    assert result.filenames == ["stations.csv"]
-
-
-def test_download_metadata_skips_non_csv_assets(tmp_path):
-    fake = _fake(collection={"assets": {"readme": {"href": "https://data.geo.admin.ch/README.pdf"}}})
-
-    download_metadata("smn", Workspace(tmp_path), fetcher=fake)
+    registry.download("smn", Workspace(tmp_path), fetcher=fake)
 
     assert fake.gets == []
     assert fake.streams == []
+
+
+@pytest.mark.parametrize("dataset", ["smn", "forecast_local"])
+def test_no_metadata_is_fetched_when_the_data_listing_fails(tmp_path, dataset):
+    """It joins the main download, so a run without a listing changes nothing."""
+    fake = _fake(collection={"assets": {"stations": {"href": f"{_SMN}/ogd-smn_meta_stations.csv"}}})
+    fake.items = Mock(side_effect=FetchError("offline"))
+
+    with pytest.raises(FetchError, match="offline"):
+        registry.download(dataset, Workspace(tmp_path), fetcher=fake)
+
+    assert fake.gets == []
+    assert not Workspace(tmp_path).bronze(dataset).exists()
+
+
+@pytest.mark.parametrize("killed_at", ["parameters", "stations"])
+def test_metadata_damaged_before_a_killed_repair_is_repaired_by_the_next_run(tmp_path, killed_at):
+    """Its old ETag was still stored, so the next run got a 304 for the damaged file and kept it."""
+    script = """
+import os, sys
+from pathlib import Path
+from foehn import registry
+from foehn.workspace import Workspace
+from tests.fakes import InMemoryFetcher, stac_collection, stac_item
+
+root, killed_at, data, *metadata = sys.argv[1:]
+fake = InMemoryFetcher()
+fake.any_items = [stac_item("ber", data)]
+fake.any_collection = stac_collection("smn", *metadata)
+fake.default_body, fake.default_etag = b"whole", '"v1"'
+registry.download("smn", Workspace(Path(root)), workers=1, fetcher=fake)
+for path in Workspace(Path(root)).bronze("smn").glob("*_meta_*"):
+    path.write_bytes(b"damaged")
+get = fake.get
+fake.get = lambda url, **kwargs: os._exit(9) if killed_at in url else get(url, **kwargs)
+registry.download("smn", Workspace(Path(root)), workers=1, force=True, fetcher=fake)
+"""
+    data = f"{_SMN}/ber/ogd-smn_ber_d_recent.csv"
+    metadata = [f"{_SMN}/ogd-smn_meta_{name}.csv" for name in ("parameters", "stations")]
+    killed = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script, str(tmp_path), killed_at, data, *metadata],
+        cwd=Path(__file__).parents[1],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert killed.returncode == 9, killed.stderr
+
+    fake = _fake([stac_item("ber", data)], collection=stac_collection("smn", *metadata), body=b"whole")
+    fake.default_etag = '"v1"'
+    assert registry.download("smn", Workspace(tmp_path), fetcher=fake).failed == 0
+
+    bronze = Workspace(tmp_path).bronze("smn")
+    assert {(bronze / url.rsplit("/", 1)[-1]).read_bytes() for url in [data, *metadata]} == {b"whole"}
+    assert read_pending(bronze) == set()
+
+
+@pytest.mark.parametrize("dataset", ["smn", "surface_derived_grid"])
+@pytest.mark.parametrize("wrong", [{"workers": 0}, {"workers": -1}, {"since": "yesterday"}], ids=str)
+def test_a_wrong_argument_is_refused_before_anything_is_recorded(tmp_path, dataset, wrong):
+    """``workers=0`` was refused by the transfer, after the files had been recorded as pending."""
+    fake = _fake([stac_item("x", *(f"https://data.geo.admin.ch/x/{name}" for name in ("a.nc", "b.nc", "c.csv")))])
+
+    with pytest.raises(ValueError, match=r"workers|since"):
+        registry.download(dataset, Workspace(tmp_path), force=True, fetcher=fake, **wrong)
+
+    assert fake.listings == []
+    assert not Workspace(tmp_path).bronze(dataset).exists()
 
 
 # --- download_climate_normals_zip ---
@@ -1549,23 +1607,96 @@ def test_an_interrupted_forced_refresh_repeats_only_what_it_did_not_reach(tmp_pa
     assert read_pending(workspace.bronze("smn")) == set()
 
 
-@pytest.mark.parametrize("stage", ["metadata", "data"])
-def test_an_interrupt_outranks_a_failure_to_save_its_progress(stage, tmp_path, caplog):
+def test_an_interrupt_outranks_a_failure_to_save_its_progress(tmp_path, caplog):
     """The OSError took the interrupt's place, so the caller saw a failed Dataset, not Ctrl-C."""
-    workspace = Workspace(tmp_path)
     fake, urls = _interruptible(count=2)
-    meta = "https://data.geo.admin.ch/ogd-smn_meta_stations.csv"
-    fake.any_collection = {"assets": {"s": {"href": meta}}} if stage == "metadata" else {"assets": {}}
-    fake.fail(meta if stage == "metadata" else urls[-1], KeyboardInterrupt())
+    fake.fail(urls[-1], KeyboardInterrupt())
 
     with (
         patch("foehn.state.write_text", side_effect=OSError("disk full")),
         caplog.at_level("WARNING", logger="foehn"),
         pytest.raises(KeyboardInterrupt),
     ):
-        registry.download("smn", workspace, workers=1, fetcher=fake)
+        registry.download("smn", Workspace(tmp_path), workers=1, fetcher=fake)
 
     assert "Could not save the progress of smn: disk full" in caplog.text
+
+
+def test_a_disk_that_stays_full_is_not_reported_for_every_file(tmp_path, caplog):
+    fake, _ = _interruptible(count=30)
+
+    with (
+        patch("foehn.state.write_text", side_effect=OSError("disk full")),
+        caplog.at_level("WARNING", logger="foehn"),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        registry.download("smn", Workspace(tmp_path), workers=1, fetcher=fake)
+
+    assert caplog.text.count("Could not save the progress") == 2  # the first file, and the end
+
+
+def test_a_killed_csv_download_resumes_where_it_stopped(tmp_path):
+    """Ctrl-C kept the ETags of what had finished, but a killed process reaches no handler."""
+    script = """
+import os, sys, time
+from pathlib import Path
+from foehn import coherence, registry
+from foehn.state import load_etags
+from foehn.workspace import Workspace
+from tests.fakes import InMemoryFetcher, stac_item
+
+coherence._SAVE_COST_FACTOR = 0  # record every file as it finishes
+workspace, urls = Workspace(Path(sys.argv[1])), sys.argv[2:]
+fake = InMemoryFetcher()
+fake.any_items, fake.any_collection = [stac_item("s", *urls)], {"assets": {}}
+fake.default_body, fake.default_etag = b"a;b", "etag"
+get = fake.get
+
+def killed_at_the_last(url, **kwargs):
+    if url == urls[-1]:
+        deadline = time.monotonic() + 10
+        while set(load_etags(workspace)) != set(urls[:-1]):
+            if time.monotonic() > deadline:
+                os._exit(3)
+            time.sleep(0.01)
+        os._exit(9)
+    return get(url, **kwargs)
+
+fake.get = killed_at_the_last
+registry.download("smn", workspace, workers=1, fetcher=fake)
+"""
+    fake, urls = _interruptible()
+    fake.etags, fake.default_etag = {}, "etag"
+    killed = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script, str(tmp_path), *urls],
+        cwd=Path(__file__).parents[1],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert killed.returncode == 9, killed.stderr
+
+    result = registry.download("smn", Workspace(tmp_path), fetcher=fake)
+    assert (result.downloaded, result.skipped) == (1, len(urls) - 1)
+
+
+def test_a_file_is_released_only_once_its_etag_is_saved(tmp_path):
+    """Released first, a killed process left a file nothing vouched for."""
+    workspace = Workspace(tmp_path)
+    fake, urls = _interruptible(count=4)
+    clear, unsaved = coherence.clear, []
+
+    def checked(out_dir, names):
+        stored = {url.rsplit("/", 1)[-1] for url in load_etags(workspace)}
+        unsaved.extend(set(names) - stored)
+        clear(out_dir, names)
+
+    with patch("foehn.coherence.clear", checked):
+        registry.download("smn", workspace, workers=1, fetcher=fake)
+
+    assert unsaved == []
+    assert set(load_etags(workspace)) == set(urls)
 
 
 def test_a_repair_stays_pending_when_its_etag_could_not_be_saved(tmp_path):
@@ -1693,6 +1824,18 @@ def test_an_interrupted_run_is_not_complete_on_the_strength_of_old_etags(tmp_pat
     assert [path.name for path in files] == names
 
 
+def _csvs_in_use():
+    """Deleting a CSV fails, as it does on Windows while a program has it open."""
+    unlink = Path.unlink
+
+    def refuse(path, *args, **kwargs):
+        if path.suffix == ".csv":
+            raise PermissionError("in use")
+        unlink(path, *args, **kwargs)
+
+    return patch.object(Path, "unlink", refuse)
+
+
 @pytest.mark.parametrize("now", [("temp", "precip"), ("temp",)], ids=["renamed", "withdrawn"])
 @pytest.mark.parametrize("others", [(), ("vnut12.lssw.202612210000.temp.csv",)], ids=["alone", "beside-another-run"])
 def test_a_withdrawn_file_that_could_not_be_deleted_is_not_converted(tmp_path, others, now):
@@ -1706,7 +1849,7 @@ def test_a_withdrawn_file_that_could_not_be_deleted_is_not_converted(tmp_path, o
     for name in others:
         (bronze / name).write_text("a;b\n1;2\n")
     fake = _fake(_forecast_listing(*run(*now)))
-    with patch.object(downloads, "_delete", side_effect=PermissionError("in use")), pytest.raises(PermissionError):
+    with _csvs_in_use(), pytest.raises(PermissionError):
         registry.download("forecast_local", workspace, fetcher=fake)
     assert group_csv_files(bronze, "forecast_local") == {}
 
@@ -1727,7 +1870,7 @@ def test_a_run_whose_pruning_was_interrupted_is_downloaded_whole_once_selected(t
 
     # One file of it is withdrawn, and deleting what was downloaded is cut short.
     fake.add_items(COLLECTIONS["forecast_local"], [stac_item("day", *first, second[0])])
-    with patch.object(downloads, "_delete", side_effect=PermissionError("in use")), pytest.raises(PermissionError):
+    with _csvs_in_use(), pytest.raises(PermissionError):
         registry.download("forecast_local", workspace, fetcher=fake)
     fake.add_items(COLLECTIONS["forecast_local"], [stac_item("day", *first, *second)])
     registry.download("forecast_local", workspace, fetcher=fake)
@@ -1766,7 +1909,7 @@ def test_a_file_put_back_at_its_first_address_is_fetched_again(tmp_path, folder)
 
 @_MOVED
 def test_metadata_put_back_at_its_first_address_is_fetched_again(tmp_path, folder):
-    """The same for the metadata files, which are fetched in a pass of their own."""
+    """The same for the metadata files."""
     collection = COLLECTIONS["smn"]
     data = f"https://data.geo.admin.ch/{collection}/ogd-smn_ber_d_recent.csv"
     urls = [f"https://data.geo.admin.ch/{host}{folder}/ogd-smn_meta_parameters.csv" for host in "ab"]

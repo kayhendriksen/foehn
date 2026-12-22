@@ -471,17 +471,19 @@ def test_an_interrupt_still_stops_the_whole_download(tmp_path, capsys):
 def test_an_interrupt_stops_the_download_even_when_its_progress_cannot_be_saved(tmp_path, capsys):
     """A full disk replaced the interrupt with an OSError, read as one Dataset's failure."""
     fake = InMemoryFetcher()
-    fake.any_items = [stac_item("tst", "https://data.geo.admin.ch/ogd-smn_tst_d_recent.csv")]
+    urls = [f"https://data.geo.admin.ch/ogd-smn_{station}_d_recent.csv" for station in ("aaa", "bbb")]
+    fake.any_items = [stac_item("tst", *urls)]
     fake.any_collection = {"assets": {}}
+    fake.default_body, fake.default_etag = b"a;b\n1;2\n", "etag"
+    fake.fail(urls[1], KeyboardInterrupt())
     with (
         patch("foehn.cli.default_fetcher", return_value=fake),
-        patch("foehn.downloads.fetch_all", side_effect=KeyboardInterrupt) as fetched,
         patch("foehn.state.write_text", side_effect=OSError(28, "No space left on device")),
     ):
         code, _, err = _main(["download", "smn", "pollen", "--data-dir", str(tmp_path)], capsys)
 
     assert code == 130
-    assert fetched.call_count == 1
+    assert fake.gets == urls
     assert "Could not save the progress of smn" in err
 
 

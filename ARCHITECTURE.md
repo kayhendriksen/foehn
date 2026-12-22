@@ -41,8 +41,15 @@ unsliced groups are kept.
 
 The `bronze` module is for code that only reads, converts or removes these files.
 Its `hold` is the lock a refresh and a reader share, and it puts back a ZIP
-**Dataset** whose publication was killed half-way. It imports no transfer code. What
-replaces files, and records which are pending, is in `coherence` and its callers.
+**Dataset** whose publication was killed half-way. It imports no transfer code.
+
+The `refresh` module is for code that replaces them, and sits above **Transfer**. It
+owns the order that keeps a **Refresh** safe: lock, list, read what is pending,
+decide what to skip, record what is about to be replaced, transfer, release what
+succeeded, prune. `downloads` only says which files of a listing each **Dataset
+kind** wants. The file type decides how a file is known to be current: the ETag for a
+CSV, the listing's `updated` for anything else. The metadata files are part of the
+same refresh. Grid reads and the ZIP **Datasets** still follow the order by hand.
 
 ### Fetcher
 
@@ -92,7 +99,8 @@ concurrent upstream item cannot fall into the gap between listing and commit.
 
 Explicitly forced repairs also use the dataset's pending-file marker, so a failed
 replacement cannot be hidden by an older successful cursor. **Pending files**
-bypass freshness checks until they have actually been repaired.
+bypass freshness checks until they have actually been repaired. A CSV's ETag is
+saved before the file is released, so a released file always has one to vouch for it.
 
 A refresh of a grid set records the files it will replace in the same marker, and
 releases each one as it finishes, saved every few seconds for a process that is

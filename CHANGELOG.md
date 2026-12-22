@@ -156,6 +156,15 @@ changes**. The same notes are published with each
   changes it needs.
 - Ctrl-C during a CSV download keeps the progress made: the next run skips the
   files that finished instead of downloading them all again.
+- **A `--full-refresh` that was killed no longer leaves damaged metadata files in
+  place.** The next run took a damaged stations, parameters or inventory file for
+  current. It now downloads the file again.
+- A killed CSV download also keeps its progress, as one stopped by Ctrl-C does.
+- The metadata files are no longer downloaded when the dataset's listing fails. The
+  next run gets them.
+- `foehn.download(workers=0)` is refused before anything is recorded. A grid
+  dataset's files were left marked as unfinished, and the next run downloaded them
+  all again.
 - **`foehn to-parquet` and the Delta ingest no longer skip a ZIP dataset whose
   download was killed at the last moment.** The complete files were set aside at
   that point, so nothing was converted and no error was shown. They are now put
