@@ -34,7 +34,7 @@ upstream does not keep.
 
 Successful station refreshes also record their full filename listing in
 `.foehn-rolling-listing.json`, and when each dropped file first went missing. The
-`retention` module uses that evidence to reconcile rolling groups in Parquet and
+`retention` module uses that evidence to retire **Rolling groups** in Parquet and
 Delta once they have stayed unlisted for seven days, so one incomplete listing
 cannot retire an output. Nor can missing local files alone; historical and
 unsliced groups are kept.
@@ -86,8 +86,8 @@ network work is not. The cursor records the run's pre-listing watermark so a
 concurrent upstream item cannot fall into the gap between listing and commit.
 
 Explicitly forced repairs also use the dataset's pending-file marker, so a failed
-replacement cannot be hidden by an older successful cursor. Pending files bypass
-freshness checks until they have actually been repaired.
+replacement cannot be hidden by an older successful cursor. **Pending files**
+bypass freshness checks until they have actually been repaired.
 
 ### Readers
 

@@ -107,6 +107,10 @@ MeteoSwiss's word, and foehn's. The public parameter is spelled `frequency` for
 backwards compatibility; prefer granularity everywhere else.
 _Avoid_: resolution, interval
 
+**Rolling group**:
+All of a **Dataset**'s `recent` or `now` files of one **Granularity**, which foehn
+converts into one table.
+
 **Forecast run**:
 The `YYYYMMDDHHMM` issue time embedded in a forecast **Asset**'s filename — when
 the forecast was made. Sorts lexicographically, so the newest run is `max()`.
@@ -117,6 +121,11 @@ _Avoid_: reference timestamp, forecast time
 **Reference timestamp**:
 The timestamp of a measurement or of a forecast step's interval, inside the file.
 Not the **Forecast run**.
+
+**Revision**:
+One published state of the same data. MeteoSwiss restates an **Asset** under its
+old name, or a radar timestep under a better quality code.
+_Avoid_: version, edition, correction
 
 **Radar product**:
 What one radar file measures: the letters its name starts with and, where it has
@@ -139,6 +148,21 @@ _Avoid_: raw, landing (the Databricks ingest script's word for the same place)
 **Pruner**:
 The rule by which a clean download removes superseded files from a CSV **Dataset
 kind**'s **Bronze**. Grid kinds have none.
+
+**Generation**:
+The state one finished refresh leaves a set of **Bronze** files in. A set at one
+generation is coherent; a refresh that stops part-way leaves it mixing two. Files
+at one generation can hold **Revisions** of different dates.
+_Avoid_: version
+
+**Pending file**:
+A **Bronze** file recorded as needing another download before it can be trusted,
+because the last attempt did not finish.
+
+**Retired**:
+Said of a **Rolling group** whose table foehn has removed or emptied, because
+MeteoSwiss stopped listing all its files at least seven days ago.
+_Avoid_: withdrawn (MeteoSwiss withdraws a file; foehn retires a table)
 
 **Fetcher**:
 What makes every HTTP call foehn sends to MeteoSwiss: STAC listing and metadata,
@@ -211,6 +235,9 @@ _Avoid_: query, params, options
 
 ## Flagged ambiguities
 
+- "Coherent" was used both for files at one **Generation** and for files that can be
+  combined into one Dataset. Resolved: it means one **Generation**; the others are
+  files that combine.
 - "Collection" was used for both foehn's short key and the STAC id. Resolved: the
   short key is a **Dataset**; the STAC id is a **Collection**.
 - "Frequency" and "granularity" both refer to the aggregation interval. Resolved:
