@@ -123,7 +123,7 @@ def prune_unlisted_rolling(out_dir: Path, listed: list[Asset]) -> list[str]:
 
 
 def prune_superseded_runs(out_dir: Path, listed: list[Asset]) -> list[str]:
-    """Delete Forecast runs older than the one this download selected.
+    """Leave of the Forecast run this download selected what is listed, and nothing older.
 
     That run is the newest complete one in the full listing, and a clean run has
     just put all of it in Bronze — so it is what conversion and ingestion read,
@@ -132,25 +132,23 @@ def prune_superseded_runs(out_dir: Path, listed: list[Asset]) -> list[str]:
     outnumber the complete one and pass for "typical", and deleting by that
     measure would delete the run that is actually whole. A partial run *newer*
     than the selection is kept: it is what the next download finishes.
+
+    A file of the selected run that is no longer listed was renamed or withdrawn
+    since. ``load`` does not read it, so a table built from Bronze must not either,
+    and waiting for one that never arrived would keep the run unfinished for good.
     """
     keep_from = latest_run_of(listed)
     if keep_from is None:
         return []
 
+    names = {asset.name for asset in listed}
+
     def superseded(name: str) -> bool:
         run = forecast_run_from_filename(name)
-        return run is not None and run < keep_from
+        return run is not None and (run < keep_from or (run == keep_from and name not in names))
 
-    # Files an older run never got are not coming any more, nor is one of this run
-    # that upstream has renamed since. Still awaited, it kept the run unfinished,
-    # and the older one that conversion would have fallen back on goes below.
-    names = {asset.name for asset in listed}
-    settled = [
-        name
-        for name in coherence.read_pending(out_dir) or ()
-        if superseded(name) or (forecast_run_from_filename(name) == keep_from and name not in names)
-    ]
-    coherence.clear(out_dir, settled)
+    # Those among them that never arrived are not coming any more.
+    coherence.clear(out_dir, [name for name in coherence.read_pending(out_dir) or () if superseded(name)])
     return _delete([path for path in sorted(out_dir.glob("*.csv")) if superseded(path.name)])
 
 

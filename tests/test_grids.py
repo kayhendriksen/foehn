@@ -2255,23 +2255,34 @@ def _monthly(origin, *, name="rain", value=1.0):
 
 
 @requires("xarray", "zarr")
-@pytest.mark.parametrize(
-    ("name", "complaint"), [("rain", "cannot share an axis"), ("temp", "different lengths")], ids=["same", "other"]
-)
-def test_months_counted_from_different_origins_do_not_share_an_axis(tmp_path, name, complaint):
+@pytest.mark.parametrize("mode", ["a", "r+"])
+@pytest.mark.parametrize("name", ["rain", "temp"], ids=["same", "other"])
+def test_months_counted_from_different_origins_do_not_share_an_axis(tmp_path, name, mode):
     """Both read 0, so October passed for September: over it, or beside it as another variable."""
     import xarray as xr
 
     store = tmp_path / "monthly.zarr"
     grids.write_zarr(_monthly("2026-09-01"), store)
 
-    with pytest.raises(ValueError, match=complaint):
-        grids.write_zarr(_monthly("2026-10-01", name=name, value=2.0), store, mode="a")
+    with pytest.raises(ValueError, match=r"holds 'time' in 'months since 2026-09-01'.*'months since 2026-10-01'"):
+        grids.write_zarr(_monthly("2026-10-01", name=name, value=2.0), store, mode=mode)
 
     with xr.open_zarr(store) as ds:
         assert set(ds.data_vars) == {"rain"}
         assert (ds.rain == 1).all()
-        assert ds["time"].attrs["units_noncf"] == "months since 2026-09-01"
+
+
+@requires("xarray", "zarr")
+def test_a_month_can_be_corrected_in_place(tmp_path):
+    import xarray as xr
+
+    store = tmp_path / "monthly.zarr"
+    grids.write_zarr(_monthly("2026-09-01"), store)
+
+    grids.write_zarr(_monthly("2026-09-01", value=2.0), store, mode="r+")
+
+    with xr.open_zarr(store) as ds:
+        assert (ds.rain == 2).all()
 
 
 @requires("xarray", "h5py", "pyproj", "zarr")
@@ -2364,6 +2375,30 @@ def test_a_cube_an_earlier_version_left_out_of_order_is_repaired(tmp_path, monke
 
     with xr.open_zarr(store) as cube:
         assert cube.indexes["time"].is_monotonic_increasing
+
+
+@requires("xarray", "h5py", "pyproj", "zarr")
+def test_a_backfill_keeps_what_else_the_store_holds(tmp_path):
+    """Putting the cube in time order rebuilt the store from the cube alone."""
+    import xarray as xr
+    import zarr
+
+    later = _composite(tmp_path, "cpc2613005009_00060.001.h5", "050000", 5.0)
+    earlier = _composite(tmp_path, "cpc2613002009_00060.001.h5", "020000", 2.0)
+    store = tmp_path / "cube.zarr"
+    grids.cube_radar([later], store)
+    xr.Dataset({"mean": ("y", [7.0, 8.0])}).to_zarr(store, group="stats/daily", mode="a")
+    (store / "README.txt").write_text("what this is")
+
+    grids.cube_radar([earlier], store, mode="a")
+
+    assert _cube_values(store) == [2.0, 5.0]
+    assert (store / "README.txt").read_text() == "what this is"
+    with xr.open_zarr(store, group="stats/daily") as stats:
+        assert stats["mean"].values.tolist() == [7.0, 8.0]
+    # Through the root as well, which lists its members.
+    assert zarr.open_group(str(store), mode="r")["stats/daily/mean"][:].tolist() == [7.0, 8.0]
+    assert len(grids._CubeHistory.read(store).sources) == 2
 
 
 # --- Writing over something that is not a store ---

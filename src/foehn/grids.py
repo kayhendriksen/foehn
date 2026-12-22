@@ -742,8 +742,12 @@ _DIMENSIONLESS = frozenset({"1.0", "1", "-"})
 
 
 def _units(ds: xr.Dataset) -> dict[Hashable, str]:
-    """The unit of each variable that states one."""
-    units = {name: str(var.attrs.get("units", "")) for name, var in ds.variables.items()}
+    """The unit of each variable that states one, also where it was moved aside as non-CF.
+
+    That covers what a time counts from: every monthly grid counts "months since"
+    its own month, so two different months both read 0.
+    """
+    units = {name: str(var.attrs.get("units", var.attrs.get("units_noncf", ""))) for name, var in ds.variables.items()}
     return {name: "1" if unit in _DIMENSIONLESS else unit for name, unit in units.items() if unit}
 
 
@@ -778,10 +782,7 @@ def _plan_append(ds: xr.Dataset, store: Path, mode: str) -> str | None:
         shared = sorted((name for name in ds.variables if name in existing.variables), key=lambda n: ds[n].size)
 
         def unchanged(name: Hashable) -> bool:
-            ours, theirs = ds.variables[name], existing.variables[name]
-            # The origin as well as the values: every monthly grid counts "months
-            # since" its own month, so two different months both read 0.
-            return ours.attrs.get("units_noncf") == theirs.attrs.get("units_noncf") and ours.equals(theirs)
+            return ds.variables[name].equals(existing.variables[name])
 
         _refuse_other_units(ds, _units(existing), store)
         garbled = [n for n in shared if not _reads_back(xr, ds.variables[n], existing.variables[n])]
@@ -831,14 +832,11 @@ def _refuse_unless_later(
             f"{store.name} holds {sorted(map(str, theirs))} along time and the data being appended "
             f"{sorted(map(str, ours))}; appending would leave them different lengths. {_REBUILD}"
         )
-    # Counts from different origins ("months since" each file's own month) are
-    # not comparable, and nothing in the numbers says so.
-    origin, stored_origin = (each["time"].attrs.get("units_noncf") for each in (ds, existing))
     new, stored = ds.indexes["time"], existing.indexes["time"]
-    if origin != stored_origin or new.dtype.kind != stored.dtype.kind:
+    if new.dtype.kind != stored.dtype.kind:
         raise ValueError(
-            f"{store.name} counts time in {stored_origin or stored.dtype} and the data being appended "
-            f"in {origin or new.dtype}, so they cannot share an axis. {_REBUILD}"
+            f"{store.name} counts time in {stored.dtype} and the data being appended in {new.dtype}, "
+            f"so they cannot share an axis. {_REBUILD}"
         )
     if not (new.is_monotonic_increasing and new.is_unique and new[0] > stored.max()):
         known = len(new.intersection(stored))
@@ -1467,6 +1465,35 @@ def _restore_time_order(xr: ModuleType, store: Path, stamps: list[int]) -> None:
         for start in range(0, len(order), _REORDER_BLOCK):
             block = cube.isel(time=order[start : start + _REORDER_BLOCK]).load()
             _write_zarr(block, staged, "a" if start else "w", append_dim="time" if start else None)
+        _carry_over(store, staged)
+
+
+# The metadata of a Zarr store's root, in either format.
+_ROOT_METADATA = frozenset({"zarr.json", ".zgroup", ".zattrs", ".zmetadata"})
+
+
+def _carry_over(store: Path, staged: Path) -> None:
+    """Take along into *staged* what *store* holds beside the cube: other groups, or any file.
+
+    The cube is all that xarray reads from the root, and the directory is replaced
+    whole.
+    """
+    beside = [path for path in store.iterdir() if path.name not in _ROOT_METADATA and not (staged / path.name).exists()]
+    if not beside:
+        return
+    for path in beside:
+        if path.is_dir() and not path.is_symlink():
+            shutil.copytree(path, staged / path.name, symlinks=True)
+        else:
+            shutil.copy2(path, staged / path.name, follow_symlinks=False)
+    import zarr
+
+    with warnings.catch_warnings():
+        # The staged root lists its members, and these were not among them yet. The
+        # warnings are about that listing not being in the v3 specification, and
+        # about files that are not Zarr's.
+        warnings.simplefilter("ignore")
+        zarr.consolidate_metadata(str(staged))
 
 
 def _revise_in_place(ds: xr.Dataset, store: Path, position: int) -> None:

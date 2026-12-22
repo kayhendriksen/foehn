@@ -305,10 +305,10 @@ It hashes the compressed bytes and skips grid decoding for observations whose
 fingerprints match the store. A revised observation replaces the previous values
 at the same timestamp, unless CombiPrecip's quality code (the digit after the
 time in a `cpc` filename) is lower than that of the values already stored. New
-timestamps extend the cube. One older than the cube's
-last, such as a backfill, is put in its place: the cube is then rewritten once in
-time order, which temporarily needs disk space for a second copy. With `mode="a"`,
-a missing destination is created on the first write.
+timestamps extend the cube. One older than the cube's last, such as a backfill, is
+put in its place: the cube is then rewritten once in time order, which temporarily
+needs disk space for a second copy. Other groups and files in the store are kept.
+With `mode="a"`, a missing destination is created on the first write.
 
 ---
 

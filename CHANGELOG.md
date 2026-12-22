@@ -63,15 +63,17 @@ changes**. The same notes are published with each
   be stored under a date days away. Later timesteps now extend NetCDF grids and
   GRIB2 cubes along `time`, and anything that would change existing data raises
   `ValueError`. So does data in another unit than the store's, which would read
-  back as the store's own, and a variable on a grid of another size, after which
-  the store could not be opened. If you have used `mode="a"` on these, check that
-  the store still holds its earlier timesteps, and rebuild it if not.
+  back as the store's own, one month written over another with `mode="r+"`, and a
+  variable on a grid of another size, after which the store could not be opened.
+  If you have used `mode="a"` on these, check that the store still holds its
+  earlier timesteps, and rebuild it if not.
 - **`to_zarr` refuses a `store=`/`--out` path that is not a Zarr store.** Pointed
   at an ordinary directory, it deleted everything in it. A file that is only named
   like Zarr's metadata, such as `zarr.json`, does not make a directory a store.
 - Radar cubes stay in time order when an older timestep is appended. It used to
   land at the end, and selecting a time range then raised `KeyError`. A cube left
-  that way is repaired by the next append.
+  that way is repaired by the next append. Other groups and files in the store are
+  kept.
 - `foehn list --output-format csv` works for every filter. It failed for
   categories D and E and for the TXT, NetCDF, GRIB2 and HDF5 formats.
 - Output redirected to a file or pipe is always UTF-8. On Windows it used the
@@ -92,7 +94,8 @@ changes**. The same notes are published with each
 - **A partly downloaded local forecast run no longer replaces a complete one.**
   After two such runs in a row, `foehn to-parquet` and the Delta ingest took them
   for the usual size, and wrote a table without the missing parameters. A run is
-  also no longer held back by a file MeteoSwiss renamed after it failed to download.
+  also no longer held back by a file MeteoSwiss renamed after it failed to download,
+  and a file withdrawn from the current run no longer stays behind as a column.
 - **A failed `--full-refresh` of a ZIP dataset is finished by the next run.** It
   used to be reported as up to date, leaving the damaged files in place. A file
   missing from an extracted archive is restored as well.

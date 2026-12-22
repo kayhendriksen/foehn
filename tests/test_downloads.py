@@ -502,6 +502,28 @@ def test_a_parameter_renamed_during_a_failed_run_does_not_hold_the_run_back(tmp_
     assert [path.name for path in coherence.group_csv_files(bronze, "forecast_local")[()]] == renamed
 
 
+@pytest.mark.parametrize("now", [("precip", "temp"), ("temp",)], ids=["renamed", "withdrawn"])
+@pytest.mark.parametrize("refresh_failed", [True, False], ids=["after-a-failed-refresh", "plain"])
+def test_a_file_no_longer_listed_leaves_its_run(tmp_path, refresh_failed, now):
+    """It stayed in Bronze, and the tables kept a column ``load`` no longer returned."""
+    bronze, workspace = tmp_path / "bronze" / "forecast_local", Workspace(tmp_path)
+
+    def run(*params):
+        return [f"vnut12.lssw.202607210600.{param}.csv" for param in params]
+
+    fake = _fake(_forecast_listing(*run("temp", "rain")))
+    registry.download("forecast_local", workspace, fetcher=fake)
+    if refresh_failed:
+        fake.fail(f"https://data.geo.admin.ch/x/{run('rain')[0]}")
+        assert registry.download("forecast_local", workspace, force=True, fetcher=fake).failed == 1
+        assert _files(bronze) == run("rain", "temp")
+
+    assert registry.download("forecast_local", workspace, fetcher=_fake(_forecast_listing(*run(*now)))).complete
+
+    assert _files(bronze) == run(*now)
+    assert coherence.read_pending(bronze) == set()
+
+
 def test_a_newer_unfinished_run_still_waits_for_what_it_misses(tmp_path):
     """Only the run a download settles on is settled: a partial one would pass for complete."""
     complete = [f"vnut12.lssw.202607210000.{param}.csv" for param in ("aaa", "bbb")]
