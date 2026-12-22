@@ -1453,10 +1453,15 @@ def test_partial_forecast_runs_do_not_displace_the_complete_one(tmp_path):
 # --- One filename, several addresses ---
 
 
-def test_a_file_put_back_at_its_first_address_is_fetched_again(tmp_path):
+# With and without the Collection in the address: the second says nothing about whose it is.
+_MOVED = pytest.mark.parametrize("folder", [f"/{COLLECTIONS['smn']}", ""], ids=["in-collection", "elsewhere"])
+
+
+@_MOVED
+def test_a_file_put_back_at_its_first_address_is_fetched_again(tmp_path, folder):
     """The first address answered 304 for bytes the second one had since replaced."""
     collection = COLLECTIONS["smn"]
-    urls = [f"https://data.geo.admin.ch/{folder}/{collection}/ogd-smn_ber_d_recent.csv" for folder in "ab"]
+    urls = [f"https://data.geo.admin.ch/{host}{folder}/ogd-smn_ber_d_recent.csv" for host in "ab"]
     broken = f"https://data.geo.admin.ch/{collection}/ogd-smn_zur_d_recent.csv"
     fake = _fake([])
     # A file that fails every time keeps the runs from being clean, so none of them
@@ -1472,11 +1477,12 @@ def test_a_file_put_back_at_its_first_address_is_fetched_again(tmp_path):
     assert urls[0] in (Workspace(tmp_path).bronze("smn") / "ogd-smn_ber_d_recent.csv").read_text()
 
 
-def test_metadata_put_back_at_its_first_address_is_fetched_again(tmp_path):
+@_MOVED
+def test_metadata_put_back_at_its_first_address_is_fetched_again(tmp_path, folder):
     """The same for the metadata files, which are fetched in a pass of their own."""
     collection = COLLECTIONS["smn"]
     data = f"https://data.geo.admin.ch/{collection}/ogd-smn_ber_d_recent.csv"
-    urls = [f"https://data.geo.admin.ch/{folder}/{collection}/ogd-smn_meta_parameters.csv" for folder in "ab"]
+    urls = [f"https://data.geo.admin.ch/{host}{folder}/ogd-smn_meta_parameters.csv" for host in "ab"]
     fake = _fake([stac_item("ber", data, updated="2026-01-01T00:00:00Z")])
     for url in urls:
         fake.add_body(url, f"parameter_shortname\n{url}\n", etag=f"etag-{url}")
@@ -1487,6 +1493,19 @@ def test_metadata_put_back_at_its_first_address_is_fetched_again(tmp_path):
         registry.download("smn", Workspace(tmp_path), since="2026-02-01T00:00:00Z", fetcher=fake)
 
     assert urls[0] in (Workspace(tmp_path).bronze("smn") / "ogd-smn_meta_parameters.csv").read_text()
+
+
+def test_another_collections_file_of_the_same_name_keeps_its_etag(tmp_path):
+    """It is saved in another directory, so nothing has replaced it."""
+    theirs = f"https://data.geo.admin.ch/{COLLECTIONS['pollen']}/ogd-smn_ber_d_recent.csv"
+    save_etags(Workspace(tmp_path), {theirs: '"keep"'})
+    ours = f"https://data.geo.admin.ch/{COLLECTIONS['smn']}/ogd-smn_ber_d_recent.csv"
+    fake = _fake([_stac_item(ours)])
+    _serve(fake, etag='"v1"')
+
+    registry.download("smn", Workspace(tmp_path), fetcher=fake)
+
+    assert load_etags(Workspace(tmp_path)) == {theirs: '"keep"', ours: '"v1"'}
 
 
 # --- Archives that need repair ---

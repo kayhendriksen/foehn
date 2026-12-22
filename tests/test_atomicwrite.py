@@ -231,19 +231,19 @@ def test_stale_namespaced_staging_artifacts_are_reaped(tmp_path):
     assert not stale_dir.exists()
 
 
-def test_stale_legacy_staging_artifacts_are_reaped_during_upgrade(tmp_path):
-    target = tmp_path / "asset.csv"
-    stale_file = tmp_path / ".asset.csv.dead.transfer"
-    stale_file.write_bytes(b"partial")
-    stale_dir = tmp_path / ".asset.csv.staging-dead"
-    stale_dir.mkdir()
-    for path in (stale_file, stale_dir):
+@pytest.mark.parametrize("write", [staged, staged_directory])
+def test_a_hidden_neighbour_named_after_the_target_is_not_reaped(tmp_path, write):
+    """An export goes wherever the user says, and deleted these beside it once a day old."""
+    mine = [tmp_path / f".report.csv.{end}" for end in ("2024.tmp", "old.part", "x.transfer", "staging-backup")]
+    for path in mine:
+        path.mkdir()
+        (path / "mine.txt").write_text("keep me")
         os.utime(path, (0, 0))
 
-    write_bytes(target, b"complete")
+    with write(tmp_path / "report.csv") as tmp:
+        (tmp / "x" if tmp.is_dir() else tmp).write_text("complete")
 
-    assert not stale_file.exists()
-    assert not stale_dir.exists()
+    assert [(path / "mine.txt").read_text() for path in mine] == ["keep me"] * 4
 
 
 def test_publishing_does_not_touch_a_user_directory_named_previous(tmp_path):

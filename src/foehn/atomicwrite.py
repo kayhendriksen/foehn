@@ -100,9 +100,8 @@ def _reap_stale_stages(path: Path) -> None:
     at least a day ago — cannot appear while this process runs, so the first
     scan of a directory finds everything a per-write scan would.
 
-    Target-specific legacy patterns migrate workspaces created before the
-    shared namespace was introduced. Their age gate avoids touching a live
-    writer from an older foehn process during a rolling upgrade.
+    Only foehn's own namespace: the parent can be any directory a user exports to,
+    and a hidden file named after the target there is theirs.
     """
     parent = path.parent
     with _reaped_lock:
@@ -111,15 +110,7 @@ def _reap_stale_stages(path: Path) -> None:
         _reaped.add(parent)
 
     cutoff = time.time() - _STALE_AFTER_SECONDS
-    patterns = (
-        f"{_STAGE_PREFIX}*",
-        f".{path.name}.*.tmp",
-        f".{path.name}.*.part",
-        f".{path.name}.*.transfer",
-        f".{path.name}.staging-*",
-    )
-    candidates = {candidate for pattern in patterns for candidate in parent.glob(pattern)}
-    for candidate in candidates:
+    for candidate in list(parent.glob(f"{_STAGE_PREFIX}*")):
         try:
             if candidate.stat().st_mtime < cutoff:
                 _remove_tree(candidate)

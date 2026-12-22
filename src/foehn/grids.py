@@ -808,12 +808,11 @@ def _refuse_unless_later(
     ds: xr.Dataset, existing: xr.Dataset, store: Path, unchanged: Callable[[Hashable], bool]
 ) -> None:
     """Raise ValueError unless *ds* continues *existing* along ``time`` and changes nothing else."""
-    ours = {name for name, var in ds.variables.items() if "time" in var.dims}
-    theirs = {name for name, var in existing.variables.items() if "time" in var.dims}
+    ours, theirs = _along_time(ds), _along_time(existing)
     overwritten = sorted(
         str(name)
         for name in ds.variables
-        if name in existing.variables and name not in ours & theirs and not unchanged(name)
+        if name in existing.variables and str(name) not in ours & theirs and not unchanged(name)
     )
     if overwritten:
         single = "time" in overwritten and not existing["time"].dims
@@ -829,8 +828,8 @@ def _refuse_unless_later(
         raise ValueError(f"The data being appended is on another grid than {store.name}: {differing}. {_REBUILD}")
     if ours != theirs or "time" not in ours:
         raise ValueError(
-            f"{store.name} holds {sorted(map(str, theirs))} along time and the data being appended "
-            f"{sorted(map(str, ours))}; appending would leave them different lengths. {_REBUILD}"
+            f"{store.name} holds {sorted(theirs)} along time and the data being appended "
+            f"{sorted(ours)}; appending would leave them different lengths. {_REBUILD}"
         )
     new, stored = ds.indexes["time"], existing.indexes["time"]
     if new.dtype.kind != stored.dtype.kind:
@@ -1156,8 +1155,15 @@ def _source_fingerprint(data: bytes) -> str:
     return hashlib.blake2b(data, digest_size=16).hexdigest()
 
 
-def _held(xr: ModuleType, store: Path) -> tuple[dict[int, int], dict[Hashable, str]]:
-    """Where each timestep sits on an existing cube's time axis, and its units; empty if there is no cube.
+def _along_time(ds: xr.Dataset) -> set[str]:
+    """The variables that have a value per timestep, the time axis itself among them."""
+    return {str(name) for name, var in ds.variables.items() if "time" in var.dims}
+
+
+def _held(xr: ModuleType, store: Path) -> tuple[dict[int, int], dict[Hashable, str], set[str]]:
+    """Where each timestep sits on an existing cube's time axis, its units, and what runs along that axis.
+
+    All empty if there is no cube.
 
     Refuses an axis that repeats a timestamp. Stores written before revisions
     were resolved per observation can hold the same instant twice — once per
@@ -1165,10 +1171,10 @@ def _held(xr: ModuleType, store: Path) -> tuple[dict[int, int], dict[Hashable, s
     correction. It is rebuilt, not guessed at.
     """
     if not _is_zarr_store(store):
-        return {}, {}
+        return {}, {}, set()
     with _opened_store(xr, store) as existing:
         stamps = _timestamps(existing) if "time" in existing.coords else []
-        units = _units(existing)
+        units, fields = _units(existing), _along_time(existing)
     axis = {stamp: position for position, stamp in enumerate(stamps)}
     if len(axis) < len(stamps):
         raise ValueError(
@@ -1177,7 +1183,7 @@ def _held(xr: ModuleType, store: Path) -> tuple[dict[int, int], dict[Hashable, s
             'whichever copy came first. Rebuild it with mode="w" (the default), e.g. '
             'foehn.to_zarr(dataset, match=..., stack=True, mode="w").'
         )
-    return axis, units
+    return axis, units, fields
 
 
 @dataclass
@@ -1200,14 +1206,18 @@ class _CubeHistory:
     series: str | None = None
     """The product the cube holds, or None if it was written before that was recorded."""
 
-    def raise_quality(self, key: str, quality: int | None) -> None:
-        """Record *quality* for a timestep whose values stay as they are, if it is better.
+    def record(self, key: str, fingerprint: str, quality: int | None, series: str | None) -> None:
+        """Note that the timestep *key* holds the file with *fingerprint*, of *series*.
 
-        A better code can come with the very same bytes. Unrecorded, the timestep
-        stayed open to a later file that is worse than what it is known to hold.
+        For a file found to be there already as well: a better quality code can come
+        with the very same bytes, and a cube from before its product was recorded
+        learns it that way. Never before that is known, or a file that is refused
+        would leave its own product behind as the cube's.
         """
-        if quality is not None and quality > self.qualities.get(key, -1):
-            self.qualities[key] = quality
+        self.series = series
+        self.sources[key] = fingerprint
+        if quality is not None:
+            self.qualities[key] = max(quality, self.qualities.get(key, quality))
 
     @classmethod
     def read(cls, store: Path) -> _CubeHistory:
@@ -1373,10 +1383,10 @@ def cube_radar(
     extending = mode not in {"w", "w-"}
     # Read once and kept in step below, so a call costs one pass over the axis
     # however many timesteps it revises.
-    axis, units = _held(xr, store) if extending else ({}, {})
+    axis, units, fields = _held(xr, store) if extending else ({}, {}, set())
     history = _CubeHistory.read(store) if extending else _CubeHistory()
     chosen = _one_file_per_observation(files)
-    history.series = _single_series(chosen, store, history.series)
+    series = _single_series(chosen, store, history.series)
 
     # An exact file fingerprint also identifies the timestamp inside its header.
     # Ignore orphaned records for timestamps the current store no longer holds.
@@ -1399,7 +1409,7 @@ def cube_radar(
             # Each composite has one data variable. Let xarray resolve other names,
             # including virtual coordinates such as time.year.
             if known_time is not None and (not requested_fields or requested_fields == {odim.composite_variable(data)}):
-                history.raise_quality(known_time, quality)
+                history.record(known_time, fingerprint, quality, series)
                 continue
             ds = odim.open_composite(xr, path, data=data)
             if "time" not in ds.coords:
@@ -1410,14 +1420,14 @@ def cube_radar(
             ds["time"].encoding.update(_STACK_TIME_ENCODING)
             _refuse_other_units(ds, units, store)
             if not axis:
-                units = _units(ds)
+                units, fields = _units(ds), _along_time(ds)
 
             # A composite is one instant.
             (stamp,) = _timestamps(ds)
             key = str(stamp)
             if stamp in axis:
                 if history.sources.get(key) == fingerprint:
-                    history.raise_quality(key, quality)
+                    history.record(key, fingerprint, quality, series)
                     logger.debug("%s: already in %s and unchanged, not appending again", path.name, store.name)
                     continue
                 if quality is not None and quality < history.qualities.get(key, quality):
@@ -1425,6 +1435,12 @@ def cube_radar(
                     continue
                 _revise_in_place(ds, store, axis[stamp])
             else:
+                if (ours := _along_time(ds)) != fields:
+                    # One would grow without the other, and the store then no longer opens.
+                    raise ValueError(
+                        f"{store.name} holds {sorted(fields)} along time and {path.name} has {sorted(ours)}, "
+                        f"so they cannot share a cube. {_REBUILD}"
+                    )
                 write_mode = "a" if written else mode
                 # "a" against a path that does not exist yet creates the store, and there
                 # is no axis to extend on that first write.
@@ -1436,9 +1452,7 @@ def cube_radar(
                 _write_zarr(ds, store, write_mode, append_dim=None if creating else "time")
                 axis[stamp] = len(axis)
                 written = True
-            history.sources[key] = fingerprint
-            if quality is not None:
-                history.qualities[key] = quality
+            history.record(key, fingerprint, quality, series)
 
     if extending and mode != "r+":
         _restore_time_order(xr, store, list(axis))

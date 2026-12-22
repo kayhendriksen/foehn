@@ -164,12 +164,16 @@ def _forget_other_sources(store: dict[str, str], wanted: list[Asset], collection
 
     An ETag vouches for the bytes its own URL last wrote. Once another URL has
     replaced that file, going back to the first one came back 304 and kept the
-    second one's bytes.
+    second one's bytes. A URL that names no Collection may be this one's, and
+    forgetting it costs a download at most.
     """
     # The first, as fetch_all keeps where two URLs share a name in one run.
     sources = {asset.name: asset.href for asset in reversed(wanted)}
+    elsewhere = [f"/{other}/" for other in COLLECTIONS.values() if other != collection_id]
     others = [
-        href for href in store if f"/{collection_id}/" in href and sources.get(asset_filename(href), href) != href
+        href
+        for href in store
+        if sources.get(asset_filename(href), href) != href and not any(part in href for part in elsewhere)
     ]
     for href in others:
         del store[href]

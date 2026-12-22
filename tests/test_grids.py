@@ -1681,7 +1681,7 @@ def test_the_time_axis_of_a_store_without_one_is_empty(tmp_path):
     xr.Dataset({"v": ("x", np.arange(3.0))}, coords={"x": [0, 1, 2]}).to_zarr(timeless, consolidated=False)
 
     assert grids._held(xr, timeless)[0] == {}
-    assert grids._held(xr, tmp_path / "absent.zarr") == ({}, {})
+    assert grids._held(xr, tmp_path / "absent.zarr") == ({}, {}, set())
 
 
 @requires("xarray", "h5py", "pyproj", "zarr")
@@ -2375,6 +2375,61 @@ def test_a_cube_an_earlier_version_left_out_of_order_is_repaired(tmp_path, monke
 
     with xr.open_zarr(store) as cube:
         assert cube.indexes["time"].is_monotonic_increasing
+
+
+def _older_cube(tmp_path):
+    """A cube from before its product was recorded, the file it holds, and a way to make others."""
+    import zarr
+
+    def composite(name, hour, quantity="RATE", unit="mm"):
+        path = tmp_path / name
+        write_odim_composite(path, quantity=quantity, time=f"{hour:02d}0000", unit=unit)
+        return path
+
+    held = composite("aqc261300500vl.801.h5", 5)
+    store = tmp_path / "cube.zarr"
+    grids.cube_radar([held], store)
+    del zarr.open_group(str(store), mode="r+").attrs["foehn_series"]
+    return store, held, composite
+
+
+@requires("xarray", "h5py", "pyproj", "zarr")
+def test_an_older_cube_learns_its_product_from_a_file_it_already_holds(tmp_path):
+    """Nothing else had changed, so it was not written down, and the next product was let in."""
+    store, held, composite = _older_cube(tmp_path)
+
+    grids.cube_radar([held], store, mode="a")
+
+    assert grids._CubeHistory.read(store).series == "aqc"
+    with pytest.raises(ValueError, match="mix aqc, rzc"):
+        grids.cube_radar([composite("rzc261300600vl.801.h5", 6)], store, mode="a")
+
+
+@requires("xarray", "h5py", "pyproj", "zarr")
+def test_a_refused_file_does_not_name_the_cubes_product(tmp_path):
+    store, held, composite = _older_cube(tmp_path)
+
+    with pytest.raises(ValueError, match="holds 'rate' in 'mm'"):
+        grids.cube_radar([composite("rzc261300600vl.801.h5", 6, unit="cm")], store, mode="a")
+    assert grids._CubeHistory.read(store).series is None
+
+    grids.cube_radar([held, composite("aqc261300700vl.801.h5", 7)], store, mode="a")
+    assert grids._CubeHistory.read(store).series == "aqc"
+
+
+@requires("xarray", "h5py", "pyproj", "zarr")
+def test_a_cube_refuses_a_file_with_another_variable(tmp_path):
+    """Added beside the first, it was a timestep long and the axis two: the store never opened again."""
+    import xarray as xr
+
+    store, _, composite = _older_cube(tmp_path)
+
+    with pytest.raises(ValueError, match=r"holds \['rate', 'time'\] along time and .* has \['poh', 'time'\]"):
+        grids.cube_radar([composite("rzc261300600vl.801.h5", 6, quantity="POH")], store, mode="a")
+
+    with xr.open_zarr(store) as cube:
+        assert set(cube.data_vars) == {"rate"}
+        assert cube.sizes["time"] == 1
 
 
 @requires("xarray", "h5py", "pyproj", "zarr")

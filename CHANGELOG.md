@@ -99,6 +99,9 @@ changes**. The same notes are published with each
 - **A failed `--full-refresh` of a ZIP dataset is finished by the next run.** It
   used to be reported as up to date, leaving the damaged files in place. A file
   missing from an extracted archive is restored as well.
+- **`to_zarr` no longer deletes hidden files beside the store.** Writing `rain.zarr`
+  removed anything over a day old whose name began with `.rain.zarr.` and looked
+  temporary, such as `.rain.zarr.staging-backup`.
 - A radar cube refuses to mix products or accumulation periods, and an append no
   longer replaces a CombiPrecip timestep with one of lower quality. Both are
   recorded in the store. In a cube written before this, a timestep is protected
