@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 import pytest
 from conftest import make_zip
 
-from foehn import coherence, registry
+from foehn import refresh, registry
 from foehn.bronze import MARKER, _lock_path, group_csv_files, read_pending
 from foehn.collections import CLIMATE_NORMALS_ZIP_URL, COLLECTIONS
 from foehn.downloads import download_indoor_zip, download_normals_zip
@@ -25,7 +25,7 @@ from foehn.gridfiles import ensure_grid_files
 from foehn.state import load_etags, save_etags
 from foehn.transfer import DownloadResult
 from foehn.workspace import Workspace
-from tests.fakes import InMemoryFetcher, stac_collection, stac_item
+from tests.fakes import InMemoryFetcher, mark_pending, stac_collection, stac_item
 
 # --- Helpers ---
 
@@ -543,7 +543,7 @@ def test_a_newer_run_that_is_not_selected_leaves_bronze(tmp_path):
     complete = [f"vnut12.lssw.202607210000.{param}.csv" for param in ("aaa", "bbb")]
     partial, missing = "vnut12.lssw.202607210600.aaa.csv", "vnut12.lssw.202607210600.bbb.csv"
     bronze = _bronze(tmp_path, "forecast_local", partial)
-    coherence.mark(bronze, [missing])
+    mark_pending(bronze, missing)
 
     registry.download("forecast_local", Workspace(tmp_path), fetcher=_fake(_forecast_listing(*complete, partial)))
 
@@ -1015,12 +1015,10 @@ def test_a_partial_grid_download_records_the_mix_it_leaves(tmp_path):
     """foehn.download() writes into the directory a grid read opens from.
 
     It replaces several files one at a time, so it has the same middle a refresh
-    for a read has — and while only the read path spoke the coherence protocol,
+    for a read has — and while only the read path recorded pending files,
     a download running beside it produced exactly that mixed set with nothing on
     disk to say so.
     """
-    from foehn import coherence, registry
-
     out_dir = tmp_path / "bronze" / "surface_derived_grid"
     out_dir.mkdir(parents=True)
     first, second = out_dir / "a_rhiresd.nc", out_dir / "b_rhiresd.nc"
@@ -1046,12 +1044,10 @@ def test_a_partial_grid_download_records_the_mix_it_leaves(tmp_path):
     )
 
     # The download left a set it cannot vouch for, and said so.
-    assert coherence.blocked(out_dir, [first.name, second.name])
+    assert read_pending(out_dir) == {second.name}
 
 
 def test_a_complete_grid_download_leaves_nothing_marked(tmp_path):
-    from foehn import coherence, registry
-
     out_dir = tmp_path / "bronze" / "surface_derived_grid"
     out_dir.mkdir(parents=True)
     names = ["a_rhiresd.nc", "b_rhiresd.nc"]
@@ -1075,7 +1071,7 @@ def test_a_complete_grid_download_leaves_nothing_marked(tmp_path):
         fetcher=fake,
     )
 
-    assert not coherence.blocked(out_dir, names)
+    assert read_pending(out_dir) == set()
     assert not (out_dir / MARKER).exists()
 
 
@@ -1133,8 +1129,6 @@ def test_a_retry_does_not_clear_a_cache_it_never_repaired(tmp_path):
     and clearing the marker on that released a cache still holding two
     generations.
     """
-    from foehn import coherence, registry
-
     out_dir = tmp_path / "bronze" / "surface_derived_grid"
     out_dir.mkdir(parents=True)
     first, second = out_dir / "a_rhiresd.nc", out_dir / "b_rhiresd.nc"
@@ -1161,7 +1155,7 @@ def test_a_retry_does_not_clear_a_cache_it_never_repaired(tmp_path):
     partial.default_body = b"generation two"
     partial.fail(hrefs[1])
     download(partial)
-    assert coherence.blocked(out_dir, [first.name, second.name])
+    assert read_pending(out_dir) == {second.name}
 
     # The retry sees a collection with no usable "updated": everything current.
     undated = InMemoryFetcher()
@@ -1172,7 +1166,7 @@ def test_a_retry_does_not_clear_a_cache_it_never_repaired(tmp_path):
     # Either it actually repaired the set, or it left the marker standing.
     repaired = first.read_bytes() == second.read_bytes() == b"generation two"
     assert repaired, "a retry that cleared the marker must have refetched the marked files"
-    assert not coherence.blocked(out_dir, [first.name, second.name])
+    assert read_pending(out_dir) == set()
 
 
 def test_concurrent_csv_refreshes_of_one_dataset_cannot_split_file_and_etag(tmp_path):
@@ -1307,8 +1301,6 @@ def test_cli_incremental_retry_repairs_a_failed_forced_csv(tmp_path, fetcher):
 
 
 def test_incremental_retry_repairs_pending_grid_files_before_filtering(tmp_path):
-    from foehn import coherence
-
     urls = [f"https://data.geo.admin.ch/x/{name}.nc" for name in ("a", "b")]
     fake = _fake([stac_item("grid", *urls, updated="2020-01-01T00:00:00Z")], body=b"old")
     workspace = Workspace(tmp_path)
@@ -1323,7 +1315,7 @@ def test_incremental_retry_repairs_pending_grid_files_before_filtering(tmp_path)
 
     assert result.failed == 0
     assert fake.streams == [urls[1]]  # the forced refresh had finished the other
-    assert not coherence.blocked(workspace.bronze("surface_derived_grid"), ["a.nc", "b.nc"])
+    assert read_pending(workspace.bronze("surface_derived_grid")) == set()
     assert (workspace.bronze("surface_derived_grid") / "b.nc").read_bytes() == b"fresh"
 
 
@@ -1454,13 +1446,13 @@ def test_a_killed_grid_refresh_fetches_only_the_rest(tmp_path, how):
     script = """
 import os, sys, time
 from pathlib import Path
-from foehn import coherence, registry
+from foehn import refresh, registry
 from foehn.bronze import read_pending
 from foehn.gridfiles import ensure_grid_files
 from foehn.workspace import Workspace
 from tests.fakes import InMemoryFetcher, stac_item
 
-coherence._SAVE_COST_FACTOR = 0  # record every file as it finishes
+refresh._SAVE_COST_FACTOR = 0  # record every file as it finishes
 workspace, how, urls = Workspace(Path(sys.argv[1])), sys.argv[2], sys.argv[3:]
 fake = InMemoryFetcher()
 fake.any_items = [stac_item("grids", *urls, updated="2026-12-22T06:00:00Z")]
@@ -1628,12 +1620,12 @@ def test_a_killed_csv_download_resumes_where_it_stopped(tmp_path):
     script = """
 import os, sys, time
 from pathlib import Path
-from foehn import coherence, registry
+from foehn import refresh, registry
 from foehn.state import load_etags
 from foehn.workspace import Workspace
 from tests.fakes import InMemoryFetcher, stac_item
 
-coherence._SAVE_COST_FACTOR = 0  # record every file as it finishes
+refresh._SAVE_COST_FACTOR = 0  # record every file as it finishes
 workspace, urls = Workspace(Path(sys.argv[1])), sys.argv[2:]
 fake = InMemoryFetcher()
 fake.any_items, fake.any_collection = [stac_item("s", *urls)], {"assets": {}}
@@ -1673,14 +1665,14 @@ def test_a_file_is_released_only_once_its_etag_is_saved(tmp_path):
     """Released first, a killed process left a file nothing vouched for."""
     workspace = Workspace(tmp_path)
     fake, urls = _interruptible(count=4)
-    clear, unsaved = coherence.clear, []
+    clear, unsaved = refresh._clear, []
 
     def checked(out_dir, names):
         stored = {url.rsplit("/", 1)[-1] for url in load_etags(workspace)}
         unsaved.extend(set(names) - stored)
         clear(out_dir, names)
 
-    with patch("foehn.coherence.clear", checked):
+    with patch("foehn.refresh._clear", checked):
         registry.download("smn", workspace, workers=1, fetcher=fake)
 
     assert unsaved == []
@@ -1763,7 +1755,7 @@ def test_a_pruning_that_was_interrupted_leaves_no_run_to_convert_by_mistake(tmp_
     later = ("202612210300", "202612210600")
     _bronze(tmp_path, "forecast_local", *(f"vnut12.lssw.{run}.{name}.csv" for run in later for name in ("a", "b")))
     if known_unfinished:
-        coherence.mark(bronze, [f"vnut12.lssw.{run}.c.csv" for run in later])
+        mark_pending(bronze, *(f"vnut12.lssw.{run}.c.csv" for run in later))
     fake = _fake([])
     names = ("a", "b", "c")
     urls = [f"https://data.geo.admin.ch/vnut12.lssw.202612210000.{name}.csv" for name in names]

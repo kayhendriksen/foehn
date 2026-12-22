@@ -4,7 +4,6 @@ The cache is this module's own internal seam, so its tests read it directly.
 They used to read it from ``test_grids``, across a module they did not own.
 """
 
-import json
 import logging
 import threading
 import warnings
@@ -14,11 +13,11 @@ from unittest.mock import patch
 import pytest
 
 from foehn import icon
-from foehn.bronze import MARKER, hold
+from foehn.bronze import hold
 from foehn.fetch import FetchError
 from foehn.icon import _COORDS_CACHE, constants_file, unstructured_lonlat
 from foehn.workspace import Workspace
-from tests.fakes import InMemoryFetcher
+from tests.fakes import InMemoryFetcher, mark_pending
 
 
 def _fake(items=None, *, body=b"x"):
@@ -329,7 +328,7 @@ def test_a_pending_constants_file_is_not_used_when_the_collection_is_unreachable
     out_dir.mkdir(parents=True)
     path = out_dir / "horizontal_constants_icon-ch1-eps.grib2"
     path.write_bytes(b"unknown generation")
-    (out_dir / MARKER).write_text(json.dumps({"pending": [path.name]}))
+    mark_pending(out_dir, path.name)
 
     with pytest.raises(FetchError, match="not safe to read"):
         constants_file("forecast_icon_ch1", Workspace(tmp_path), fetcher=_fake())

@@ -13,7 +13,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from foehn import coherence
 from foehn.assets import Asset, assets_of, collection_assets, latest_run_of, select
 from foehn.bronze import hold
 from foehn.collections import (
@@ -24,9 +23,9 @@ from foehn.collections import (
     time_slice_from_filename,
 )
 from foehn.fetch import DEFAULT_WORKERS, Fetcher
-from foehn.refresh import Listing, Pruner, refresh
+from foehn.refresh import Listing, Pruner, refresh, refresh_archive
 from foehn.retention import record_listing
-from foehn.transfer import DownloadResult, materialization_current, materialize_archive, refuse_a_shared_directory
+from foehn.transfer import DownloadResult
 from foehn.workspace import Workspace
 
 logger = logging.getLogger(__name__)
@@ -168,30 +167,6 @@ def stac_download(
 # --- The Datasets that ship as one ZIP ---
 
 
-def _refresh_archive(
-    dataset: str, asset: Asset, workspace: Workspace, *, title: str, force: bool, fetcher: Fetcher, timeout: int
-) -> DownloadResult:
-    """Fetch and extract *asset* unless Bronze already holds it whole.
-
-    Under the Dataset's lock, which a conversion holds while it reads:
-    publication replaces the whole directory it would be reading from.
-    """
-    out_dir = workspace.bronze(dataset)
-    with coherence.refresh_lock(out_dir):
-        pending = force or coherence.blocked(out_dir, [asset.name])
-        if not pending and materialization_current(asset, out_dir):
-            logger.info("  %s already downloaded and extracted — skipping", dataset)
-            return DownloadResult(total_assets=1, skipped=1)
-        refuse_a_shared_directory(asset, out_dir)  # before anything is written there
-        if force:
-            # Outlives a repair that fails, so the next ordinary run finishes it.
-            # Nothing has to clear it: publication replaces the directory it is in.
-            coherence.mark(out_dir, [asset.name])
-
-        _banner(title, out_dir)
-        return materialize_archive(asset, out_dir, fetcher=fetcher, force=True, timeout=timeout)
-
-
 def download_normals_zip(
     dataset: str, workspace: Workspace, *, force: bool = False, fetcher: Fetcher, **_: object
 ) -> DownloadResult:
@@ -200,9 +175,12 @@ def download_normals_zip(
     A :class:`~foehn.registry.DownloadAdapter` that never lists STAC: this is the
     one dataset MeteoSwiss publishes as a fixed-URL ZIP rather than a collection.
     """
-    asset = Asset.from_stac("normals", {"href": CLIMATE_NORMALS_ZIP_URL})
-    title = "Climate normals (C6): fixed-URL ZIP"
-    return _refresh_archive(dataset, asset, workspace, title=title, force=force, fetcher=fetcher, timeout=120)
+
+    def listing() -> Asset:
+        _banner("Climate normals (C6): fixed-URL ZIP", workspace.bronze(dataset))
+        return Asset.from_stac("normals", {"href": CLIMATE_NORMALS_ZIP_URL})
+
+    return refresh_archive(dataset, workspace, listing, force=force, fetcher=fetcher)
 
 
 def download_indoor_zip(
@@ -216,10 +194,14 @@ def download_indoor_zip(
     all of it been extracted", which is a property of the output directory rather
     than of one asset.
     """
-    collection_id = COLLECTIONS[dataset]
-    archives = assets_of(fetcher.items(collection_id), suffixes=(".zip",))
-    if not archives:
-        logger.warning("  No .zip asset found for %s", dataset)
-        return DownloadResult(listed_nothing=True)
-    title = f"Indoor scenarios: {collection_id}"
-    return _refresh_archive(dataset, archives[0], workspace, title=title, force=force, fetcher=fetcher, timeout=300)
+
+    def listing() -> Asset | None:
+        collection_id = COLLECTIONS[dataset]
+        _banner(f"Indoor scenarios: {collection_id}", workspace.bronze(dataset))
+        archives = assets_of(fetcher.items(collection_id), suffixes=(".zip",))
+        if not archives:
+            logger.warning("  No .zip asset found for %s", dataset)
+            return None
+        return archives[0]
+
+    return refresh_archive(dataset, workspace, listing, force=force, timeout=300, fetcher=fetcher)

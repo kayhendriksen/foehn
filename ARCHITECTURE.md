@@ -52,8 +52,14 @@ CSV, the listing's `updated` for anything else. The metadata files are part of t
 same refresh. A grid read goes through the same order (`refresh_to_read`), but needs
 its whole set, so its first failure ends it. When MeteoSwiss cannot be reached it has
 one rule, whichever request failed: complete local files are used with a warning, and
-**Pending files** never are. The ICON coordinates file follows it too. The ZIP
-**Datasets** still follow the order by hand.
+**Pending files** never are. The ICON coordinates file follows it too. A ZIP
+**Dataset** (`refresh_archive`) replaces its whole directory at once, so only a forced
+refresh of one leaves anything pending.
+
+Only these two modules touch the record of **Pending files**: `refresh` writes it, and
+`bronze` reads it to leave an unfinished **Forecast run** out of a conversion. The
+marker, `.foehn-incoherent.json`, and the lock beside each directory keep the names
+and format of 0.5.x, which may share a **Workspace**.
 
 ### Fetcher
 
@@ -347,6 +353,11 @@ Each entry gives the problem, then what resolved it.
   mixes generations, so it is refused rather than warned about — presence is not
   coherence — and an append's listing is cumulative, so timesteps already in the
   store are skipped instead of written twice.
+- The order that keeps a refresh safe was performed by hand in four places, and they
+  had drifted apart: one failed file cost a whole grid run, a killed repair of the
+  metadata files was forgotten, and a conversion skipped a ZIP **Dataset** whose
+  publication was killed. Resolved: `refresh` owns the order and `bronze` the lock.
+  `coherence`, which held the steps but not their order, is gone.
 - **Run state** loaded once and overwrote once, so concurrent foehn processes
   could lose each other's ETags, and the last-run cursor used completion time,
   leaving a listing-to-commit gap. Resolved: locked short transitions merge each

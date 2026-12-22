@@ -5,14 +5,12 @@ match selects, what the caps refuse and what is fetched — never what a Dataset
 comes back looking like.
 """
 
-import json
 import os
 import time
 from pathlib import Path
 
 import pytest
 
-from foehn.bronze import MARKER
 from foehn.collections import COLLECTIONS
 from foehn.fetch import FetchError
 from foehn.gridfiles import (
@@ -26,7 +24,7 @@ from foehn.gridfiles import (
     list_forecast,
 )
 from foehn.workspace import Workspace
-from tests.fakes import InMemoryFetcher, stac_asset, stac_item
+from tests.fakes import InMemoryFetcher, mark_pending, stac_asset, stac_item
 
 
 def _items_for(*filenames):
@@ -384,7 +382,7 @@ def test_a_local_forecast_file_is_used_when_only_the_second_listing_fails(tmp_pa
     path = out_dir / "icon-ch1-eps-202605231500-0-t_2m-ctrl.grib2"
     path.write_bytes(b"x")
     if pending:
-        (out_dir / MARKER).write_text(json.dumps({"pending": [path.name]}))
+        mark_pending(out_dir, path.name)
 
     class _SecondListingFails(InMemoryFetcher):
         def items(self, collection_id, *, cache=False, datetime_filter=None):

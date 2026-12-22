@@ -165,15 +165,29 @@ def test_the_grid_reader_owns_file_acquisition_without_absorbing_transfer():
 def test_reading_bronze_does_not_depend_on_replacing_it():
     """What converts, ingests or opens local files needs the lock, not the transfer code."""
     assert _imports("bronze") == {"_locking", "atomicwrite", "collections", "meteocsv"}
-    importers = {module for module, deps in _graph().items() if "coherence" in deps}
-    assert importers == {"downloads", "refresh"}
+
+
+def _names_used(path: pathlib.Path) -> set[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) for alias in node.names}
+    return imported | {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+
+
+def test_only_two_modules_touch_the_record_of_pending_files():
+    """``bronze`` reads it and ``refresh`` writes it: anyone else would have to know the order it is kept in."""
+    sources = [*SRC.glob("*.py"), *(SRC.parents[1] / "scripts").rglob("*.py")]
+    users = {path.stem for path in sources if _names_used(path) & {"MARKER", "read_pending"}}
+    assert users == {"refresh"}
+    assert _calls("bronze") & {"write_text", "write_bytes", "unlink"} == set()
 
 
 def test_what_fetches_files_leaves_replacing_them_to_refresh():
     """Downloads and grid reads say which files they want; how they are replaced is ``refresh``'s."""
     importers = {module for module, deps in _graph().items() if "refresh" in deps}
     assert importers == {"downloads", "gridfiles", "icon"}
-    assert "transfer" not in _imports("icon")
+    # Of the transfer code, they need what a download reports and an Asset's date, not how a file is written.
+    engine = {"fetch_all", "materialize_archive", "stream_to_disk", "csv_to_disk"}
+    assert {path.stem for path in SRC.glob("*.py") if _names_used(path) & engine} == {"refresh"}
     assert (
         _imports("refresh") & {"registry", "downloads", "gridfiles", "grids", "icon", "convert", "retention"} == set()
     )
@@ -194,7 +208,7 @@ def test_every_write_to_the_workspace_stages():
     Guards the rule itself rather than the imports: a fifth writer that hand-rolls
     ``.replace`` is exactly the regression this split was for.
     """
-    writers = ("transfer", "convert", "fetch", "state", "downloads", "gridfiles")
+    writers = ("transfer", "convert", "fetch", "state", "downloads", "gridfiles", "refresh")
     hand_rolled = {module for module in writers if _renames_a_path(module)}
     assert hand_rolled == set()
     # And the rule has somewhere to live: the leaf that owns it does the move.

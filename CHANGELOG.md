@@ -156,6 +156,8 @@ changes**. The same notes are published with each
   changes it needs.
 - Ctrl-C during a CSV download keeps the progress made: the next run skips the
   files that finished instead of downloading them all again.
+- A first download of `climate_normals` or `climate_scenarios_indoor` that fails no
+  longer leaves an empty folder behind.
 - **A local forecast file is used when only the second listing fails.** To find one
   forecast field, foehn may ask MeteoSwiss twice. If the first answer was empty and
   the second request failed, reading raised an error although the file was there.

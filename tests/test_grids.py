@@ -1313,7 +1313,7 @@ def test_a_refresh_cannot_land_between_validating_the_files_and_opening_them(fet
     import numpy as np
     import xarray as xr
 
-    from foehn import coherence
+    from foehn.bronze import hold
 
     base = tmp_path / "bronze" / "surface_derived_grid"
     base.mkdir(parents=True)
@@ -1339,7 +1339,7 @@ def test_a_refresh_cannot_land_between_validating_the_files_and_opening_them(fet
     def partial_refresh():
         """A concurrent refresh, paused with one file replaced and one not."""
         window_open.wait(timeout=5)
-        with coherence.refresh_lock(base):
+        with hold(base):
             write_grid("a_rhiresd.nc", 101.0, 0)
             half_refreshed.set()
             reader_finished.wait(timeout=5)
