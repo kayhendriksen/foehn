@@ -3,7 +3,9 @@
 Replacing files safely takes a fixed order: lock, list, read what is pending,
 decide what to skip, record what is about to be replaced, transfer, release what
 succeeded, prune. It is written here once. A caller says which files it wants;
-what arrived is kept, and the next refresh fetches only the rest.
+what arrived is kept, and the next refresh fetches only the rest. :func:`refresh`
+is for downloads, which count a failure and go on; :func:`refresh_to_read` is for
+grid reads, which need the whole set.
 
 The file type decides how a file is known to be current. A CSV is asked for with
 the ETag of the copy on disk, and the server answers 304. Anything else is
@@ -13,6 +15,7 @@ compared with the ``updated`` its listing states.
 from __future__ import annotations
 
 import logging
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,10 +26,11 @@ from foehn._urls import asset_filename
 from foehn.assets import Asset
 from foehn.bronze import hold, read_pending
 from foehn.collections import COLLECTIONS
-from foehn.fetch import DEFAULT_WORKERS, Fetcher
+from foehn.fetch import DEFAULT_WORKERS, Fetcher, FetchError
 from foehn.state import EtagRun, parse_instant
 from foehn.transfer import (
     DownloadResult,
+    OnError,
     WriteResult,
     already_current,
     csv_to_disk,
@@ -131,6 +135,93 @@ def _prune(out_dir: Path, listing: Listing, prune: Pruner | None) -> None:
         coherence.clear(out_dir, gone)
 
 
+def _replace(
+    dataset: str,
+    workspace: Workspace,
+    wanted: list[Asset],
+    listing: Listing,
+    *,
+    force: bool = False,
+    workers: int = DEFAULT_WORKERS,
+    on_error: OnError = "count",
+    label: str = "file",
+    fetcher: Fetcher,
+) -> DownloadResult:
+    """Bring *wanted* up to date, with the lock held: the order both kinds of refresh share.
+
+    Whatever ends it, the files it did not finish are pending and the ones it did
+    are not, except a grid file whose listing states no date.
+    """
+    collection_id = COLLECTIONS[dataset]
+    out_dir = workspace.bronze(dataset)
+    pending = coherence.blocked(out_dir, [asset.name for asset in listing.wanted])
+
+    def skip(asset: Asset, path: Path) -> bool:
+        # A CSV is never skipped here: its 304 says whether it is current. Nor is a
+        # pending file: without a date in the listing every local file counts as current,
+        # so a retry skipped the files it was there to repair, and then released them.
+        return not (_is_csv(asset) or force or asset.name in pending) and already_current(asset, path)
+
+    csvs = [asset for asset in wanted if _is_csv(asset)]
+    grids = [asset for asset in wanted if not _is_csv(asset)]
+
+    # Unconditional GETs for these: a stored ETag would come back 304 and keep
+    # whatever is on disk, however damaged. One whose file is gone is recorded
+    # too, since a forecast run short of a few files has to be told apart from a
+    # complete one after this process is gone.
+    distrusted = [asset for asset in csvs if force or asset.name in pending or not (out_dir / asset.name).exists()]
+    # Only the grid files being replaced can leave a set mixed; the rest keep the
+    # generation they had. One file on its own has nothing to be mixed with.
+    replaced = [asset for asset in grids if not skip(asset, out_dir / asset.name)]
+    if not (len(grids) > 1 or force or pending):
+        replaced = []
+
+    etag_run = EtagRun.begin(workspace) if any(map(_is_csv, [*listing.every, *listing.wanted])) else None
+    if etag_run is not None:
+        for asset in distrusted:
+            etag_run.values.pop(asset.href, None)
+        _forget_other_sources(etag_run.values, wanted, collection_id)
+
+    # Recorded before the first byte moves: a process killed between publishing
+    # one file and the next never reaches a handler.
+    if recorded := [asset.name for asset in [*distrusted, *replaced]]:
+        out_dir.resolve().mkdir(parents=True, exist_ok=True)
+        coherence.mark(out_dir, recorded)
+
+    def save_etags() -> None:
+        if etag_run is not None and etag_run.values != etag_run.original:
+            etag_run.commit(collection_id)
+
+    # A grid file is released on its own only with a date to compare: without
+    # one the next refresh could not tell it from a later generation.
+    releasable = [asset.name for asset in [*csvs, *(a for a in grids if upstream_revision(a) is not None)]]
+    with coherence.releasing(out_dir, releasable, first=save_etags) as finished:
+        result = fetch_all(
+            wanted,
+            out_dir,
+            fetcher=fetcher,
+            workers=workers,
+            write=_write,
+            skip=skip,
+            etags=etag_run.values if etag_run is not None else None,
+            on_error=on_error,
+            finished=finished,
+            label=label,
+        )
+    result.listed_nothing = not listing.every
+
+    if etag_run is not None:
+        # Unlike the saves on the way, this one raises: a refresh that cannot keep
+        # its ETags has not finished. Those of files no longer listed go after a
+        # clean run only, as the files do.
+        listed = {asset.href for asset in [*listing.every, *listing.wanted]} if result.complete else None
+        etag_run.commit(collection_id, listed=listed)
+    # Only a run that finished can say an undated set is whole again.
+    if result.failed == 0 and read_pending(out_dir) != set():
+        coherence.clear(out_dir, [asset.name for asset in wanted])
+    return result
+
+
 def refresh(
     dataset: str,
     workspace: Workspace,
@@ -178,9 +269,6 @@ def refresh(
 
         pending = coherence.blocked(out_dir, [asset.name for asset in found.wanted])
 
-        def absent(asset: Asset) -> bool:
-            return not (out_dir / asset.name).exists()
-
         # Pending files come before the cursor. Otherwise an invalidated file that
         # still exists looks unchanged forever after a failed forced refresh.
         wanted = [
@@ -190,76 +278,122 @@ def refresh(
             or _changed_since(asset.updated, cutoff)
             or _changed_since(asset.item_updated, cutoff)
             or asset.name in pending
-            or absent(asset)
+            or not (out_dir / asset.name).exists()
         ]
         if since and not wanted:
             logger.info("  Nothing changed — skipping")
 
-        def skip(asset: Asset, path: Path) -> bool:
-            # A CSV is never skipped here: its 304 says whether it is current.
-            return not (_is_csv(asset) or force or asset.name in pending) and already_current(asset, path)
+        result = _replace(dataset, workspace, wanted, found, force=force, workers=workers, fetcher=fetcher)
 
-        csvs = [asset for asset in wanted if _is_csv(asset)]
-        grids = [asset for asset in wanted if not _is_csv(asset)]
-
-        # Unconditional GETs for these: a stored ETag would come back 304 and keep
-        # whatever is on disk, however damaged. One whose file is gone is recorded
-        # too, since a forecast run short of a few files has to be told apart from a
-        # complete one after this process is gone.
-        distrusted = [asset for asset in csvs if force or asset.name in pending or absent(asset)]
-        # Only the grid files being replaced can leave a set mixed; the rest keep the
-        # generation they had. One file on its own has nothing to be mixed with.
-        replaced = [asset for asset in grids if not skip(asset, out_dir / asset.name)]
-        if not (len(grids) > 1 or force or pending):
-            replaced = []
-
-        etag_run = EtagRun.begin(workspace) if any(map(_is_csv, [*found.every, *found.wanted])) else None
-        if etag_run is not None:
-            for asset in distrusted:
-                etag_run.values.pop(asset.href, None)
-            _forget_other_sources(etag_run.values, wanted, collection_id)
-
-        # Recorded before the first byte moves: a process killed between publishing
-        # one file and the next never reaches a handler.
-        if recorded := [asset.name for asset in [*distrusted, *replaced]]:
-            out_dir.resolve().mkdir(parents=True, exist_ok=True)
-            coherence.mark(out_dir, recorded)
-
-        def save_etags() -> None:
-            if etag_run is not None and etag_run.values != etag_run.original:
-                etag_run.commit(collection_id)
-
-        # A grid file is released on its own only with a date to compare: without
-        # one the next refresh could not tell it from a later generation.
-        releasable = [asset.name for asset in [*csvs, *(a for a in grids if upstream_revision(a) is not None)]]
-        with coherence.releasing(out_dir, releasable, first=save_etags) as finished:
-            result = fetch_all(
-                wanted,
-                out_dir,
-                fetcher=fetcher,
-                workers=workers,
-                write=_write,
-                skip=skip,
-                etags=etag_run.values if etag_run is not None else None,
-                finished=finished,
-            )
-        result.listed_nothing = not found.every
-
-        # What is no longer listed goes, files and ETags alike, and only after a clean
-        # run: after a failure the partial run on disk may be the newest thing there
-        # is, and nothing is lost by waiting. ``every`` is the whole Collection even
-        # with ``since``, which narrows what is fetched from it, possibly to nothing.
-        if etag_run is not None:
-            # Unlike the saves on the way, this one raises: a refresh that cannot keep
-            # its ETags has not finished.
-            listed = {asset.href for asset in [*found.every, *found.wanted]} if result.complete else None
-            etag_run.commit(collection_id, listed=listed)
-        # Only a run that finished can say an undated set is whole again.
-        if result.failed == 0 and read_pending(out_dir) != set():
-            coherence.clear(out_dir, [asset.name for asset in wanted])
+        # What is no longer listed goes only after a clean run: after a failure the
+        # partial run on disk may be the newest thing there is, and nothing is lost by
+        # waiting. ``every`` is the whole Collection even with ``since``, which narrows
+        # what is fetched from it, possibly to nothing.
         if result.complete:
             _prune(out_dir, found, prune)
         return result
 
 
-__all__ = ["Listing", "Pruner", "refresh"]
+def _use_local(dataset: str, out_dir: Path, cached: Callable[[str], bool], cause: FetchError) -> list[Path]:
+    """The local copy of a set whose listing cannot be reached, if it is one to trust.
+
+    The record of pending files is all that can speak for it: there is no listing to
+    compare the files with. Those that did arrive are not pending themselves, so the
+    ones that never did have to be asked for by name.
+    """
+    paths = [path for path in sorted(out_dir.glob("*")) if path.is_file() and cached(path.name)]
+    if not paths:
+        raise cause
+    mixed = coherence.blocked(out_dir, [path.name for path in paths])
+    absent = {name for name in coherence.missing(out_dir) if cached(name)}
+    if mixed or absent:
+        problem = "mixes file generations" if mixed else "is incomplete"
+        raise FetchError(
+            f"The local cache for {dataset!r} {problem}: a previous refresh failed part-way "
+            f"through and {len(mixed | absent)} of these file(s) were never completed. It is not safe to read. "
+            f"Re-run with the collection reachable to finish the refresh, or delete {out_dir} to start clean."
+        ) from cause
+    what = paths[0].name if len(paths) == 1 else f"{len(paths)} locally cached files"
+    warnings.warn(
+        f"Could not reach the STAC API to verify the {dataset!r} cache ({type(cause).__name__}); "
+        f"using {what} without checking the collection for a newer version or a complete/unique match.",
+        stacklevel=2,
+    )
+    return paths
+
+
+def refresh_to_read(
+    dataset: str,
+    workspace: Workspace,
+    listing: Callable[[], list[Asset]],
+    *,
+    cached: Callable[[str], bool],
+    label: str = "file",
+    fetcher: Fetcher,
+) -> list[Path]:
+    """Bring the files *listing* names up to date, and return where they are.
+
+    A read needs its whole set, so the first failure ends it. When MeteoSwiss cannot
+    be reached there is one rule, whichever request failed: complete local files are
+    used with a warning, and files that are pending never are.
+
+    The paths are only safe to open while the caller holds the Dataset's lock
+    (:func:`~foehn.bronze.hold`): once it is let go, another refresh can replace them.
+
+    Args:
+        dataset: Whose Bronze directory is read.
+        workspace: Where that is.
+        listing: Called with the lock held. What it raises other than a
+            :class:`~foehn.fetch.FetchError` is the caller's to explain, and nothing
+            on disk has changed.
+        cached: Whether a file name belongs to this set, for when the listing cannot
+            say.
+        label: What the log calls one file.
+        fetcher: The network port.
+
+    Raises:
+        FetchError: A file could not be fetched, or the listing not reached, and the
+            local files are not a complete set of one :term:`Generation`.
+    """
+    out_dir = workspace.bronze(dataset)
+    with hold(out_dir):
+        try:
+            wanted = listing()
+        except FetchError as exc:
+            return _use_local(dataset, out_dir, cached, exc)
+        if not wanted:
+            return []
+
+        names = [asset.name for asset in wanted]
+        paths = sorted({out_dir / name for name in names})
+        try:
+            _replace(
+                dataset, workspace, wanted, Listing(wanted, wanted), on_error="raise", label=label, fetcher=fetcher
+            )
+        except FetchError as exc:
+            # Whether the set was left mixed is not measured: a file can be rewritten
+            # with other bytes at the same length and its mtime put back, and both
+            # signals then say nothing happened. The record is what counts.
+            if coherence.blocked(out_dir, names):
+                raise FetchError(
+                    f"Could not refresh {dataset!r} ({type(exc).__name__}: {exc}). The refresh did not "
+                    "complete, so this set may now mix file generations and is not safe to read; re-run "
+                    "to finish it."
+                ) from exc
+            if not all(path.exists() for path in paths):
+                raise
+            warnings.warn(
+                f"Could not refresh {dataset!r} ({type(exc).__name__}); using the complete local cache.",
+                stacklevel=2,
+            )
+            return paths
+
+        # All of this set has arrived, so one that is still absent is no longer listed,
+        # and nothing will deliver it. Files outside the set stay pending: finishing
+        # ``tabs`` says nothing about whether ``rhiresd`` ever completed.
+        if gone := [name for name in coherence.missing(out_dir) if cached(name)]:
+            coherence.clear(out_dir, gone)
+        return paths
+
+
+__all__ = ["Listing", "Pruner", "refresh", "refresh_to_read"]

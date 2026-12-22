@@ -2,8 +2,8 @@
 
 What :mod:`foehn.transfer` and :mod:`foehn.assets` are to the download paths,
 for the one path that reads what it fetches: list the collection, keep the
-assets a ``match`` selects, refuse a match wider than the kind can hold, fetch
-whatever is missing. :mod:`foehn.grids` opens the files this hands back and
+assets a ``match`` selects, refuse a match wider than the kind can hold, and have
+:mod:`foehn.refresh` bring those up to date. :mod:`foehn.grids` opens the files this hands back and
 knows nothing about where they came from.
 
 Called from :mod:`foehn.registry`, configured by the :class:`~foehn.grids.GridReader`
@@ -15,16 +15,15 @@ from __future__ import annotations
 
 import logging
 import re
-import warnings
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from foehn import coherence
 from foehn.assets import Asset, assets_of, other_extensions
 from foehn.collections import COLLECTIONS
 from foehn.fetch import Fetcher, FetchError, worker_pool
-from foehn.transfer import already_current, fetch_all, skip_except, upstream_revision
+from foehn.refresh import refresh_to_read
+from foehn.transfer import upstream_revision
 from foehn.workspace import Workspace
 
 logger = logging.getLogger(__name__)
@@ -186,39 +185,6 @@ def _product_range_hint(assets: list[Asset], match: str) -> str:
     return f" The collection holds {product.group(0)} files from {names[0]} to {names[-1]} now."
 
 
-def _absent(out_dir: Path, suffixes: tuple[str, ...], match: str | None) -> set[str]:
-    """The files a ``match`` selects that a stopped refresh recorded and never fetched."""
-    pending = coherence.missing(out_dir)
-    return {name for name in pending if name.endswith(suffixes) and (match is None or match in name)}
-
-
-# A refresh that fails part-way can leave a set where some files are the new
-# generation and the rest the old one. That fact has to outlive the process: the
-# next attempt would otherwise measure the mixed cache it inherited, find nothing
-# changed since *it* started, and hand it back as complete — and an attempt that
-# cannot reach the listing at all has no Asset metadata to judge coherence with.
-def _raise_if_incoherent(dataset: str, out_dir: Path, names: list[str], absent: set[str] | None = None) -> None:
-    """Refuse to *hand back* files a previous run recorded as mixed, or a set it left short.
-
-    Checked where the cache would be returned, never before the fetch: a marker
-    that blocked the refresh too would make the mix permanent, since finishing
-    the download is exactly what repairs it.
-
-    *absent* are the pending files of the set that are not on disk. The ones that
-    did arrive are no longer pending themselves, so nothing else says they are
-    not all of it.
-    """
-    stuck = coherence.blocked(out_dir, names)
-    if not stuck and not absent:
-        return
-    problem = "mixes file generations" if stuck else "is incomplete"
-    raise FetchError(
-        f"The local cache for {dataset!r} {problem}: a previous refresh failed part-way "
-        f"through and {len(stuck | (absent or set()))} of these file(s) were never completed. It is not safe to read. "
-        f"Re-run with the collection reachable to finish the refresh, or delete {out_dir} to start clean."
-    )
-
-
 def _raise_if_too_many(dataset: str, match: str | None, names: list[str], max_files: int | None) -> None:
     """Refuse a match that resolves to more files than the caller can handle at once."""
     if max_files is None or len(names) <= max_files:
@@ -279,166 +245,57 @@ def ensure_grid_files(
     Always consults the remote listing first (when reachable), so it can (a)
     verify a single-file (GRIB2/radar) match resolves to exactly one file in the
     *collection* — not merely one file in a sparse local cache — and (b) avoid
-    handing back a partial multi-file cache left by an interrupted download. Only
-    files missing or older than their Asset's STAC ``updated`` value are
-    downloaded. If the listing is
-    unreachable, it falls back to the cache (with a warning), still enforcing the
-    per-format file cap on whatever is cached.
+    handing back a partial multi-file cache left by an interrupted download. How the
+    files are replaced, and when local ones are used instead, is
+    :func:`~foehn.refresh.refresh_to_read`'s; the per-format file cap holds for
+    those too.
     """
-    out_dir = workspace.bronze(dataset)
-
-    # Everything from here — the coherence check, the listing, the download, the
-    # marker, and the decision to hand paths back — happens under one lock. The
-    # checks are only worth anything if the set cannot change between making them
-    # and returning.
-    with coherence.refresh_lock(out_dir):
-        return _refresh(
-            dataset,
-            out_dir,
-            suffixes=suffixes,
-            match=match,
-            max_files=max_files,
-            run_datetime=run_datetime,
-            fetcher=fetcher,
-        )
-
-
-def _refresh(
-    dataset: str,
-    out_dir: Path,
-    *,
-    suffixes: tuple[str, ...],
-    match: str | None,
-    max_files: int | None,
-    run_datetime: bool,
-    fetcher: Fetcher,
-) -> list[Path]:
-    """One dataset's refresh, with :func:`coherence.refresh_lock` held throughout."""
-    local = sorted(f for s in suffixes for f in out_dir.glob(f"*{s}"))
-
     sfx = "/".join(suffixes)
     collection_id = COLLECTIONS[dataset]
-    datetime_filter = _run_datetime_filter(match) if run_datetime else None
-    try:
+
+    def listing() -> list[Asset]:
+        datetime_filter = _run_datetime_filter(match) if run_datetime else None
         if datetime_filter is not None:
             items = fetcher.items(collection_id, cache=True, datetime_filter=datetime_filter)
         elif run_datetime:
             items = list_forecast(collection_id, fetcher)
         else:
             items = fetcher.items(collection_id, cache=True)
-    except FetchError as exc:
-        cached = [f for f in local if match is None or match in f.name]
-        if cached:
-            # Offline: can't check the collection, but still enforce the cap on
-            # what's cached so an over-broad match can't slip through silently.
-            # The marker is the only thing that can speak for coherence here —
-            # there is no Asset metadata to compare the files against.
-            _raise_if_incoherent(dataset, out_dir, [f.name for f in cached], _absent(out_dir, suffixes, match))
-            _raise_if_too_many(dataset, match, [f.name for f in cached], max_files)
-            warnings.warn(
-                f"Could not reach the STAC API to verify the {dataset!r} cache "
-                f"({type(exc).__name__}); using {len(cached)} locally cached file(s) without "
-                "checking the collection for a complete/unique match.",
-                stacklevel=2,
-            )
-            return cached
-        raise
-
-    matched, other_exts = _grid_assets(items, suffixes, match)
-
-    if not matched and datetime_filter is not None:
-        # The run-narrowed listing came back with nothing usable. Rather than
-        # report a file as missing on the strength of an optimisation, fall back
-        # to the full walk — slow, but it is exactly what happened before.
-        logger.debug("No %s assets for %r under datetime=%s; retrying unfiltered", sfx, match, datetime_filter)
-        items = list_forecast(collection_id, fetcher)
         matched, other_exts = _grid_assets(items, suffixes, match)
 
-    if not matched:
-        if match is not None:
-            candidates = assets_of(items, suffixes=suffixes)
-            if run_datetime:
-                hint = _available_runs_hint(candidates)
-            elif max_files == 1:
-                hint = _product_range_hint(candidates, match)
-            else:
-                hint = ""
-            raise ValueError(f"No {sfx} assets matching {match!r} found for {dataset!r}.{hint}")
-        found = ", ".join(sorted(other_exts)) or "none"
-        raise ValueError(f"No {sfx} assets found for {dataset!r} (available asset types: {found}).")
+        if not matched and datetime_filter is not None:
+            # The run-narrowed listing came back with nothing usable. Rather than
+            # report a file as missing on the strength of an optimisation, fall back
+            # to the full walk — slow, but it is exactly what happened before.
+            logger.debug("No %s assets for %r under datetime=%s; retrying unfiltered", sfx, match, datetime_filter)
+            items = list_forecast(collection_id, fetcher)
+            matched, other_exts = _grid_assets(items, suffixes, match)
 
-    # Enforce the per-format file cap before downloading so an over-broad match
-    # (e.g. a whole forecast run) can't pull hundreds of files off the network.
-    _raise_if_too_many(dataset, match, [a.name for a in matched], max_files)
+        if not matched:
+            if match is not None:
+                candidates = assets_of(items, suffixes=suffixes)
+                if run_datetime:
+                    hint = _available_runs_hint(candidates)
+                elif max_files == 1:
+                    hint = _product_range_hint(candidates, match)
+                else:
+                    hint = ""
+                raise ValueError(f"No {sfx} assets matching {match!r} found for {dataset!r}.{hint}")
+            found = ", ".join(sorted(other_exts)) or "none"
+            raise ValueError(f"No {sfx} assets found for {dataset!r} (available asset types: {found}).")
 
-    names = [asset.name for asset in matched]
-    cached = [out_dir / name for name in names]
+        # Enforce the per-format file cap before downloading so an over-broad match
+        # (e.g. a whole forecast run) can't pull hundreds of files off the network.
+        _raise_if_too_many(dataset, match, [asset.name for asset in matched], max_files)
+        return matched
 
-    # Files a previous run left at an unknown generation are fetched again
-    # whatever the freshness rule says.
-    skip = skip_except(already_current, coherence.blocked(out_dir, names))
+    def cached(name: str) -> bool:
+        return name.endswith(suffixes) and (match is None or match in name)
 
-    # Marked before a byte moves. A process killed outright between publishing
-    # one file and the next never reaches an exception handler, so a marker
-    # written only on failure was never there when it mattered most. Only the
-    # files being replaced are marked: the rest keep their generation, and
-    # marking them made one failed file cost the whole set on the next open.
-    refreshing = [asset.name for asset in matched if not skip(asset, out_dir / asset.name)]
-    marked = len(matched) > 1 and bool(refreshing)
-    if marked:
-        coherence.mark(out_dir, refreshing)
-
-    # ``on_error="raise"`` rather than the download paths' count-and-continue: a
-    # grid read cannot proceed on a partial set, so the first failure is fatal.
-    # Destination de-duplication and the worker pool are the transfer module's.
-    #
-    # What finished is released on its own, so the next open fetches only the rest.
-    # Only with a date to compare: without one that open could not tell the file
-    # from a later generation.
-    dated = [asset.name for asset in matched if upstream_revision(asset) is not None]
-    try:
-        with coherence.releasing(out_dir, dated) as finished:
-            fetch_all(
-                matched,
-                out_dir,
-                fetcher=fetcher,
-                skip=skip,
-                on_error="raise",
-                finished=finished,
-                label="grid file",
-            )
-    except BaseException as exc:
-        # A refresh that did not finish cannot say whether it left the set mixed,
-        # so the files it did not reach stay marked. Detecting "nothing was
-        # replaced" by size and mtime looked like a safe exception and was not: a
-        # file can be rewritten with different bytes at the same length and its
-        # mtime put back, and both signals then say nothing happened.
-        if not isinstance(exc, FetchError):
-            raise  # the mark is on disk; propagate the real cause unchanged
-        if marked:
-            raise FetchError(
-                f"Could not refresh {dataset!r} ({type(exc).__name__}: {exc}). The refresh did not "
-                "complete, so this set may now mix file generations and is not safe to read; re-run "
-                "to finish it."
-            ) from exc
-        if not all(path.exists() for path in cached):
-            raise
-
-        # Nothing needed refreshing in the first place, so there was never
-        # anything to leave half-done — but an earlier run's mix still stands.
-        _raise_if_incoherent(dataset, out_dir, names)
-        warnings.warn(
-            f"Could not refresh {dataset!r} ({type(exc).__name__}); using the complete local cache.",
-            stacklevel=2,
-        )
-        return sorted(cached)
-
-    # Every file in *this* set is now at one generation. Files outside it stay
-    # marked: finishing ``tabs`` says nothing about whether ``rhiresd`` ever
-    # completed. All of this set has arrived, so one that is still absent is no longer
-    # listed, and nothing will deliver it.
-    coherence.clear(out_dir, [*names, *_absent(out_dir, suffixes, match)])
-    return sorted(set(cached))
+    files = refresh_to_read(dataset, workspace, listing, cached=cached, label="grid file", fetcher=fetcher)
+    # Again for local files used unlisted: an over-broad match must not slip through.
+    _raise_if_too_many(dataset, match, [path.name for path in files], max_files)
+    return files
 
 
 __all__ = ["ensure_grid_files", "list_forecast"]

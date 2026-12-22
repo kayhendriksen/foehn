@@ -156,6 +156,11 @@ changes**. The same notes are published with each
   changes it needs.
 - Ctrl-C during a CSV download keeps the progress made: the next run skips the
   files that finished instead of downloading them all again.
+- **A local forecast file is used when only the second listing fails.** To find one
+  forecast field, foehn may ask MeteoSwiss twice. If the first answer was empty and
+  the second request failed, reading raised an error although the file was there.
+- Reading an ICON field warns when the coordinates file cannot be checked and the
+  local copy is used.
 - **A `--full-refresh` that was killed no longer leaves damaged metadata files in
   place.** The next run took a damaged stations, parameters or inventory file for
   current. It now downloads the file again.

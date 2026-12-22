@@ -49,7 +49,11 @@ decide what to skip, record what is about to be replaced, transfer, release what
 succeeded, prune. `downloads` only says which files of a listing each **Dataset
 kind** wants. The file type decides how a file is known to be current: the ETag for a
 CSV, the listing's `updated` for anything else. The metadata files are part of the
-same refresh. Grid reads and the ZIP **Datasets** still follow the order by hand.
+same refresh. A grid read goes through the same order (`refresh_to_read`), but needs
+its whole set, so its first failure ends it. When MeteoSwiss cannot be reached it has
+one rule, whichever request failed: complete local files are used with a warning, and
+**Pending files** never are. The ICON coordinates file follows it too. The ZIP
+**Datasets** still follow the order by hand.
 
 ### Fetcher
 
