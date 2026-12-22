@@ -22,12 +22,13 @@ import hashlib
 import json
 import logging
 import os
+import zipfile
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from foehn import atomicwrite
 from foehn._urls import redact_urls, safe_url
@@ -237,15 +238,18 @@ def _href_digest(href: str) -> str:
     return hashlib.sha256(href.encode("utf-8")).hexdigest()
 
 
+def _recorded_materialization(out_dir: Path) -> dict[str, Any]:
+    """What the marker in *out_dir* says, or nothing if there is none that can be read."""
+    try:
+        recorded = json.loads((out_dir / _MATERIALIZATION_MARKER).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    return recorded if isinstance(recorded, dict) else {}
+
+
 def materialization_current(asset: Asset, out_dir: Path) -> bool:
     """Whether ``out_dir`` is a complete materialization of this Archive Asset."""
-    marker = out_dir / _MATERIALIZATION_MARKER
-    try:
-        recorded = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return False
-    if not isinstance(recorded, dict):
-        return False
+    recorded = _recorded_materialization(out_dir)
     # "href" is the pre-0.5 spelling. Still honoured on read so an existing
     # workspace is not re-downloaded; only ever written as a digest.
     legacy = recorded.get("href") == asset.href
@@ -264,7 +268,7 @@ def materialization_current(asset: Asset, out_dir: Path) -> bool:
         # If that rewrite fails, the token is still there — swallowing the error
         # and reporting "current" would leave it there for good, so report not
         # current instead and let the archive be materialized again.
-        return _migrate_marker(marker, asset)
+        return _migrate_marker(out_dir / _MATERIALIZATION_MARKER, asset)
     return True
 
 
@@ -286,28 +290,50 @@ def _migrate_marker(marker: Path, asset: Asset) -> bool:
     return True
 
 
-def refuse_a_shared_directory(out_dir: Path) -> None:
+# What a file manager leaves in a folder that was merely looked at.
+_FILE_MANAGER_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
+
+
+def _files_not_of(asset: Asset, directory: Path) -> list[str]:
+    """The files in *directory* that no download of this Archive Asset put there."""
+    members = _recorded_materialization(directory).get("members")
+    if not isinstance(members, list):
+        # foehn 0.5 did not list them, but it left the ZIP they came from beside them.
+        members = []
+        with (
+            contextlib.suppress(OSError, ValueError, zipfile.BadZipFile),
+            zipfile.ZipFile(directory / asset.name) as zf,
+        ):
+            members = zf.namelist()
+    ours = {asset.name, *map(str, members)}
+    found = {
+        path.relative_to(directory).as_posix()
+        for path in directory.rglob("*")
+        if (path.is_symlink() or not path.is_dir()) and path.name not in _FILE_MANAGER_FILES
+    }
+    return sorted(name for name in found - ours if not name.startswith(".foehn-"))
+
+
+def refuse_a_shared_directory(asset: Asset, out_dir: Path) -> None:
     """Raise ValueError if *out_dir* is a link to a directory an archive may not replace.
 
     Publishing one replaces the whole directory. Behind a link that can be any
     directory: the one the link is in, another Dataset's, or one with other files.
+    A download completed there earlier does not settle it, since anyone who uses
+    the directory can have added to it since.
     """
     real, bronze = out_dir.resolve(), out_dir.parent.resolve()
     if real == bronze / out_dir.name:
         return  # no link: a directory of foehn's own
     if real.is_relative_to(bronze) or bronze.is_relative_to(real):
         held = "which holds other downloads, or is among them"
-    elif real.is_dir() and not (real / _MATERIALIZATION_MARKER).is_file():
-        # What foehn leaves there before a first download completes is its own.
-        others = sorted(path.name for path in real.iterdir() if not path.name.startswith(".foehn-"))
-        if not others:
-            return
+    elif others := _files_not_of(asset, real):
         held = f"which holds files foehn has no record of, such as {others[0]!r}"
     else:
         return
     raise ValueError(
         f"{out_dir} is a link to {real}, {held}. Downloading this dataset would replace all of it. "
-        "Link to an empty directory of its own instead."
+        "Keep only this dataset there, or link to an empty directory instead."
     )
 
 
@@ -320,9 +346,9 @@ def materialize_archive(
     timeout: int = 120,
 ) -> DownloadResult:
     """Fetch and extract one Archive Asset as a staged, complete Bronze directory."""
-    refuse_a_shared_directory(out_dir)
     if not force and materialization_current(asset, out_dir):
         return DownloadResult(total_assets=1, skipped=1)
+    refuse_a_shared_directory(asset, out_dir)
 
     def write(fetcher: Fetcher, asset: Asset, path: Path, _etag: str | None) -> WriteResult:
         with atomicwrite.staged(path, suffix=".transfer") as staged:
@@ -330,7 +356,7 @@ def materialize_archive(
         return WriteResult(downloaded=True)
 
     # The link is what is judged, and staged_directory has already followed it.
-    with atomicwrite.staged_directory(out_dir, check=lambda _: refuse_a_shared_directory(out_dir)) as staged_dir:
+    with atomicwrite.staged_directory(out_dir, check=lambda _: refuse_a_shared_directory(asset, out_dir)) as staged_dir:
         result = fetch_all(
             [asset],
             staged_dir,

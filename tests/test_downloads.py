@@ -6,6 +6,7 @@ few that do check traffic are the ones where traffic *is* the behaviour: an ETag
 skip, a ``since`` filter, first-page-only listing.
 """
 
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1490,6 +1491,29 @@ def test_a_pruning_that_was_interrupted_leaves_no_run_to_convert_by_mistake(tmp_
     assert coherence.read_pending(bronze) == set()
 
 
+@pytest.mark.parametrize("now", [("temp", "precip"), ("temp",)], ids=["renamed", "withdrawn"])
+@pytest.mark.parametrize("others", [(), ("vnut12.lssw.202612210000.temp.csv",)], ids=["alone", "beside-another-run"])
+def test_a_withdrawn_file_that_could_not_be_deleted_is_not_converted(tmp_path, others, now):
+    """The selected run was converted with the old column beside the one it was renamed to."""
+    workspace, bronze = Workspace(tmp_path), tmp_path / "bronze" / "forecast_local"
+
+    def run(*names):
+        return sorted(f"vnut12.lssw.202612210600.{name}.csv" for name in names)
+
+    registry.download("forecast_local", workspace, fetcher=_fake(_forecast_listing(*run("temp", "rain"))))
+    for name in others:
+        (bronze / name).write_text("a;b\n1;2\n")
+    fake = _fake(_forecast_listing(*run(*now)))
+    with patch.object(downloads, "_delete", side_effect=PermissionError("in use")), pytest.raises(PermissionError):
+        registry.download("forecast_local", workspace, fetcher=fake)
+    assert coherence.group_csv_files(bronze, "forecast_local") == {}
+
+    assert registry.download("forecast_local", workspace, fetcher=fake).complete
+    (files,) = coherence.group_csv_files(bronze, "forecast_local").values()
+    assert [path.name for path in files] == _files(bronze) == run(*now)
+    assert coherence.read_pending(bronze) == set()
+
+
 def test_a_run_whose_pruning_was_interrupted_is_downloaded_whole_once_selected(tmp_path):
     workspace, bronze = Workspace(tmp_path), tmp_path / "bronze" / "forecast_local"
     fake = _fake([])
@@ -1656,6 +1680,68 @@ def test_a_linked_directory_that_fills_up_during_the_download_is_kept(tmp_path):
         registry.download("climate_normals", Workspace(tmp_path), fetcher=fake)
 
     assert (shared / "thesis.txt").read_text() == "mine"
+
+
+def _linked_archive(tmp_path):
+    """``climate_normals`` downloaded once, through a link to a directory elsewhere."""
+    shared, workspace = tmp_path / "shared", Workspace(tmp_path / "data")
+    shared.mkdir()
+    workspace.bronze("climate_normals").parent.mkdir(parents=True)
+    workspace.bronze("climate_normals").symlink_to(shared, target_is_directory=True)
+    fake = _fake([])
+    _archive(fake, "climate_normals")
+    registry.download("climate_normals", workspace, fetcher=fake)
+    return shared, workspace, fake
+
+
+@pytest.mark.parametrize("name", ["notes.txt", "folder/notes.txt", "notes/today.txt"])
+@pytest.mark.parametrize("marker", ["complete", "from 0.5", "{}", "[]", '{"members": "notes.txt"}', "not json", "gone"])
+def test_a_file_added_to_a_linked_archive_survives_a_refresh(tmp_path, marker, name):
+    """A completed download vouched for the directory, whatever had been put there since."""
+    shared, workspace, fake = _linked_archive(tmp_path)
+    path = shared / ".foehn-complete.json"
+    if marker == "gone":
+        path.unlink()
+    elif marker == "from 0.5":
+        path.write_text(json.dumps({k: v for k, v in json.loads(path.read_text()).items() if k != "members"}))
+    elif marker != "complete":
+        path.write_text(marker)
+    added = shared / name
+    added.parent.mkdir(exist_ok=True)
+    added.write_text("mine")
+
+    with pytest.raises(ValueError, match=name):
+        registry.download("climate_normals", workspace, force=True, fetcher=fake)
+    assert added.read_text() == "mine"
+
+    # Moved out of the way, it holds nothing up.
+    added.unlink()
+    assert registry.download("climate_normals", workspace, force=True, fetcher=fake).downloaded == 1
+
+
+def test_a_file_added_to_a_linked_archive_does_not_stop_a_run_with_nothing_to_replace(tmp_path):
+    shared, workspace, fake = _linked_archive(tmp_path)
+    (shared / "notes.txt").write_text("mine")
+
+    assert registry.download("climate_normals", workspace, fetcher=fake).skipped == 1
+
+    assert (shared / "notes.txt").read_text() == "mine"
+
+
+@pytest.mark.parametrize("zip_kept", [True, False])
+def test_a_linked_archive_is_replaced_whole_by_the_next_edition(tmp_path, zip_kept):
+    """Files of the last edition are foehn's, and so is what a file manager leaves behind."""
+    shared, workspace, fake = _linked_archive(tmp_path)
+    if not zip_kept:
+        (shared / "normwerte.zip").unlink()
+    for name in (".DS_Store", "folder/.DS_Store", "Thumbs.db"):
+        (shared / name).write_bytes(b"")
+    fake.add_body(CLIMATE_NORMALS_ZIP_URL, make_zip({"c.txt": b"new"}))
+
+    assert registry.download("climate_normals", workspace, force=True, fetcher=fake).downloaded == 1
+
+    assert _files(shared) == ["c.txt", "normwerte.zip"]
+    assert not (shared / ".DS_Store").exists()
 
 
 @pytest.mark.parametrize("linked", ["bronze", "bronze/climate_normals"])

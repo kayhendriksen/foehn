@@ -143,10 +143,11 @@ def prune_other_runs(out_dir: Path, listed: list[Asset]) -> list[str]:
         return forecast_run_from_filename(name) is not None and name not in names
 
     paths = [path for path in sorted(out_dir.glob("*.csv")) if left_over(path.name)]
-    # Pending until they are gone: a run is not converted while files of it are, and
-    # one that lost only some of them, to a crash or a file in use, could win.
-    if others := [path.name for path in paths if forecast_run_from_filename(path.name) != selected]:
-        coherence.mark(out_dir, others)
+    # Pending until they are gone, since a crash or a file in use can keep them, and a
+    # run is not converted while files of it are. Another run that lost only some could
+    # win, and the selected one would get a withdrawn file's column back.
+    if paths:
+        coherence.mark(out_dir, [path.name for path in paths])
     deleted = _delete(paths)
     # Nor does anything wait for those that never arrived.
     coherence.clear(out_dir, [name for name in coherence.read_pending(out_dir) or () if left_over(name)])
@@ -491,14 +492,15 @@ def _refresh_archive(
     """
     out_dir = workspace.bronze(dataset)
     with coherence.refresh_lock(out_dir):
-        refuse_a_shared_directory(out_dir)  # before anything is written there
+        pending = force or coherence.blocked(out_dir, [asset.name])
+        if not pending and materialization_current(asset, out_dir):
+            logger.info("  %s already downloaded and extracted — skipping", dataset)
+            return DownloadResult(total_assets=1, skipped=1)
+        refuse_a_shared_directory(asset, out_dir)  # before anything is written there
         if force:
             # Outlives a repair that fails, so the next ordinary run finishes it.
             # Nothing has to clear it: publication replaces the directory it is in.
             coherence.mark(out_dir, [asset.name])
-        elif not coherence.blocked(out_dir, [asset.name]) and materialization_current(asset, out_dir):
-            logger.info("  %s already downloaded and extracted — skipping", dataset)
-            return DownloadResult(total_assets=1, skipped=1)
 
         _banner(title, out_dir)
         return materialize_archive(asset, out_dir, fetcher=fetcher, force=True, timeout=timeout)

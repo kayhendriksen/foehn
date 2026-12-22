@@ -77,7 +77,8 @@ changes**. The same notes are published with each
   Replacing it, or putting a radar cube back in time order, turned the link into a
   second copy and left the original as it was. Workspaces that link to the same
   download folder now also share its lock. A ZIP dataset replaces its whole folder,
-  so a link from there to a folder that holds anything else is now a `ValueError`.
+  so a link from there to a folder that holds anything else is now a `ValueError`,
+  also when it was added after an earlier download.
 - Radar cubes stay in time order when an older timestep is appended. It used to
   land at the end, and selecting a time range then raised `KeyError`. A cube left
   that way is repaired by the next append. Other groups and files in the store are
