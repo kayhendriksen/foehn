@@ -641,6 +641,35 @@ def test_a_truncated_body_is_an_error(cut_short):
         HttpFetcher(retries=0).get(cut_short)
 
 
+@pytest.mark.parametrize(
+    "links",
+    [[{"rel": "next", "href": href}] for href in ("", None, 5)]
+    + [[{"rel": "next"}], None, {"next": "page2"}, ["next"]],
+)
+def test_a_next_link_that_leads_nowhere_is_an_error(links):
+    """Taken for the last page, it made every file on the following ones look withdrawn, and a download deleted them."""
+    fetcher, _session = _fetcher_with(_json_response({"features": [_item()], "links": links}))
+
+    with pytest.raises(FetchError, match="does not say where the listing continues"):
+        fetcher.items("ch.test.collection")
+
+
+@pytest.mark.parametrize("page", [{}, {"links": []}, {"links": [{"rel": "self", "href": "page1"}, {"href": "x"}]}])
+def test_a_page_without_a_next_link_is_the_last(page):
+    fetcher, _session = _fetcher_with(_json_response({"features": [_item()], **page}))
+
+    assert len(fetcher.items("ch.test.collection")) == 1
+
+
+@pytest.mark.parametrize("assets", [None, [], {"a.csv": None}, {"a.csv": {}}, {"a.csv": {"href": ""}}])
+def test_a_file_listed_without_an_address_is_an_error(assets):
+    """It passed for a withdrawn one, and the copy on disk was deleted."""
+    fetcher, _session = _fetcher_with(_json_response(_page([_item(), {**_item(), "assets": assets}])))
+
+    with pytest.raises(FetchError, match="did not return a page of items"):
+        fetcher.items("ch.test.collection")
+
+
 def test_a_page_that_is_not_a_page_of_items_is_an_error():
     """Read as an empty page, an error body ended the walk, and the rest of the listing looked unpublished."""
     fetcher, _session = _fetcher_with(

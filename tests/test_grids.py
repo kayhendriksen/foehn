@@ -1681,7 +1681,7 @@ def test_the_time_axis_of_a_store_without_one_is_empty(tmp_path):
     xr.Dataset({"v": ("x", np.arange(3.0))}, coords={"x": [0, 1, 2]}).to_zarr(timeless, consolidated=False)
 
     assert grids._held(xr, timeless)[0] == {}
-    assert grids._held(xr, tmp_path / "absent.zarr") == ({}, {}, set())
+    assert grids._held(xr, tmp_path / "absent.zarr") == ({}, None)
 
 
 @requires("xarray", "h5py", "pyproj", "zarr")
@@ -2417,6 +2417,79 @@ def test_a_refused_file_does_not_name_the_cubes_product(tmp_path):
     assert grids._CubeHistory.read(store).series == "aqc"
 
 
+def _on_a_grid(tmp_path, hour, value=1.0, shape=(2, 3), **where):
+    path = tmp_path / f"rzc26130{hour:02d}00vl.801.h5"
+    write_odim_composite(path, time=f"{hour:02d}0000", values=[[value] * shape[1]] * shape[0], unit="mm", where=where)
+    return path
+
+
+@pytest.mark.parametrize("write", ["append", "revise", "one call"])
+@pytest.mark.parametrize(
+    "other",
+    [{"UL_lon": 3.5}, {"UL_lat": 49.0}, {"xscale": 2000.0}, {"shape": (2, 4)}],
+    ids=lambda other: next(iter(other)),
+)
+@requires("xarray", "h5py", "pyproj", "zarr")
+def test_a_cube_refuses_a_file_on_another_grid(tmp_path, write, other):
+    """An append moved every earlier timestep onto the new grid, and a revision put the new values on the old one."""
+    import xarray as xr
+
+    first = _on_a_grid(tmp_path, 5)
+    store = tmp_path / "cube.zarr"
+    grids.cube_radar([first], store)
+    second = _on_a_grid(tmp_path, 5 if write == "revise" else 6, 9.0, **other)
+
+    files, target, mode = (
+        ([first, second], tmp_path / "new.zarr", "w") if write == "one call" else ([second], store, "a")
+    )
+
+    with pytest.raises(ValueError, match="is on another grid than"):
+        grids.cube_radar(files, target, mode=mode)
+
+    with xr.open_zarr(store) as cube:
+        assert (cube.x.values[0], cube.y.values[0]) == (2255500.0, 1479500.0)
+        assert cube.acrr.values.tolist() == [[[1.0] * 3] * 2]
+
+
+@pytest.mark.parametrize("hour", [5, 6])
+@requires("xarray", "h5py", "pyproj", "zarr")
+def test_a_cube_from_before_corners_were_snapped_is_still_extended(tmp_path, hour):
+    """foehn 0.5.0 left them 0.2 m and 3 m off the lattice."""
+    import zarr
+
+    store = tmp_path / "cube.zarr"
+    grids.cube_radar([_on_a_grid(tmp_path, 5)], store)
+    root = zarr.open_group(str(store), mode="r+")
+    root["x"][:] += 0.2
+    root["y"][:] += 3.0
+
+    grids.cube_radar([_on_a_grid(tmp_path, hour, 9.0)], store, mode="a")
+
+    assert _cube_values(store) == ([9.0] if hour == 5 else [1.0, 9.0])
+
+
+@requires("xarray", "zarr")
+def test_overwriting_one_field_does_not_move_another(tmp_path):
+    """Written in place on another grid, the field took the shared axis along, and the other with it."""
+    import xarray as xr
+
+    def on(x, **fields):
+        return xr.Dataset({name: ("x", values) for name, values in fields.items()}, {"x": x})
+
+    store = tmp_path / "x.zarr"
+    grids.write_zarr(on([1.0, 2.0], rain=[1.0, 2.0], snow=[3.0, 4.0]), store)
+
+    with pytest.raises(ValueError, match=r"\['x'\] of the data .* would move \['snow'\]"):
+        grids.write_zarr(on([100.0, 200.0], rain=[8.0, 9.0]), store, "r+")
+    grids.write_zarr(on([1.0, 2.0], rain=[8.0, 9.0]), store, "r+")
+    with xr.open_zarr(store) as ds:
+        assert ds.identical(on([1.0, 2.0], rain=[8.0, 9.0], snow=[3.0, 4.0]))
+
+    grids.write_zarr(on([100.0, 200.0], rain=[5.0, 6.0], snow=[7.0, 8.0]), store, "r+")
+    with xr.open_zarr(store) as ds:
+        assert ds.identical(on([100.0, 200.0], rain=[5.0, 6.0], snow=[7.0, 8.0]))
+
+
 @requires("xarray", "h5py", "pyproj", "zarr")
 def test_a_cube_refuses_a_file_with_another_variable(tmp_path):
     """Added beside the first, it was a timestep long and the axis two: the store never opened again."""
@@ -2506,6 +2579,46 @@ def test_a_real_store_of_either_format_is_recognised(tmp_path, zarr_format, root
         zarr.create_array(str(store), shape=(2,), dtype="f4", zarr_format=zarr_format)
 
     assert grids._is_zarr_store(store)
+
+
+@pytest.mark.parametrize("mode", ["w", "a"])
+@pytest.mark.parametrize("stack", [False, True])
+@pytest.mark.parametrize("inside", [".", "bronze", "bronze/radar_precip"])
+@pytest.mark.parametrize("existing", [False, True])
+def test_a_store_never_takes_the_place_of_its_own_downloads(tmp_path, inside, stack, mode, existing):
+    """Nothing was there when it was checked. Then the download filled it, and the store replaced that."""
+    data = tmp_path / "new"
+    if existing:
+        (data / inside).mkdir(parents=True)
+        (data / inside / "zarr.json").write_text('{"zarr_format": 3, "node_type": "group"}')
+    fake = _fake(_items_for("cpc26130000000.h5"))
+
+    with (
+        patch("foehn.api.default_fetcher", return_value=fake),
+        pytest.raises(ValueError, match="where the downloads for this store would go"),
+    ):
+        to_zarr("radar_precip", data_dir=data, match="cpc26130", store=data / inside, mode=mode, stack=stack)
+
+    assert fake.streams == []
+
+
+@pytest.mark.parametrize("stack", [False, True])
+@requires("xarray", "h5py", "pyproj", "zarr")
+def test_files_that_arrive_while_a_store_is_built_are_kept(fetcher, tmp_path, stack):
+    write_odim_composite(tmp_path / "bronze" / "radar_precip" / "cpc26130000000.h5")
+    fetcher.any_items = _items_for("cpc26130000000.h5")
+    target = tmp_path / "out"
+    write = grids._write_zarr
+
+    def filling(*args, **kwargs):
+        write(*args, **kwargs)
+        target.mkdir()
+        (target / "thesis.txt").write_text("years of work")
+
+    with patch.object(grids, "_write_zarr", filling), pytest.raises(ValueError, match="not a Zarr store"):
+        to_zarr("radar_precip", data_dir=tmp_path, match="cpc26130", store=target, stack=stack)
+
+    assert (target / "thesis.txt").read_text() == "years of work"
 
 
 def test_a_file_is_never_written_over(tmp_path):

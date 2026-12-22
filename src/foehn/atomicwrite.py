@@ -20,7 +20,7 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from pathlib import Path
 
 from foehn._locking import exclusive_directory_lock
@@ -254,7 +254,7 @@ def recover_directory(path: Path) -> None:
 
 
 @contextlib.contextmanager
-def staged_directory(path: Path) -> Generator[Path]:
+def staged_directory(path: Path, *, check: Callable[[Path], None] | None = None) -> Generator[Path]:
     """Build a complete sibling directory, then publish it at ``path``.
 
     An existing directory remains untouched while the replacement is written.
@@ -265,6 +265,10 @@ def staged_directory(path: Path) -> Generator[Path]:
     The previous generation is parked under ``_BACKUP_PREFIX``, inside foehn's
     own namespace. Publication moves and deletes it, so under a plain name like
     ``<target>.previous`` it could destroy a user's own directory.
+
+    ``check`` is called with *path* right before what is there is deleted, and
+    raises to keep it. Asking only before the build is not enough: a build can
+    take minutes, and the directory can fill up meanwhile.
     """
     backup_path = path.with_name(_BACKUP_PREFIX + path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -278,6 +282,8 @@ def staged_directory(path: Path) -> Generator[Path]:
         staged_path.chmod(_published_directory_mode(path))
         with _directory_lock(path.parent):
             _recover_directory(path, backup_path)
+            if check is not None:
+                check(path)
             if path.exists():
                 path.replace(backup_path)
             try:

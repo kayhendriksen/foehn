@@ -177,6 +177,34 @@ class _AllowlistedSession(requests.Session):
         return target
 
 
+def _names_its_files(item: object) -> bool:
+    """Whether *item* says where each of its files is, as STAC requires.
+
+    A file listed without an address would pass for one that was withdrawn, and a
+    download deletes those.
+    """
+    assets = item.get("assets") if isinstance(item, dict) else None
+    return isinstance(assets, dict) and all(
+        isinstance(asset, dict) and isinstance(href := asset.get("href"), str) and href for asset in assets.values()
+    )
+
+
+def _next_page(page: dict[str, Any], url: str) -> str | None:
+    """Where the listing goes on after *page*, found at *url*, or None if it was the last one.
+
+    A page that announces another without saying where is an error. Taken for the
+    last one, it made every file after it look withdrawn.
+    """
+    links = page.get("links", [])
+    if isinstance(links, list) and all(isinstance(link, dict) for link in links):
+        following = [link.get("href") for link in links if link.get("rel") == "next"]
+        if not following:
+            return None
+        if isinstance(following[0], str) and following[0]:
+            return validate_stac_url(following[0])
+    raise FetchError(f"{safe_url(url)} does not say where the listing continues.")
+
+
 class HttpFetcher:
     """The production adapter: ``requests`` against the swisstopo STAC API and CDNs."""
 
@@ -306,16 +334,12 @@ class HttpFetcher:
                 resp.raise_for_status()
                 data = resp.json()
             features = data.get("features") if isinstance(data, dict) else None
-            if not isinstance(features, list):
+            if not isinstance(features, list) or not all(_names_its_files(item) for item in features):
                 # An error body served with status 200. Read as an empty page, it
                 # ended the walk early and everything after it looked unpublished.
                 raise FetchError(f"{safe_url(url)} did not return a page of items.")
             collected.extend(features)
-            next_href = next(
-                (link["href"] for link in data.get("links", []) if link.get("rel") == "next"),
-                None,
-            )
-            url = validate_stac_url(next_href) if next_href else None
+            url = _next_page(data, url)
 
         if cache:
             elapsed = time.monotonic() - started

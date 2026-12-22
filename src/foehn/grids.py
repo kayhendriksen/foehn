@@ -66,6 +66,7 @@ from foehn.workspace import Workspace
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    import numpy as np
     import xarray as xr
     from xarray import Dataset as XrDataset  # for scopes where a parameter named ``xr`` hides the module
 
@@ -574,6 +575,11 @@ class GridReader:
         _check_mode(mode)
         _check_match(match)
         _refuse_a_foreign_target(store)
+        if workspace.bronze(dataset).resolve().is_relative_to(store.resolve()):
+            raise ValueError(
+                f"{store} is where the downloads for this store would go, and it would replace them. "
+                f"Choose a path beside them, e.g. {workspace.root / 'zarr' / 'grid.zarr'}."
+            )
         if rechunk:
             self.require()
             _require_dask()
@@ -702,7 +708,7 @@ def _destination(store: Path, mode: str) -> Generator[Path]:
     if mode != "w":
         yield store
         return
-    with atomicwrite.staged_directory(store) as staged:
+    with atomicwrite.staged_directory(store, check=_refuse_a_foreign_target) as staged:
         yield staged
 
 
@@ -774,8 +780,8 @@ def _plan_append(ds: xr.Dataset, store: Path, mode: str) -> str | None:
     Left to itself, xarray's append mode overwrites every variable the two share:
     writing January to a store of December left January alone. So a write that
     would change what the store holds is refused here, before anything is
-    touched. ``r+`` exists to overwrite values, so only its times and units are
-    checked.
+    touched. ``r+`` exists to overwrite values, so it is refused only what would
+    change the meaning of others: a unit, or a coordinate they are placed by.
     """
     xr = _require_xarray()
     with _opened_store(xr, store) as existing:
@@ -786,7 +792,9 @@ def _plan_append(ds: xr.Dataset, store: Path, mode: str) -> str | None:
 
         _refuse_other_units(ds, _units(existing), store)
         garbled = [n for n in shared if not _reads_back(xr, ds.variables[n], existing.variables[n])]
-        if mode != "r+":
+        if mode == "r+":
+            _refuse_moving_others(ds, existing, store, unchanged)
+        else:
             # A dimension without coordinates has only its size to compare, and
             # xarray writes a variable of another size without complaint: the
             # store then no longer opens.
@@ -802,6 +810,21 @@ def _plan_append(ds: xr.Dataset, store: Path, mode: str) -> str | None:
                 f"they would read back wrong. {_REBUILD}"
             )
     return None if mode == "r+" else "time"
+
+
+def _refuse_moving_others(
+    ds: xr.Dataset, existing: xr.Dataset, store: Path, unchanged: Callable[[Hashable], bool]
+) -> None:
+    """Raise ValueError if writing *ds* over *existing* would place or date a variable *ds* does not hold anew."""
+    changed = {name for name in ds.coords if name in existing.coords and not unchanged(name)}
+    moved = sorted(
+        str(name) for name, var in existing.data_vars.items() if name not in ds.variables and changed & set(var.coords)
+    )
+    if moved:
+        raise ValueError(
+            f"{sorted(map(str, changed))} of the data being written differ from {store.name}'s, which would move "
+            f"{moved} there as well. {_REBUILD}"
+        )
 
 
 def _refuse_unless_later(
@@ -1160,10 +1183,44 @@ def _along_time(ds: xr.Dataset) -> set[str]:
     return {str(name) for name, var in ds.variables.items() if "time" in var.dims}
 
 
-def _held(xr: ModuleType, store: Path) -> tuple[dict[int, int], dict[Hashable, str], set[str]]:
-    """Where each timestep sits on an existing cube's time axis, its units, and what runs along that axis.
+@dataclass(frozen=True)
+class _Layout:
+    """What all timesteps of a cube share, and one that is added or revised has to match.
 
-    All empty if there is no cube.
+    xarray checks none of it. It overwrites the axes on an append, which moved
+    every earlier timestep onto the new one's grid, and ignores them on a revision.
+    """
+
+    units: dict[Hashable, str]
+    fields: set[str]
+    axes: dict[str, np.ndarray]
+
+    @classmethod
+    def of(cls, ds: xr.Dataset) -> _Layout:
+        axes = {str(name): index.to_numpy() for name, index in ds.indexes.items() if name != "time"}
+        return cls(_units(ds), _along_time(ds), axes)
+
+    def refuse_another(self, ds: xr.Dataset, path: Path, store: Path) -> None:
+        """Raise ValueError unless *ds*, read from *path*, can share the cube in *store*."""
+        _refuse_other_units(ds, self.units, store)
+        theirs = _Layout.of(ds)
+        if theirs.fields != self.fields:
+            # One would grow without the other, and the store then no longer opens.
+            raise ValueError(
+                f"{store.name} holds {sorted(self.fields)} along time and {path.name} has {sorted(theirs.fields)}, "
+                f"so they cannot share a cube. {_REBUILD}"
+            )
+        for name, new in theirs.axes.items():
+            held = self.axes.get(name, new)
+            if not odim.same_axis(new, held):
+                raise ValueError(
+                    f"{path.name} is on another grid than {store.name}: {name} has {new.size} cells from {new[0]} "
+                    f"to {new[-1]}, and {held.size} from {held[0]} to {held[-1]} in the store. {_REBUILD}"
+                )
+
+
+def _held(xr: ModuleType, store: Path) -> tuple[dict[int, int], _Layout | None]:
+    """Where each timestep sits on an existing cube's time axis, and what they share. Nothing if there is no cube.
 
     Refuses an axis that repeats a timestamp. Stores written before revisions
     were resolved per observation can hold the same instant twice — once per
@@ -1171,10 +1228,10 @@ def _held(xr: ModuleType, store: Path) -> tuple[dict[int, int], dict[Hashable, s
     correction. It is rebuilt, not guessed at.
     """
     if not _is_zarr_store(store):
-        return {}, {}, set()
+        return {}, None
     with _opened_store(xr, store) as existing:
         stamps = _timestamps(existing) if "time" in existing.coords else []
-        units, fields = _units(existing), _along_time(existing)
+        layout = _Layout.of(existing)
     axis = {stamp: position for position, stamp in enumerate(stamps)}
     if len(axis) < len(stamps):
         raise ValueError(
@@ -1183,7 +1240,7 @@ def _held(xr: ModuleType, store: Path) -> tuple[dict[int, int], dict[Hashable, s
             'whichever copy came first. Rebuild it with mode="w" (the default), e.g. '
             'foehn.to_zarr(dataset, match=..., stack=True, mode="w").'
         )
-    return axis, units, fields
+    return axis, layout
 
 
 @dataclass
@@ -1383,7 +1440,7 @@ def cube_radar(
     extending = mode not in {"w", "w-"}
     # Read once and kept in step below, so a call costs one pass over the axis
     # however many timesteps it revises.
-    axis, units, fields = _held(xr, store) if extending else ({}, {}, set())
+    axis, layout = _held(xr, store) if extending else ({}, None)
     history = _CubeHistory.read(store) if extending else _CubeHistory()
     chosen = _one_file_per_observation(files)
     series = _single_series(chosen, store, history.series)
@@ -1418,14 +1475,11 @@ def cube_radar(
             # in memory. Same rule as everywhere else, hence the same call.
             ds = select_variables(ds, variables).expand_dims("time")
             ds["time"].encoding.update(_STACK_TIME_ENCODING)
-            _refuse_other_units(ds, units, store)
-            if not axis:
-                units, fields = _units(ds), _along_time(ds)
-
             # A composite is one instant.
             (stamp,) = _timestamps(ds)
             key = str(stamp)
-            if stamp in axis:
+            position = axis.get(stamp)
+            if position is not None:
                 if history.sources.get(key) == fingerprint:
                     history.record(key, fingerprint, quality, series)
                     logger.debug("%s: already in %s and unchanged, not appending again", path.name, store.name)
@@ -1433,14 +1487,13 @@ def cube_radar(
                 if quality is not None and quality < history.qualities.get(key, quality):
                     logger.debug("%s: %s already holds a better revision", path.name, store.name)
                     continue
-                _revise_in_place(ds, store, axis[stamp])
+            if layout is None:
+                layout = _Layout.of(ds)
             else:
-                if (ours := _along_time(ds)) != fields:
-                    # One would grow without the other, and the store then no longer opens.
-                    raise ValueError(
-                        f"{store.name} holds {sorted(fields)} along time and {path.name} has {sorted(ours)}, "
-                        f"so they cannot share a cube. {_REBUILD}"
-                    )
+                layout.refuse_another(ds, path, store)
+            if position is not None:
+                _revise_in_place(ds, store, position)
+            else:
                 write_mode = "a" if written else mode
                 # "a" against a path that does not exist yet creates the store, and there
                 # is no axis to extend on that first write.

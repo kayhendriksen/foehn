@@ -246,6 +246,26 @@ def test_a_hidden_neighbour_named_after_the_target_is_not_reaped(tmp_path, write
     assert [(path / "mine.txt").read_text() for path in mine] == ["keep me"] * 4
 
 
+def test_a_target_is_checked_again_right_before_it_is_replaced(tmp_path):
+    target = tmp_path / "cube.zarr"
+
+    def refuse(path):
+        if path.exists():
+            raise ValueError(f"{path.name} was filled meanwhile")
+
+    def build():
+        with staged_directory(target, check=refuse) as staged_path:
+            (staged_path / "new").write_text("complete")
+            target.mkdir()
+            (target / "mine.txt").write_text("keep me")
+
+    with pytest.raises(ValueError, match="filled meanwhile"):
+        build()
+
+    assert (target / "mine.txt").read_text() == "keep me"
+    assert {path.name for path in tmp_path.iterdir()} - {".foehn-publish.lock"} == {"cube.zarr"}
+
+
 def test_publishing_does_not_touch_a_user_directory_named_previous(tmp_path):
     """Publication must not assume it owns ``<target>.previous``.
 

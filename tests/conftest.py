@@ -90,6 +90,7 @@ def write_odim_composite(
     long_name=None,
     values=None,
     unit=None,
+    where=None,
 ):
     """Write a tiny ODIM-H5 Cartesian COMP composite (offline radar fixture).
 
@@ -109,9 +110,9 @@ def write_odim_composite(
         what.attrs["object"] = obj
         what.attrs["date"] = date
         what.attrs["time"] = time
-        where = f.create_group("where")
-        where.attrs.update({"xsize": 3, "ysize": 2, "xscale": 1000.0, "yscale": 1000.0, "projdef": _SWISS_PROJ})
-        where.attrs.update({"UL_lon": 2.68942, "UL_lat": 49.3744})
+        grid = {"xsize": data.shape[1], "ysize": data.shape[0], "xscale": 1000.0, "yscale": 1000.0}
+        corner = {"UL_lon": 2.68942, "UL_lat": 49.3744, "projdef": _SWISS_PROJ}
+        f.create_group("where").attrs.update({**grid, **corner, **(where or {})})
         d1 = f.create_group("dataset1").create_group("data1")
         d1.create_dataset("data", data=data)
         dwhat = d1.create_group("what")

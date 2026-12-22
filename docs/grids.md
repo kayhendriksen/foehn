@@ -224,7 +224,8 @@ A cube holds **one product**: the letters a filename starts with and, where it
 carries one, the accumulation period in minutes (`cpc…_00060`). A `match` that
 selects several is refused before anything is written, so start it with the
 letters of the product you want. A blank `match` is refused too, because it would
-select the whole collection.
+select the whole collection. All of its files have to be on **one grid**: one whose
+`x` and `y` differ is refused, whether it adds a timestep or revises one.
 
 ---
 
@@ -272,7 +273,7 @@ rechunking, or writing fails, an existing complete store is preserved.
 
 Replacing a store deletes what was at that path, so `to_zarr` refuses a `store=`
 (CLI: `--out`) that is a file, or a directory holding anything other than a Zarr
-store.
+store. It cannot be the directory the downloads go to either.
 
 ### Appending
 

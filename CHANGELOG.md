@@ -63,13 +63,16 @@ changes**. The same notes are published with each
   be stored under a date days away. Later timesteps now extend NetCDF grids and
   GRIB2 cubes along `time`, and anything that would change existing data raises
   `ValueError`. So does data in another unit than the store's, which would read
-  back as the store's own, one month written over another with `mode="r+"`, and a
-  variable on a grid of another size, after which the store could not be opened.
+  back as the store's own, and a variable on a grid of another size, after which
+  the store could not be opened. `mode="r+"` refuses to write one month over
+  another, or one field on a grid that would move the store's other fields.
   If you have used `mode="a"` on these, check that the store still holds its
   earlier timesteps, and rebuild it if not.
 - **`to_zarr` refuses a `store=`/`--out` path that is not a Zarr store.** Pointed
   at an ordinary directory, it deleted everything in it. A file that is only named
   like Zarr's metadata, such as `zarr.json`, does not make a directory a store.
+  The path is checked again right before it is replaced, and cannot be where the
+  downloads themselves go.
 - Radar cubes stay in time order when an older timestep is appended. It used to
   land at the end, and selecting a time range then raised `KeyError`. A cube left
   that way is repaired by the next append. Other groups and files in the store are
@@ -86,8 +89,9 @@ changes**. The same notes are published with each
 - A damaged `climate_scenarios_indoor` archive is a `ValueError` naming the file,
   not a `BadZipFile` traceback.
 - **A listing foehn could not read is an error, not an empty collection.** A
-  page without a list of items ended the listing early and passed for the whole
-  of it, and pages that linked back to one another never ended. `foehn download`
+  page without a list of items, or with a link to the next page that leads
+  nowhere, ended the listing early and passed for the whole of it, and pages that
+  linked back to one another never ended. `foehn download`
   also no longer records a dataset as checked when its listing comes back empty:
   files published in the meantime were then never downloaded. Python callers who
   keep their own `since` can test the new `DownloadResult.complete` for the same.
@@ -102,6 +106,9 @@ changes**. The same notes are published with each
 - **`to_zarr` no longer deletes hidden files beside the store.** Writing `rain.zarr`
   removed anything over a day old whose name began with `.rain.zarr.` and looked
   temporary, such as `.rain.zarr.staging-backup`.
+- **A radar cube refuses a file on another grid.** An append moved every earlier
+  timestep onto the new file's coordinates, and a revision stored the new values
+  at the old ones.
 - A radar cube refuses to mix products or accumulation periods, and an append no
   longer replaces a CombiPrecip timestep with one of lower quality. Both are
   recorded in the store. In a cube written before this, a timestep is protected
