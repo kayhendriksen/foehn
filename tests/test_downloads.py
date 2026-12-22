@@ -6,12 +6,13 @@ few that do check traffic are the ones where traffic *is* the behaviour: an ETag
 skip, a ``since`` filter, first-page-only listing.
 """
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from conftest import make_zip
 
-from foehn import coherence, registry
+from foehn import coherence, downloads, registry
 from foehn.collections import CLIMATE_NORMALS_ZIP_URL, COLLECTIONS
 from foehn.downloads import download_indoor_zip, download_metadata, download_normals_zip
 from foehn.fetch import FetchError
@@ -1457,6 +1458,59 @@ def test_partial_forecast_runs_do_not_displace_the_complete_one(tmp_path):
     assert coherence.read_pending(workspace.bronze("forecast_local")) == set()
 
 
+@pytest.mark.parametrize("known_unfinished", [True, False])
+@pytest.mark.parametrize("deleted", [0, 1, 2, 3])
+def test_a_pruning_that_was_interrupted_leaves_no_run_to_convert_by_mistake(tmp_path, known_unfinished, deleted):
+    """Released before they were deleted, two half-downloaded runs passed for the usual size."""
+    workspace, bronze = Workspace(tmp_path), tmp_path / "bronze" / "forecast_local"
+    later = ("202612210300", "202612210600")
+    _bronze(tmp_path, "forecast_local", *(f"vnut12.lssw.{run}.{name}.csv" for run in later for name in ("a", "b")))
+    if known_unfinished:
+        coherence.mark(bronze, [f"vnut12.lssw.{run}.c.csv" for run in later])
+    fake = _fake([])
+    names = ("a", "b", "c")
+    urls = [f"https://data.geo.admin.ch/vnut12.lssw.202612210000.{name}.csv" for name in names]
+    fake.add_items(COLLECTIONS["forecast_local"], [stac_item("day", *urls)])
+    unlink, calls = Path.unlink, iter(range(100))
+
+    def interrupted(path, *args, **kwargs):
+        if path.suffix == ".csv" and next(calls) == deleted:
+            raise PermissionError("in use")
+        unlink(path, *args, **kwargs)
+
+    with patch.object(Path, "unlink", interrupted), pytest.raises(PermissionError):
+        registry.download("forecast_local", workspace, fetcher=fake)
+
+    (files,) = coherence.group_csv_files(bronze, "forecast_local").values()
+    assert [path.name.split(".")[2] for path in files] == ["202612210000"] * 3
+
+    # The next run finishes the job, and nothing is left waiting.
+    assert registry.download("forecast_local", workspace, fetcher=fake).complete
+    assert len(_files(bronze)) == 3
+    assert coherence.read_pending(bronze) == set()
+
+
+def test_a_run_whose_pruning_was_interrupted_is_downloaded_whole_once_selected(tmp_path):
+    workspace, bronze = Workspace(tmp_path), tmp_path / "bronze" / "forecast_local"
+    fake = _fake([])
+    first = _publish_run(fake, "202612210000")
+    second = _publish_run(fake, "202612210300", previous=first)
+    registry.download("forecast_local", workspace, fetcher=fake)
+    damaged = bronze / second[0].rsplit("/", 1)[1]
+    damaged.write_bytes(b"damaged")
+
+    # One file of it is withdrawn, and deleting what was downloaded is cut short.
+    fake.add_items(COLLECTIONS["forecast_local"], [stac_item("day", *first, second[0])])
+    with patch.object(downloads, "_delete", side_effect=PermissionError("in use")), pytest.raises(PermissionError):
+        registry.download("forecast_local", workspace, fetcher=fake)
+    fake.add_items(COLLECTIONS["forecast_local"], [stac_item("day", *first, *second)])
+    registry.download("forecast_local", workspace, fetcher=fake)
+
+    assert _files(bronze) == sorted(url.rsplit("/", 1)[1] for url in second)
+    assert damaged.read_bytes() != b"damaged"
+    assert coherence.read_pending(bronze) == set()
+
+
 # --- One filename, several addresses ---
 
 
@@ -1560,3 +1614,67 @@ def test_a_missing_archive_member_is_restored_but_a_removed_zip_is_not_missed(tm
     (workspace.bronze(dataset) / "folder" / "b.txt").unlink()
     assert registry.download(dataset, workspace, fetcher=fake).downloaded == 1
     assert (workspace.bronze(dataset) / "folder" / "b.txt").read_bytes() == b"good"
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("target", [".", "..", "../../shared", "smn"])
+@pytest.mark.parametrize("dataset", ["climate_normals", "climate_scenarios_indoor"])
+def test_an_archive_does_not_replace_a_linked_directory_that_holds_anything_else(tmp_path, dataset, target, force):
+    """Publishing one replaces the whole directory: through a link to ``.``, all of Bronze."""
+    data = tmp_path / "data"
+    kept = [_bronze(data, "smn", "history.csv") / "history.csv", tmp_path / "shared" / "thesis.txt"]
+    kept[1].parent.mkdir()
+    kept[1].write_text("mine")
+    link = data / "bronze" / dataset
+    link.symlink_to(target, target_is_directory=True)
+    before = sorted(tmp_path.rglob("*"))
+    fake = _fake([])
+    url = _archive(fake, dataset)
+
+    with pytest.raises(ValueError, match="is a link to"):
+        registry.download(dataset, Workspace(data), force=force, fetcher=fake)
+
+    assert all(path.is_file() for path in kept)
+    assert [path for path in sorted(tmp_path.rglob("*")) if ".foehn" not in path.name] == before
+    assert url not in fake.streams
+
+
+def test_a_linked_directory_that_fills_up_during_the_download_is_kept(tmp_path):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (tmp_path / "bronze").mkdir()
+    (tmp_path / "bronze" / "climate_normals").symlink_to(shared)
+    fake = _fake([])
+    _archive(fake, "climate_normals")
+    stream = fake.stream
+
+    def meanwhile(*args, **kwargs):
+        (shared / "thesis.txt").write_text("mine")
+        return stream(*args, **kwargs)
+
+    with patch.object(fake, "stream", meanwhile), pytest.raises(ValueError, match=r"thesis\.txt"):
+        registry.download("climate_normals", Workspace(tmp_path), fetcher=fake)
+
+    assert (shared / "thesis.txt").read_text() == "mine"
+
+
+@pytest.mark.parametrize("linked", ["bronze", "bronze/climate_normals"])
+def test_an_archive_in_a_linked_directory_of_its_own_is_refreshed(tmp_path, linked):
+    """Empty, holding only what a failed attempt left, or holding the archive itself."""
+    elsewhere, data = tmp_path / "elsewhere", tmp_path / "data"
+    elsewhere.mkdir()
+    link = data / linked
+    link.parent.mkdir(parents=True)
+    link.symlink_to(elsewhere, target_is_directory=True)
+    fake = _fake([])
+    url = _archive(fake, "climate_normals")
+
+    fake.fail(url)
+    with pytest.raises(FetchError):
+        registry.download("climate_normals", Workspace(data), force=True, fetcher=fake)
+    fake.errors.clear()
+    for force in (False, True):
+        assert registry.download("climate_normals", Workspace(data), force=force, fetcher=fake).downloaded == 1
+
+    assert link.is_symlink()
+    assert (Workspace(data).bronze("climate_normals").resolve() / "a.txt").read_bytes() == b"good"

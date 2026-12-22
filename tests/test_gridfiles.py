@@ -882,6 +882,25 @@ def test_one_file_listed_twice_is_one_file(tmp_path):
     assert [path.name for path in files] == ["cpc2613000000_00060.001.h5"]
 
 
+@pytest.mark.parametrize("order", [1, -1], ids=["newest-first", "newest-last"])
+@pytest.mark.parametrize("other", ["2025-12-01T00:00:00Z", None, "nonsense"])
+def test_a_file_listed_twice_is_as_new_as_its_newest_entry(tmp_path, other, order):
+    """By the older entry, the copy from before the correction passed for current."""
+    href = "https://data.geo.admin.ch/grid.nc"
+    fake = _fake([stac_item("day", href, updated="2026-01-01T00:00:00Z")])
+    fake.default_body = b"original"
+    ensure_grid_files("surface_derived_grid", Workspace(tmp_path), fetcher=fake)
+
+    item = stac_item("day", href)
+    item["properties"] = {}
+    entries = [stac_asset(href) | {"updated": updated} for updated in ("2026-02-01T00:00:00Z", other)[::order]]
+    item["assets"] = {f"entry-{i}": entry for i, entry in enumerate(entries)}
+    fake.any_items, fake.default_body = [item], b"corrected"
+    (path,) = ensure_grid_files("surface_derived_grid", Workspace(tmp_path), max_files=1, fetcher=fake)
+
+    assert path.read_bytes() == b"corrected"
+
+
 @pytest.mark.parametrize("offset", ["+02:00", "Z", ""])
 def test_a_published_extent_is_read_in_utc(offset):
     """Windows are requested as ...Z, so an offset has to be applied and not cut off."""

@@ -37,6 +37,7 @@ from foehn.transfer import (
     fetch_all,
     materialization_current,
     materialize_archive,
+    refuse_a_shared_directory,
     skip_except,
     stream_to_disk,
 )
@@ -141,9 +142,15 @@ def prune_other_runs(out_dir: Path, listed: list[Asset]) -> list[str]:
     def left_over(name: str) -> bool:
         return forecast_run_from_filename(name) is not None and name not in names
 
-    # Nothing waits for the ones among them that never arrived.
+    paths = [path for path in sorted(out_dir.glob("*.csv")) if left_over(path.name)]
+    # Pending until they are gone: a run is not converted while files of it are, and
+    # one that lost only some of them, to a crash or a file in use, could win.
+    if others := [path.name for path in paths if forecast_run_from_filename(path.name) != selected]:
+        coherence.mark(out_dir, others)
+    deleted = _delete(paths)
+    # Nor does anything wait for those that never arrived.
     coherence.clear(out_dir, [name for name in coherence.read_pending(out_dir) or () if left_over(name)])
-    return _delete([path for path in sorted(out_dir.glob("*.csv")) if left_over(path.name)])
+    return deleted
 
 
 def _prune(prune: Pruner | None, out_dir: Path, listed: list[Asset]) -> None:
@@ -484,6 +491,7 @@ def _refresh_archive(
     """
     out_dir = workspace.bronze(dataset)
     with coherence.refresh_lock(out_dir):
+        refuse_a_shared_directory(out_dir)  # before anything is written there
         if force:
             # Outlives a repair that fails, so the next ordinary run finishes it.
             # Nothing has to clear it: publication replaces the directory it is in.

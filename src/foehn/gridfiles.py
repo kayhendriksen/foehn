@@ -24,7 +24,7 @@ from foehn import coherence
 from foehn.assets import Asset, assets_of, other_extensions
 from foehn.collections import COLLECTIONS
 from foehn.fetch import Fetcher, FetchError, worker_pool
-from foehn.transfer import already_current, fetch_all, skip_except
+from foehn.transfer import already_current, fetch_all, skip_except, upstream_revision
 from foehn.workspace import Workspace
 
 logger = logging.getLogger(__name__)
@@ -235,7 +235,14 @@ def _grid_assets(
     "available asset types" hint when nothing matches.
     """
     # One file listed under two keys is one file, or it would exceed a one-file cap.
-    matched = list({asset.href: asset for asset in assets_of(items, suffixes=suffixes, contains=match)}.values())
+    # Of what the two say, the latest revision counts: by the other one, a local
+    # copy from before it would pass for current.
+    newest: dict[str, tuple[datetime, Asset]] = {}
+    for asset in assets_of(items, suffixes=suffixes, contains=match):
+        revision = upstream_revision(asset) or datetime.min.replace(tzinfo=UTC)
+        if asset.href not in newest or revision > newest[asset.href][0]:
+            newest[asset.href] = (revision, asset)
+    matched = [asset for _, asset in newest.values()]
     other_exts = {ext for ext in other_extensions(items) if not ext.endswith(suffixes)}
     return matched, other_exts
 

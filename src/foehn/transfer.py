@@ -143,7 +143,7 @@ def skip_except(skip: SkipRule | None, forced: set[str]) -> SkipRule:
 _MTIME_SLACK = timedelta(seconds=2)
 
 
-def _upstream_revision(asset: Asset) -> datetime | None:
+def upstream_revision(asset: Asset) -> datetime | None:
     """When MeteoSwiss last restated *asset*, or None if the listing does not say."""
     if not asset.updated:
         return None
@@ -169,7 +169,7 @@ def already_current(asset: Asset, filepath: Path) -> bool:
     """
     if not filepath.exists():
         return False
-    remote_dt = _upstream_revision(asset)
+    remote_dt = upstream_revision(asset)
     if remote_dt is None:
         return True
     try:
@@ -189,7 +189,7 @@ def _date_by_revision(path: Path, asset: Asset) -> None:
     Best effort: where the filesystem refuses, the file keeps its completion
     time.
     """
-    revision = _upstream_revision(asset)
+    revision = upstream_revision(asset)
     if revision is None:
         return
     with contextlib.suppress(OSError):
@@ -286,6 +286,31 @@ def _migrate_marker(marker: Path, asset: Asset) -> bool:
     return True
 
 
+def refuse_a_shared_directory(out_dir: Path) -> None:
+    """Raise ValueError if *out_dir* is a link to a directory an archive may not replace.
+
+    Publishing one replaces the whole directory. Behind a link that can be any
+    directory: the one the link is in, another Dataset's, or one with other files.
+    """
+    real, bronze = out_dir.resolve(), out_dir.parent.resolve()
+    if real == bronze / out_dir.name:
+        return  # no link: a directory of foehn's own
+    if real.is_relative_to(bronze) or bronze.is_relative_to(real):
+        held = "which holds other downloads, or is among them"
+    elif real.is_dir() and not (real / _MATERIALIZATION_MARKER).is_file():
+        # What foehn leaves there before a first download completes is its own.
+        others = sorted(path.name for path in real.iterdir() if not path.name.startswith(".foehn-"))
+        if not others:
+            return
+        held = f"which holds files foehn has no record of, such as {others[0]!r}"
+    else:
+        return
+    raise ValueError(
+        f"{out_dir} is a link to {real}, {held}. Downloading this dataset would replace all of it. "
+        "Link to an empty directory of its own instead."
+    )
+
+
 def materialize_archive(
     asset: Asset,
     out_dir: Path,
@@ -295,6 +320,7 @@ def materialize_archive(
     timeout: int = 120,
 ) -> DownloadResult:
     """Fetch and extract one Archive Asset as a staged, complete Bronze directory."""
+    refuse_a_shared_directory(out_dir)
     if not force and materialization_current(asset, out_dir):
         return DownloadResult(total_assets=1, skipped=1)
 
@@ -303,7 +329,8 @@ def materialize_archive(
             fetcher.stream(asset.href, staged, timeout=timeout)
         return WriteResult(downloaded=True)
 
-    with atomicwrite.staged_directory(out_dir) as staged_dir:
+    # The link is what is judged, and staged_directory has already followed it.
+    with atomicwrite.staged_directory(out_dir, check=lambda _: refuse_a_shared_directory(out_dir)) as staged_dir:
         result = fetch_all(
             [asset],
             staged_dir,
@@ -498,6 +525,7 @@ __all__ = [
     "fetch_all",
     "materialization_current",
     "materialize_archive",
+    "refuse_a_shared_directory",
     "skip_except",
     "stream_to_disk",
 ]
