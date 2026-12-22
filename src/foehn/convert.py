@@ -18,7 +18,7 @@ from typing import Literal
 import polars as pl
 
 from foehn.atomicwrite import staged
-from foehn.coherence import group_csv_files
+from foehn.bronze import group_csv_files
 from foehn.meteocsv import (
     column_from_dtype_error,
     combine_frames,

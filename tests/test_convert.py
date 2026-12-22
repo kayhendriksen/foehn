@@ -298,14 +298,15 @@ def test_convert_to_parquet_no_csv_is_noop(tmp_path):
 
 def test_conversion_holds_the_lock_downloads_publish_under(smn_workspace, monkeypatch):
     """A CSV replaced while its old bytes were being read left Parquet newer than it, skipped for good."""
-    from foehn import coherence, convert, registry
+    from foehn import convert, registry
     from foehn._locking import is_held
+    from foehn.bronze import _lock_path
 
     held = []
     write = convert._write_parquet_atomic
 
     def recording(frame, group, compression="zstd"):
-        held.append(is_held(coherence._lock_path(smn_workspace.bronze("smn"))))
+        held.append(is_held(_lock_path(smn_workspace.bronze("smn"))))
         write(frame, group, compression)
 
     monkeypatch.setattr(convert, "_write_parquet_atomic", recording)
@@ -313,6 +314,48 @@ def test_conversion_holds_the_lock_downloads_publish_under(smn_workspace, monkey
     assert registry.convert("smn", smn_workspace) == 0
     assert held
     assert all(held)  # every attempt, including the retry after a column is widened
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["directory", "link"])
+@pytest.mark.parametrize("dataset", ["climate_normals", "climate_scenarios_indoor"])
+def test_a_zip_dataset_left_by_a_killed_download_is_converted(tmp_path, dataset, linked):
+    """Killed between its two renames, a publication leaves the complete files in the backup.
+
+    The directory was looked for before the lock restored it, so nothing was
+    converted and nothing was said.
+    """
+    from foehn import registry
+
+    workspace = Workspace(tmp_path / "workspace")
+    target = workspace.bronze(dataset)
+    target.parent.mkdir(parents=True)
+    if linked:
+        real = tmp_path / "disk" / dataset
+        real.parent.mkdir()
+        target.symlink_to(real, target_is_directory=True)
+        target = real
+    backup = target.with_name(f".foehn-previous-{dataset}")
+    backup.mkdir()
+    if dataset == "climate_normals":
+        shutil.copy(FIXTURES_DIR / "climate_normals_sample.txt", backup / "sample.txt")
+    else:
+        (backup / "ABE_2020_RCP26_a.csv").write_text("time.yy,time.mm,time.dd,time.hh,top\n2020,1,1,0,21.5\n")
+
+    assert registry.convert(dataset, workspace) == 0
+
+    assert list(workspace.parquet(dataset).glob("*.parquet"))
+    assert target.is_dir()
+    assert not backup.exists()
+
+
+def test_converting_a_dataset_never_downloaded_leaves_no_lock_beside_the_others(tmp_path):
+    from foehn import registry
+
+    workspace = Workspace(tmp_path)
+    workspace.bronze().mkdir()
+
+    assert registry.convert("smn", workspace) == 0
+    assert list(workspace.bronze().iterdir()) == []
 
 
 def test_converting_a_dataset_never_downloaded_creates_nothing(tmp_path):

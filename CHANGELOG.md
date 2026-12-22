@@ -156,6 +156,10 @@ changes**. The same notes are published with each
   changes it needs.
 - Ctrl-C during a CSV download keeps the progress made: the next run skips the
   files that finished instead of downloading them all again.
+- **`foehn to-parquet` and the Delta ingest no longer skip a ZIP dataset whose
+  download was killed at the last moment.** The complete files were set aside at
+  that point, so nothing was converted and no error was shown. They are now put
+  back first.
 - **A grid download that stops part-way continues where it stopped.** After one
   failed file, a Ctrl-C or a killed job, the next run fetched every file again,
   about 3,500 files and 8 GB for an ICON-CH1 run. It now fetches only what had not

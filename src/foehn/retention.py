@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from foehn.atomicwrite import write_text
-from foehn.coherence import group_csv_files
+from foehn.bronze import group_csv_files
 from foehn.collections import GRANULARITY_LABELS, ROLLING_TIME_SLICES
 from foehn.meteocsv import group_csv_paths
 from foehn.state import parse_instant

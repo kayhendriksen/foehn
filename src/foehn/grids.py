@@ -57,8 +57,9 @@ from pathlib import Path
 from types import ModuleType
 from typing import IO, TYPE_CHECKING, Any, Literal, Protocol, cast
 
-from foehn import atomicwrite, coherence, icon, odim
+from foehn import atomicwrite, icon, odim
 from foehn._locking import is_held, take_hold
+from foehn.bronze import hold
 from foehn.collections import COLLECTION_META
 from foehn.fetch import Fetcher
 from foehn.workspace import Workspace
@@ -322,7 +323,7 @@ def _release(snapshot: Path) -> None:
     Under the directory's refresh lock: a read decides to reuse a snapshot under
     that lock, so it cannot claim this one in the middle of its removal.
     """
-    with coherence.refresh_lock(snapshot.parent):
+    with hold(snapshot.parent):
         with _registry_lock:
             remaining = _users.get(snapshot, 0) - 1
             if remaining > 0:
@@ -366,9 +367,9 @@ def _clean_snapshots() -> None:
     _reusable.clear()
     _pinned.clear()
     _users.clear()
-    for out_dir, hold in _holds.items():
+    for out_dir, held in _holds.items():
         with contextlib.suppress(Exception):
-            hold.close()
+            held.close()
         with contextlib.suppress(OSError):
             (out_dir / f"{_HOLD_PREFIX}{_HOLD_ID}.lock").unlink()
     _holds.clear()
@@ -538,7 +539,7 @@ class GridReader:
         # until the files are open, after which each reader has its own handles
         # and a later replacement cannot reach them.
         out_dir = workspace.bronze(dataset)
-        with coherence.refresh_lock(out_dir):
+        with hold(out_dir):
             files = self.acquire(
                 dataset,
                 workspace,
@@ -593,7 +594,7 @@ class GridReader:
             # Held across the cube as well as the acquisition: a cube reads every
             # matched file, so a refresh landing part-way through builds a store
             # from two generations exactly as a plain read would.
-            with coherence.refresh_lock(workspace.bronze(dataset)):
+            with hold(workspace.bronze(dataset)):
                 files = self.acquire(
                     dataset,
                     workspace,

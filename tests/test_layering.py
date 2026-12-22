@@ -162,6 +162,13 @@ def test_the_grid_reader_owns_file_acquisition_without_absorbing_transfer():
     assert "gridfiles" not in deps
 
 
+def test_reading_bronze_does_not_depend_on_replacing_it():
+    """What converts, ingests or opens local files needs the lock, not the transfer code."""
+    assert _imports("bronze") == {"_locking", "atomicwrite", "collections", "meteocsv"}
+    importers = {module for module, deps in _graph().items() if "coherence" in deps}
+    assert importers == {"downloads", "gridfiles"}
+
+
 def test_the_run_state_does_not_depend_on_the_download_engine():
     """``state`` imported ``transfer`` for one filesystem primitive, which is ``atomicwrite`` now.
 

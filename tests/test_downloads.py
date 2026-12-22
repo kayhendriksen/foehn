@@ -17,6 +17,7 @@ import pytest
 from conftest import make_zip
 
 from foehn import coherence, downloads, registry
+from foehn.bronze import MARKER, _lock_path, group_csv_files, read_pending
 from foehn.collections import CLIMATE_NORMALS_ZIP_URL, COLLECTIONS
 from foehn.downloads import download_indoor_zip, download_metadata, download_normals_zip
 from foehn.fetch import FetchError
@@ -505,14 +506,14 @@ def test_a_parameter_renamed_during_a_failed_run_does_not_hold_the_run_back(tmp_
     fake = _fake(_forecast_listing(*before, *run(21, "temp", "rain")))
     fake.fail(f"https://data.geo.admin.ch/x/{run(21, 'rain')[0]}")
     assert registry.download("forecast_local", workspace, fetcher=fake).failed == 1
-    assert [path.name for path in coherence.group_csv_files(bronze, "forecast_local")[()]] == sorted(before)
+    assert [path.name for path in group_csv_files(bronze, "forecast_local")[()]] == sorted(before)
 
     renamed = run(21, "precip", "temp")
     fake = _fake(_forecast_listing(*before, *renamed))
     assert registry.download("forecast_local", workspace, since=since, fetcher=fake).complete
 
     assert _files(bronze) == renamed
-    assert [path.name for path in coherence.group_csv_files(bronze, "forecast_local")[()]] == renamed
+    assert [path.name for path in group_csv_files(bronze, "forecast_local")[()]] == renamed
 
 
 @pytest.mark.parametrize("now", [("precip", "temp"), ("temp",)], ids=["renamed", "withdrawn"])
@@ -534,7 +535,7 @@ def test_a_file_no_longer_listed_leaves_its_run(tmp_path, refresh_failed, now):
     assert registry.download("forecast_local", workspace, fetcher=_fake(_forecast_listing(*run(*now)))).complete
 
     assert _files(bronze) == run(*now)
-    assert coherence.read_pending(bronze) == set()
+    assert read_pending(bronze) == set()
 
 
 def test_a_newer_run_that_is_not_selected_leaves_bronze(tmp_path):
@@ -547,7 +548,7 @@ def test_a_newer_run_that_is_not_selected_leaves_bronze(tmp_path):
     registry.download("forecast_local", Workspace(tmp_path), fetcher=_fake(_forecast_listing(*complete, partial)))
 
     assert _files(bronze) == complete
-    assert coherence.read_pending(bronze) == set()
+    assert read_pending(bronze) == set()
 
 
 @pytest.mark.parametrize("since", [None, "2026-01-01T00:00:00Z"])
@@ -564,7 +565,7 @@ def test_a_run_that_lost_a_file_makes_way_for_the_one_before(tmp_path, since):
         assert registry.download("forecast_local", workspace, since=since, fetcher=fake).complete
 
         assert _files(bronze) == expected
-        assert [path.name for path in coherence.group_csv_files(bronze, "forecast_local")[()]] == expected
+        assert [path.name for path in group_csv_files(bronze, "forecast_local")[()]] == expected
 
 
 def test_a_forecast_listing_with_no_runs_prunes_nothing(tmp_path):
@@ -652,7 +653,6 @@ def test_normals_zip_extracts_files(tmp_path):
 
 def test_a_zip_download_holds_the_dataset_lock_while_it_publishes(tmp_path):
     """A conversion holds that lock while it reads, and publication replaces the directory it reads."""
-    from foehn import coherence
     from foehn._locking import is_held
 
     out_dir = tmp_path / "bronze" / "climate_normals"
@@ -660,7 +660,7 @@ def test_a_zip_download_holds_the_dataset_lock_while_it_publishes(tmp_path):
     fake = _fake()
 
     def stream(url, path):
-        held.append(is_held(coherence._lock_path(out_dir)))
+        held.append(is_held(_lock_path(out_dir)))
         path.write_bytes(make_zip({"sample.txt": b"data"}))
 
     fake.stream_hook = stream
@@ -1018,7 +1018,7 @@ def test_a_complete_grid_download_leaves_nothing_marked(tmp_path):
     )
 
     assert not coherence.blocked(out_dir, names)
-    assert not (out_dir / coherence.MARKER).exists()
+    assert not (out_dir / MARKER).exists()
 
 
 def test_one_failed_file_costs_only_itself_on_the_next_run(tmp_path):
@@ -1197,7 +1197,6 @@ def test_older_listing_cannot_prune_a_concurrent_download(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
-    from foehn import coherence
     from foehn._locking import is_held
 
     listed, resume = Event(), Event()
@@ -1222,7 +1221,7 @@ def test_older_listing_cannot_prune_a_concurrent_download(tmp_path):
         try:
             assert listed.wait(5)
             # The first run owns the listing it will use to prune.
-            assert is_held(coherence._lock_path(bronze))
+            assert is_held(_lock_path(bronze))
             second = pool.submit(registry.download, "smn", workspace, fetcher=newer)
         finally:
             resume.set()
@@ -1410,6 +1409,7 @@ def test_a_killed_grid_refresh_fetches_only_the_rest(tmp_path, how):
 import os, sys, time
 from pathlib import Path
 from foehn import coherence, registry
+from foehn.bronze import read_pending
 from foehn.gridfiles import ensure_grid_files
 from foehn.workspace import Workspace
 from tests.fakes import InMemoryFetcher, stac_item
@@ -1423,7 +1423,7 @@ last = urls[-1].rsplit("/", 1)[-1]
 def stream(url, path):
     if url == urls[-1]:
         deadline = time.monotonic() + 20
-        while coherence.read_pending(workspace.bronze("surface_derived_grid")) != {last}:
+        while read_pending(workspace.bronze("surface_derived_grid")) != {last}:
             if time.monotonic() > deadline:
                 os._exit(3)
             time.sleep(0.01)
@@ -1541,12 +1541,12 @@ def test_an_interrupted_forced_refresh_repeats_only_what_it_did_not_reach(tmp_pa
         registry.download("smn", workspace, workers=1, force=True, fetcher=fake)
 
     assert set(load_etags(workspace)) == set(urls[:-1])
-    assert coherence.read_pending(workspace.bronze("smn")) == {urls[-1].rsplit("/", 1)[-1]}
+    assert read_pending(workspace.bronze("smn")) == {urls[-1].rsplit("/", 1)[-1]}
 
     fake.errors.clear()
     result = registry.download("smn", workspace, workers=1, fetcher=fake)
     assert result.filenames == [urls[-1].rsplit("/", 1)[-1]]
-    assert coherence.read_pending(workspace.bronze("smn")) == set()
+    assert read_pending(workspace.bronze("smn")) == set()
 
 
 @pytest.mark.parametrize("stage", ["metadata", "data"])
@@ -1577,7 +1577,7 @@ def test_a_repair_stays_pending_when_its_etag_could_not_be_saved(tmp_path):
     with patch("foehn.state.write_text", side_effect=OSError("disk full")), pytest.raises(KeyboardInterrupt):
         registry.download("smn", workspace, workers=1, force=True, fetcher=fake)
 
-    assert coherence.read_pending(workspace.bronze("smn")) == {url.rsplit("/", 1)[-1] for url in urls}
+    assert read_pending(workspace.bronze("smn")) == {url.rsplit("/", 1)[-1] for url in urls}
 
 
 def test_a_download_that_cannot_save_its_etags_still_fails(tmp_path):
@@ -1625,15 +1625,15 @@ def test_partial_forecast_runs_do_not_displace_the_complete_one(tmp_path):
         assert registry.download("forecast_local", workspace, fetcher=fake).failed == 1
         listed += urls
 
-    (files,) = coherence.group_csv_files(workspace.bronze("forecast_local"), "forecast_local").values()
+    (files,) = group_csv_files(workspace.bronze("forecast_local"), "forecast_local").values()
     assert [path.name.split(".")[2] for path in files] == ["202612210000"] * 2
 
     # Fetched at last, the newest run is the one to convert; nothing older is left to wait for.
     fake.errors.clear()
     assert registry.download("forecast_local", workspace, fetcher=fake).failed == 0
-    (files,) = coherence.group_csv_files(workspace.bronze("forecast_local"), "forecast_local").values()
+    (files,) = group_csv_files(workspace.bronze("forecast_local"), "forecast_local").values()
     assert [path.name.split(".")[2] for path in files] == ["202612210600"] * 2
-    assert coherence.read_pending(workspace.bronze("forecast_local")) == set()
+    assert read_pending(workspace.bronze("forecast_local")) == set()
 
 
 @pytest.mark.parametrize("known_unfinished", [True, False])
@@ -1659,13 +1659,13 @@ def test_a_pruning_that_was_interrupted_leaves_no_run_to_convert_by_mistake(tmp_
     with patch.object(Path, "unlink", interrupted), pytest.raises(PermissionError):
         registry.download("forecast_local", workspace, fetcher=fake)
 
-    (files,) = coherence.group_csv_files(bronze, "forecast_local").values()
+    (files,) = group_csv_files(bronze, "forecast_local").values()
     assert [path.name.split(".")[2] for path in files] == ["202612210000"] * 3
 
     # The next run finishes the job, and nothing is left waiting.
     assert registry.download("forecast_local", workspace, fetcher=fake).complete
     assert len(_files(bronze)) == 3
-    assert coherence.read_pending(bronze) == set()
+    assert read_pending(bronze) == set()
 
 
 @pytest.mark.parametrize("stop", [0, 1, 2])
@@ -1684,12 +1684,12 @@ def test_an_interrupted_run_is_not_complete_on_the_strength_of_old_etags(tmp_pat
     fake.fail(urls[names[stop]], KeyboardInterrupt())
     with pytest.raises(KeyboardInterrupt):
         registry.download("forecast_local", workspace, workers=1, fetcher=fake)
-    assert names[stop] in coherence.read_pending(bronze) == set(names) - set(_files(bronze))
-    assert coherence.group_csv_files(bronze, "forecast_local") == {}
+    assert names[stop] in read_pending(bronze) == set(names) - set(_files(bronze))
+    assert group_csv_files(bronze, "forecast_local") == {}
 
     fake.errors.clear()
     assert registry.download("forecast_local", workspace, fetcher=fake).complete
-    (files,) = coherence.group_csv_files(bronze, "forecast_local").values()
+    (files,) = group_csv_files(bronze, "forecast_local").values()
     assert [path.name for path in files] == names
 
 
@@ -1708,12 +1708,12 @@ def test_a_withdrawn_file_that_could_not_be_deleted_is_not_converted(tmp_path, o
     fake = _fake(_forecast_listing(*run(*now)))
     with patch.object(downloads, "_delete", side_effect=PermissionError("in use")), pytest.raises(PermissionError):
         registry.download("forecast_local", workspace, fetcher=fake)
-    assert coherence.group_csv_files(bronze, "forecast_local") == {}
+    assert group_csv_files(bronze, "forecast_local") == {}
 
     assert registry.download("forecast_local", workspace, fetcher=fake).complete
-    (files,) = coherence.group_csv_files(bronze, "forecast_local").values()
+    (files,) = group_csv_files(bronze, "forecast_local").values()
     assert [path.name for path in files] == _files(bronze) == run(*now)
-    assert coherence.read_pending(bronze) == set()
+    assert read_pending(bronze) == set()
 
 
 def test_a_run_whose_pruning_was_interrupted_is_downloaded_whole_once_selected(tmp_path):
@@ -1734,7 +1734,7 @@ def test_a_run_whose_pruning_was_interrupted_is_downloaded_whole_once_selected(t
 
     assert _files(bronze) == sorted(url.rsplit("/", 1)[1] for url in second)
     assert damaged.read_bytes() != b"damaged"
-    assert coherence.read_pending(bronze) == set()
+    assert read_pending(bronze) == set()
 
 
 # --- One filename, several addresses ---
