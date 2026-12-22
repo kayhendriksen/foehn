@@ -462,7 +462,7 @@ def group_csv_paths(csv_files: list[Path], collection_key: str) -> dict[tuple[st
     collapse into a single unkeyed group.
 
     Names only, so a remote listing groups as well as a directory does; for what
-    Bronze holds, use :func:`foehn.coherence.group_csv_files`.
+    Bronze holds, use :func:`foehn.bronze.group_csv_files`.
     """
     csv_files = [f for f in csv_files if "_meta_" not in f.name]
     if kind(collection_key) is DatasetKind.ARCHIVE_CSV:

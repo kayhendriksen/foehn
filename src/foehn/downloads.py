@@ -19,6 +19,7 @@ from typing import Any
 from foehn import coherence
 from foehn._urls import asset_filename
 from foehn.assets import Asset, assets_of, collection_assets, latest_run_of, select
+from foehn.bronze import read_pending
 from foehn.collections import (
     CLIMATE_NORMALS_ZIP_URL,
     COLLECTIONS,
@@ -151,7 +152,7 @@ def prune_other_runs(out_dir: Path, listed: list[Asset]) -> list[str]:
         coherence.mark(out_dir, [path.name for path in paths])
     deleted = _delete(paths)
     # Nor does anything wait for those that never arrived.
-    coherence.clear(out_dir, [name for name in coherence.read_pending(out_dir) or () if left_over(name)])
+    coherence.clear(out_dir, [name for name in read_pending(out_dir) or () if left_over(name)])
     return deleted
 
 

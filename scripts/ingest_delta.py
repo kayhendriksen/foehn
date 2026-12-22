@@ -40,7 +40,8 @@ from typing import TYPE_CHECKING
 import polars as pl
 import polars.selectors as cs
 
-from foehn import coherence, registry
+from foehn import registry
+from foehn.bronze import group_csv_files, hold, is_present
 from foehn.collections import GRANULARITY_LABELS, RADAR_SUFFIXES, ROLLING_TIME_SLICES, DatasetKind, kind
 from foehn.meteocsv import (
     combine_frames,
@@ -298,7 +299,7 @@ def _ingest_collection(
     Returns how many tables were written, skipped, and failed.
     """
     metadata_types = load_metadata_types(csv_dir)
-    groups = coherence.group_csv_files(csv_dir, key)
+    groups = group_csv_files(csv_dir, key)
 
     tally = _ingest_metadata(spark, key, csv_dir, catalog, schema)
     tally += _retire_delta(spark, key, csv_dir, catalog, schema)
@@ -457,7 +458,7 @@ def _ingest_climate_normals(spark: SparkSession, bronze_base: Path, catalog: str
     try:
         # Archive refreshes replace the entire directory. List and read it
         # under one lock, including the gap between the two publication renames.
-        with coherence.refresh_lock(txt_dir):
+        with hold(txt_dir):
             txt_files = sorted(txt_dir.glob("*.txt"))
             if not txt_files:
                 print("  --  climate_normals           skipped (no TXT files)", flush=True)
@@ -564,12 +565,12 @@ def main() -> None:
             continue
 
         csv_dir = workspace.bronze(key)
-        if not csv_dir.exists():
+        if not is_present(csv_dir):
             print(f"  --  {key:25s}   skipped (no data)", flush=True)
             total += Tally(skipped=1)
             continue
 
-        with coherence.refresh_lock(csv_dir):
+        with hold(csv_dir):
             total += _ingest_collection(
                 spark,
                 key,

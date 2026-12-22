@@ -19,7 +19,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
-from foehn import coherence
+from foehn.bronze import group_csv_files, hold, is_present
 from foehn.collections import (
     COLLECTION_META,
     COLLECTIONS,
@@ -519,11 +519,10 @@ def convert(dataset: str, workspace: Workspace) -> int:
     """
     converter = spec(dataset).convert
     bronze = workspace.bronze(dataset)
-    # Nothing downloaded means nothing to convert, and the lock would create
-    # the directory it guards.
-    if converter is None or not bronze.is_dir():
+    # Nothing downloaded means nothing to convert, and the lock would leave a file.
+    if converter is None or not is_present(bronze):
         return 0
-    with coherence.refresh_lock(bronze):
+    with hold(bronze):
         return converter(dataset, workspace)
 
 
@@ -533,7 +532,7 @@ def has_sources(dataset: str, workspace: Workspace) -> bool:
     Parquet on disk does not say so: it outlives the Bronze it was built from.
     """
     bronze = workspace.bronze(dataset)
-    return bool(coherence.group_csv_files(bronze, dataset)) or any(bronze.glob("*.txt"))
+    return bool(group_csv_files(bronze, dataset)) or any(bronze.glob("*.txt"))
 
 
 def tabular_datasets() -> list[str]:

@@ -39,6 +39,11 @@ Delta once they have stayed unlisted for seven days, so one incomplete listing
 cannot retire an output. Nor can missing local files alone; historical and
 unsliced groups are kept.
 
+The `bronze` module is for code that only reads, converts or removes these files.
+Its `hold` is the lock a refresh and a reader share, and it puts back a ZIP
+**Dataset** whose publication was killed half-way. It imports no transfer code. What
+replaces files, and records which are pending, is in `coherence` and its callers.
+
 ### Fetcher
 
 The module that owns every HTTP call foehn makes to MeteoSwiss. Retry policy,

@@ -235,6 +235,12 @@ def _recover_directory(path: Path, backup_path: Path) -> None:
         _remove_tree(backup_path)
 
 
+def recoverable(path: Path) -> bool:
+    """Whether a publication of *path* was stopped with the previous version set aside."""
+    path = path.resolve()  # where staged_directory puts the backup
+    return path.with_name(_BACKUP_PREFIX + path.name).exists()
+
+
 def recover_directory(path: Path) -> None:
     """Restore a directory publication interrupted between its two renames.
 
@@ -314,4 +320,12 @@ def write_text(path: Path, text: str, *, mode: int | None = None, durable: bool 
     write_bytes(path, text.encode("utf-8"), mode=mode, durable=durable)
 
 
-__all__ = ["PRIVATE_FILE_MODE", "recover_directory", "staged", "staged_directory", "write_bytes", "write_text"]
+__all__ = [
+    "PRIVATE_FILE_MODE",
+    "recover_directory",
+    "recoverable",
+    "staged",
+    "staged_directory",
+    "write_bytes",
+    "write_text",
+]
