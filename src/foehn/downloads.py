@@ -40,6 +40,7 @@ from foehn.transfer import (
     refuse_a_shared_directory,
     skip_except,
     stream_to_disk,
+    upstream_revision,
 )
 from foehn.workspace import Workspace
 
@@ -376,17 +377,23 @@ def stac_download(
             _mark_refresh(
                 out_dir, wanted, run_skip, forced, coherent=coherent, whole_run=latest_run and etags, force=force
             )
+            # A finished grid file is released on its own, or one failure would cost
+            # every other file of a forecast run again. Only with a date to compare:
+            # without one the next run could not tell it from a later generation.
+            dated = [asset.name for asset in wanted if upstream_revision(asset) is not None] if coherent else []
             try:
-                fetched = fetch_all(
-                    wanted,
-                    out_dir,
-                    fetcher=fetcher,
-                    workers=workers,
-                    write=write,
-                    skip=run_skip,
-                    etags=store,
-                    label=label,
-                )
+                with coherence.releasing(out_dir, dated) as finished:
+                    fetched = fetch_all(
+                        wanted,
+                        out_dir,
+                        fetcher=fetcher,
+                        workers=workers,
+                        write=write,
+                        skip=run_skip,
+                        etags=store,
+                        finished=finished,
+                        label=label,
+                    )
             except BaseException:
                 # Ctrl-C: keep the ETags of the files that finished, or the next
                 # run downloads every one of them again.
@@ -400,6 +407,11 @@ def stac_download(
             # Only a run that finished can say the set is whole again.
             if coherent and fetched.failed == 0:
                 coherence.clear(out_dir, names)
+                # Nor will anything deliver a file that never arrived and is no longer
+                # listed. Left pending, it had offline reads refused for good.
+                if every and (absent := coherence.missing(out_dir)):
+                    listed_names = {asset.name for asset in assets_of(items, suffixes=suffixes)}
+                    coherence.clear(out_dir, sorted(absent - listed_names))
             elif etags:
                 # CSV repairs are independent. Keep only unsuccessful repairs
                 # pending, so one failed station does not refetch its siblings.
