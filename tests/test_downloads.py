@@ -468,17 +468,6 @@ def test_forecast_runs_older_than_the_newest_complete_one_are_removed(tmp_path):
     assert _files(bronze) == sorted(newest)
 
 
-def test_a_partial_newer_run_is_kept_beside_the_complete_one(tmp_path):
-    """The complete run is what conversion uses; the partial one is what the next run finishes."""
-    complete = [f"vnut12.lssw.202607210000.{param}.csv" for param in ("aaa", "bbb")]
-    partial = ["vnut12.lssw.202607210600.aaa.csv"]
-    bronze = _bronze(tmp_path, "forecast_local", "vnut12.lssw.202607200000.aaa.csv", *partial)
-
-    registry.download("forecast_local", Workspace(tmp_path), fetcher=_fake(_forecast_listing(*complete, *partial)))
-
-    assert _files(bronze) == sorted([*complete, *partial])
-
-
 @pytest.mark.parametrize("since", [None, "2026-07-21T00:00:00Z"], ids=["full", "incremental"])
 def test_a_parameter_renamed_during_a_failed_run_does_not_hold_the_run_back(tmp_path, since):
     """The old name was awaited for good, and the run before it, the only usable one, was deleted."""
@@ -524,8 +513,8 @@ def test_a_file_no_longer_listed_leaves_its_run(tmp_path, refresh_failed, now):
     assert coherence.read_pending(bronze) == set()
 
 
-def test_a_newer_unfinished_run_still_waits_for_what_it_misses(tmp_path):
-    """Only the run a download settles on is settled: a partial one would pass for complete."""
+def test_a_newer_run_that_is_not_selected_leaves_bronze(tmp_path):
+    """Half downloaded, it is fetched again once it is whole. Left there, it could pass for the usual size."""
     complete = [f"vnut12.lssw.202607210000.{param}.csv" for param in ("aaa", "bbb")]
     partial, missing = "vnut12.lssw.202607210600.aaa.csv", "vnut12.lssw.202607210600.bbb.csv"
     bronze = _bronze(tmp_path, "forecast_local", partial)
@@ -533,7 +522,25 @@ def test_a_newer_unfinished_run_still_waits_for_what_it_misses(tmp_path):
 
     registry.download("forecast_local", Workspace(tmp_path), fetcher=_fake(_forecast_listing(*complete, partial)))
 
-    assert coherence.read_pending(bronze) == {missing}
+    assert _files(bronze) == complete
+    assert coherence.read_pending(bronze) == set()
+
+
+@pytest.mark.parametrize("since", [None, "2026-01-01T00:00:00Z"])
+def test_a_run_that_lost_a_file_makes_way_for_the_one_before(tmp_path, since):
+    """``load`` went back to the older run, and the tables kept the newer one with the withdrawn file in it."""
+    earlier, later = (
+        [f"vnut12.lssw.20260721{hour}00.{param}.csv" for param in ("rain", "temp")] for hour in ("00", "06")
+    )
+    bronze, workspace = tmp_path / "bronze" / "forecast_local", Workspace(tmp_path)
+    listings = {"all": [*earlier, *later], "withdrawn": [*earlier, later[1]]}
+
+    for listing, expected in (("all", later), ("withdrawn", earlier), ("all", later)):
+        fake = _fake(_forecast_listing(*listings[listing]))
+        assert registry.download("forecast_local", workspace, since=since, fetcher=fake).complete
+
+        assert _files(bronze) == expected
+        assert [path.name for path in coherence.group_csv_files(bronze, "forecast_local")[()]] == expected
 
 
 def test_a_forecast_listing_with_no_runs_prunes_nothing(tmp_path):

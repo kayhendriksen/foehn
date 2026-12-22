@@ -40,7 +40,7 @@ from foehn.convert import (
 from foehn.downloads import (
     download_indoor_zip,
     download_normals_zip,
-    prune_superseded_runs,
+    prune_other_runs,
     prune_unlisted_rolling,
     stac_download,
 )
@@ -126,7 +126,7 @@ _download_forecast_csv = stac_download(
     # Forecast filenames carry no time slice; the newest run bounds them instead.
     latest_run=True,
     with_metadata=True,
-    prune=prune_superseded_runs,
+    prune=prune_other_runs,
 )
 
 _download_netcdf = stac_download(

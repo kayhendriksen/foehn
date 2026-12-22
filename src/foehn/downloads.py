@@ -122,41 +122,35 @@ def prune_unlisted_rolling(out_dir: Path, listed: list[Asset]) -> list[str]:
     )
 
 
-def prune_superseded_runs(out_dir: Path, listed: list[Asset]) -> list[str]:
-    """Leave of the Forecast run this download selected what is listed, and nothing older.
+def prune_other_runs(out_dir: Path, listed: list[Asset]) -> list[str]:
+    """Leave of the forecasts exactly the run this download selected, which is what ``load`` returns.
 
     That run is the newest complete one in the full listing, and a clean run has
-    just put all of it in Bronze — so it is what conversion and ingestion read,
-    and nothing reads an older one. Anchored on the listing rather than on what
-    Bronze holds: on disk, a couple of partial runs left by failed downloads can
-    outnumber the complete one and pass for "typical", and deleting by that
-    measure would delete the run that is actually whole. A partial run *newer*
-    than the selection is kept: it is what the next download finishes.
-
-    A file of the selected run that is no longer listed was renamed or withdrawn
-    since. ``load`` does not read it, so a table built from Bronze must not either,
-    and waiting for one that never arrived would keep the run unfinished for good.
+    just put all of it in Bronze. Conversion and ingestion choose again from what
+    Bronze holds, by size alone, and anything else there can win: a couple of
+    partial runs left by failed downloads, a file of this run renamed or withdrawn
+    since, or a newer run MeteoSwiss took files out of after it was downloaded. One
+    that is selected again later is downloaded again.
     """
-    keep_from = latest_run_of(listed)
-    if keep_from is None:
+    selected = latest_run_of(listed)
+    if selected is None:
         return []
 
-    names = {asset.name for asset in listed}
+    names = {asset.name for asset in listed if asset.forecast_run == selected}
 
-    def superseded(name: str) -> bool:
-        run = forecast_run_from_filename(name)
-        return run is not None and (run < keep_from or (run == keep_from and name not in names))
+    def left_over(name: str) -> bool:
+        return forecast_run_from_filename(name) is not None and name not in names
 
-    # Those among them that never arrived are not coming any more.
-    coherence.clear(out_dir, [name for name in coherence.read_pending(out_dir) or () if superseded(name)])
-    return _delete([path for path in sorted(out_dir.glob("*.csv")) if superseded(path.name)])
+    # Nothing waits for the ones among them that never arrived.
+    coherence.clear(out_dir, [name for name in coherence.read_pending(out_dir) or () if left_over(name)])
+    return _delete([path for path in sorted(out_dir.glob("*.csv")) if left_over(path.name)])
 
 
 def _prune(prune: Pruner | None, out_dir: Path, listed: list[Asset]) -> None:
     if prune is None or not out_dir.is_dir():
         return
     if removed := prune(out_dir, listed):
-        logger.info("  Removed %d file(s) no longer published, or replaced by a newer run", len(removed))
+        logger.info("  Removed %d file(s) no longer published, or of another forecast run", len(removed))
 
 
 def _forget_other_sources(store: dict[str, str], wanted: list[Asset], collection_id: str) -> None:

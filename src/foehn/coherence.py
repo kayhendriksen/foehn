@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -47,7 +48,16 @@ LOCK = ".foehn-refresh.lock"
 
 
 def _lock_path(out_dir: Path) -> Path:
-    return out_dir.parent / f".{out_dir.name}{LOCK}"
+    """Where the lock of *out_dir* is: beside the directory itself, however it is reached.
+
+    Two workspaces can link to one directory, and beside each link they held a
+    lock of their own. Where nothing can be created beside the directory, as with
+    the root of a disk, the place of the link has to do.
+    """
+    real = out_dir.resolve()
+    if real.parent.exists() and not os.access(real.parent, os.W_OK):
+        real = out_dir.parent.resolve() / out_dir.name
+    return real.with_name(f".{real.name}{LOCK}")
 
 
 @contextmanager
@@ -72,6 +82,7 @@ def refresh_lock(out_dir: Path) -> Generator[None]:
     a directory with a file open inside it.
     """
     with reentrant_lock(_lock_path(out_dir)):
+        out_dir = out_dir.resolve()
         # A killed archive publication can leave its complete previous version
         # only in the backup. Recover before mkdir obscures that missing target,
         # and while holding the dataset lock so a second caller cannot race it.

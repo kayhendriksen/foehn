@@ -661,13 +661,35 @@ def test_a_page_without_a_next_link_is_the_last(page):
     assert len(fetcher.items("ch.test.collection")) == 1
 
 
-@pytest.mark.parametrize("assets", [None, [], {"a.csv": None}, {"a.csv": {}}, {"a.csv": {"href": ""}}])
-def test_a_file_listed_without_an_address_is_an_error(assets):
-    """It passed for a withdrawn one, and the copy on disk was deleted."""
-    fetcher, _session = _fetcher_with(_json_response(_page([_item(), {**_item(), "assets": assets}])))
+_A_FILE = "https://data.geo.admin.ch/c/a.csv"
 
-    with pytest.raises(FetchError, match="did not return a page of items"):
+
+@pytest.mark.parametrize(
+    "item",
+    [None, "a", {"id": "a"}]
+    + [{**_item("a"), "assets": assets} for assets in (None, [], {"k": None}, {"k": {}})]
+    + [
+        {**_item("a"), "assets": {"k": {"href": href}, "fine": {"href": _A_FILE}}}
+        for href in (
+            *("", " ", None, 5, "https://data.geo.admin.ch", "https://data.geo.admin.ch/c/", "https://[bad/a.csv"),
+            *("https://data.geo.admin.ch/?f=a.csv", f"{_A_FILE} ", "https://data.geo.admin.ch/c/.a.csv"),
+        )
+    ],
+)
+def test_a_file_listed_without_a_usable_address_is_an_error(item):
+    """It passed for a withdrawn one, and the copy on disk was deleted."""
+    fetcher, _session = _fetcher_with(_json_response(_page([_item(), item])))
+
+    with pytest.raises(FetchError, match="without a usable address"):
         fetcher.items("ch.test.collection")
+
+
+@pytest.mark.parametrize("href", [_A_FILE, f"{_A_FILE}?token=1", "https://data.geo.admin.ch/c/b%C3%BCr.csv"])
+def test_an_address_that_names_a_file_is_accepted(href):
+    item = {**_item(), "assets": {"k": {"href": href}}}
+    fetcher, _session = _fetcher_with(_json_response(_page([item])))
+
+    assert fetcher.items("ch.test.collection") == [item]
 
 
 def test_a_page_that_is_not_a_page_of_items_is_an_error():

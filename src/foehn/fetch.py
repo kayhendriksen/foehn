@@ -28,7 +28,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from foehn import __version__
-from foehn._urls import safe_url, validate_download_href, validate_stac_url
+from foehn._urls import names_a_file, safe_url, validate_download_href, validate_stac_url
 from foehn.atomicwrite import staged
 from foehn.collections import STAC_API_BASE
 
@@ -180,12 +180,12 @@ class _AllowlistedSession(requests.Session):
 def _names_its_files(item: object) -> bool:
     """Whether *item* says where each of its files is, as STAC requires.
 
-    A file listed without an address would pass for one that was withdrawn, and a
-    download deletes those.
+    A file whose address is missing or names no file would pass for one that was
+    withdrawn, and a download deletes those.
     """
     assets = item.get("assets") if isinstance(item, dict) else None
     return isinstance(assets, dict) and all(
-        isinstance(asset, dict) and isinstance(href := asset.get("href"), str) and href for asset in assets.values()
+        isinstance(asset, dict) and names_a_file(asset.get("href")) for asset in assets.values()
     )
 
 
@@ -334,10 +334,13 @@ class HttpFetcher:
                 resp.raise_for_status()
                 data = resp.json()
             features = data.get("features") if isinstance(data, dict) else None
-            if not isinstance(features, list) or not all(_names_its_files(item) for item in features):
+            if not isinstance(features, list):
                 # An error body served with status 200. Read as an empty page, it
                 # ended the walk early and everything after it looked unpublished.
                 raise FetchError(f"{safe_url(url)} did not return a page of items.")
+            if unusable := [item for item in features if not _names_its_files(item)]:
+                name = unusable[0].get("id") if isinstance(unusable[0], dict) else unusable[0]
+                raise FetchError(f"{safe_url(url)} lists {name!r} without a usable address for each of its files.")
             collected.extend(features)
             url = _next_page(data, url)
 

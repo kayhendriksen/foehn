@@ -159,9 +159,9 @@ reporting failures.
 
 After a clean run, the station datasets delete what Bronze no longer needs: a
 `recent` or `now` CSV the collection has stopped listing (a station MeteoSwiss
-dropped), and `forecast_local` runs older than the one just downloaded. A
-`historical` or unsliced file is a record and is kept, and grid datasets are
-never pruned — for radar, Bronze is the archive.
+dropped), and every `forecast_local` run but the one just selected, which is the
+one `load` returns. A `historical` or unsliced file is a record and is kept, and
+grid datasets are never pruned — for radar, Bronze is the archive.
 
 If a whole rolling group stays unlisted upstream for seven days, conversion
 removes its foehn-generated Parquet output once a later successful listing

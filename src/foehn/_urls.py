@@ -71,6 +71,17 @@ def asset_filename(href: str) -> str:
     return _clean_href(href).rsplit("/", 1)[-1]
 
 
+def names_a_file(href: object) -> bool:
+    """Whether *href* is an address that ends in a file name foehn can use."""
+    if not isinstance(href, str) or _AMBIGUOUS_URL_CHARACTERS.search(href):
+        return False
+    try:
+        path = urlsplit(href).path
+    except ValueError:
+        return False
+    return is_plain_filename(asset_filename(path))
+
+
 def is_plain_filename(name: str) -> bool:
     r"""Whether *name* is one ordinary file name, safe to join onto a directory on any OS.
 

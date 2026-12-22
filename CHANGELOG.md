@@ -75,7 +75,8 @@ changes**. The same notes are published with each
   before it is replaced, and cannot be where the downloads themselves go.
 - **A store or download folder reached through a symbolic link stays there.**
   Replacing it, or putting a radar cube back in time order, turned the link into a
-  second copy and left the original as it was.
+  second copy and left the original as it was. Workspaces that link to the same
+  download folder now also share its lock.
 - Radar cubes stay in time order when an older timestep is appended. It used to
   land at the end, and selecting a time range then raised `KeyError`. A cube left
   that way is repaired by the next append. Other groups and files in the store are
@@ -94,7 +95,8 @@ changes**. The same notes are published with each
 - **A listing foehn could not read is an error, not an empty collection.** A
   page without a list of items, or with a link to the next page that leads
   nowhere, ended the listing early and passed for the whole of it, and pages that
-  linked back to one another never ended. `foehn download`
+  linked back to one another never ended. A file listed with an address that names
+  no file passed for a withdrawn one, and the local copy was deleted. `foehn download`
   also no longer records a dataset as checked when its listing comes back empty:
   files published in the meantime were then never downloaded. Python callers who
   keep their own `since` can test the new `DownloadResult.complete` for the same.
@@ -103,6 +105,8 @@ changes**. The same notes are published with each
   for the usual size, and wrote a table without the missing parameters. A run is
   also no longer held back by a file MeteoSwiss renamed after it failed to download,
   and a file withdrawn from the current run no longer stays behind as a column.
+  When MeteoSwiss takes files out of the newest run and `load()` goes back to the
+  one before, so do the tables: `foehn download` now keeps only the run it selects.
 - **A failed `--full-refresh` of a ZIP dataset is finished by the next run.** It
   used to be reported as up to date, leaving the damaged files in place. A file
   missing from an extracted archive is restored as well.
