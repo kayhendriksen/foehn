@@ -106,6 +106,48 @@ def test_a_refresh_with_no_backup_to_recover_takes_no_directory_lock(tmp_path):
         assert out_dir.is_dir()
 
 
+def _linked(tmp_path):
+    """One directory on a disk, and a link to it from each of two workspaces."""
+    real = tmp_path / "disk" / "normals"
+    real.mkdir(parents=True)
+    links = [tmp_path / name / "normals" for name in ("one", "two")]
+    for link in links:
+        link.parent.mkdir()
+        link.symlink_to(real, target_is_directory=True)
+    return real, links
+
+
+def test_two_links_to_one_directory_share_its_lock(tmp_path):
+    """Each held a lock of its own, so one could replace what the other was still converting."""
+    from foehn._locking import is_held
+
+    real, (one, two) = _linked(tmp_path)
+
+    with coherence.refresh_lock(one):
+        assert is_held(coherence._lock_path(two))
+        with coherence.refresh_lock(real):  # and it is one lock to this thread, too
+            pass
+
+    assert not is_held(coherence._lock_path(two))
+
+
+def test_the_root_of_a_disk_is_locked_where_it_is_linked(tmp_path):
+    """Nothing can be created beside it, and every download into it would have failed."""
+    _real, (link, _) = _linked(tmp_path)
+
+    with patch("foehn.coherence.os.access", return_value=False), coherence.refresh_lock(link):
+        assert (link.parent / f".normals{coherence.LOCK}").exists()
+
+
+def test_a_link_to_a_directory_that_does_not_exist_yet_creates_it(tmp_path):
+    real, (link, _) = _linked(tmp_path)
+    real.rmdir()
+
+    with coherence.refresh_lock(link):
+        assert real.is_dir()
+    assert link.is_symlink()
+
+
 def test_concurrent_marker_updates_do_not_lose_entries(tmp_path):
     """Two failed refreshes for different matches each record their own names."""
 

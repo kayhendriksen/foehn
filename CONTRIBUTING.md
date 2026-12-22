@@ -87,10 +87,11 @@ the documentation in the same change as the flag.
 
 ## Architecture
 
-Read [`CONTEXT.md`](CONTEXT.md) before changing anything structural. It is the
-glossary of the words foehn uses — **Dataset**, **Collection**, **Dataset kind**,
-**Workspace**, **Fetcher**, **Transfer**, **Reader** — and the record of why the
-modules are split the way they are. In short:
+Read [`GLOSSARY.md`](GLOSSARY.md) and [`ARCHITECTURE.md`](ARCHITECTURE.md) before
+changing anything structural. The first defines the words foehn uses — **Dataset**,
+**Collection**, **Dataset kind**, **Workspace**, **Fetcher**, **Transfer**,
+**Reader** — and the second says how the modules work and why they are split the
+way they are. In short:
 
 | Layer | Modules |
 |---|---|

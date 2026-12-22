@@ -3,7 +3,7 @@
 foehn includes an [MCP server](https://modelcontextprotocol.io) that gives LLMs live access to MeteoSwiss data. It is published on the [MCP Registry](https://registry.modelcontextprotocol.io).
 
 <p align="center">
-  <img src="../assets/mcp_demo.png" alt="Daily weather in Bern, powered by foehn" width="700">
+  <img src="https://raw.githubusercontent.com/kayhendriksen/foehn/main/assets/mcp_demo.png" alt="Daily weather in Bern, powered by foehn" width="700">
 </p>
 <p align="center">
   <em>Daily weather in Bern, powered by foehn's MCP server and MeteoSwiss open data.</em>
@@ -66,12 +66,13 @@ it on demand — this is also what MCP Registry clients run:
 | `get_points` | Find local-forecast points by name, station or postal code |
 | `get_inventory` | Check data availability per station |
 
-`load_data` returns at most 500 rows, and `load_data` and `describe_data` may
-each download at most 1 GB. MeteoSwiss publishes one file per station and time
+`load_data` returns at most 500 rows, and `load_data`, `describe_data` and
+`aggregate_data` may each download at most 1 GB. MeteoSwiss publishes one file per station and time
 slice, and the `year`, `month` and date filters trim rows only after a file is
 downloaded, so a call's cost is set by `station`, `frequency` and `time_slice`.
 A call over the budget is refused with an error naming them, so the model can
-narrow it and try again, and the server never runs out of memory.
+narrow it and try again. The budget limits what one call downloads, not the
+memory it needs once parsed, or what several calls at the same time add up to.
 
 `aggregate_data` answers summary questions — "mean July temperature per year in
 Bern", "the 10 hottest days at Zurich" — without sending the rows to the model.
@@ -84,7 +85,7 @@ A sum with no observed values is `null`. Rankings use the full precision of each
 statistic before rounding the displayed result.
 
 `load_data`, `aggregate_data`, `get_inventory` and `get_points` return one page at a time — at
-most 500 rows, 50 by default for `load_data` and 100 for the other two — with
+most 500 rows, 50 by default for `load_data` and 100 for the other three — with
 `total`, `has_more` and `next_offset`; pass `offset` to get the next page. A full
 listing (about 19,500 inventory rows for `smn`, 5,800 forecast points) would
 otherwise overflow a model's context window. `get_inventory` also filters by

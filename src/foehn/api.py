@@ -88,9 +88,9 @@ def download(
         since: ISO timestamp for incremental updates — only assets updated after
             it are fetched. This function does not track state itself: pass the
             previous run's timestamp, or use the ``foehn download`` CLI, which
-            keeps one per dataset and time slice in ``_last_run.json`` and only
-            advances a dataset's when that dataset fully succeeds. Must carry a
-            timezone; it is compared as an instant, not as text.
+            keeps one per dataset and time slice in ``_last_run.json``. Move yours
+            forward only when ``result.complete`` is true, as the CLI does. Must
+            carry a timezone; it is compared as an instant, not as text.
         workers: Concurrent HTTP downloads (default $default_workers).
         force: Re-download every selected file even when the local copy looks
             up to date: no freshness check, and no stored ETag sent, so a
@@ -99,8 +99,9 @@ def download(
 
     Returns:
         DownloadResult summarising the download. Use ``result.downloaded > 0``
-        to gate expensive downstream processing and ``result.failed`` to detect
-        partial failures.
+        to gate expensive downstream processing, ``result.failed`` to detect
+        partial failures, and ``result.complete`` before moving ``since`` forward:
+        it is false after a failure and after a listing that came back empty.
     """
     # Each kind knows its own download path, including the grid kinds, which have
     # no Parquet stage but still fetch their raw assets so the Python API mirrors
@@ -486,6 +487,11 @@ def to_zarr(
             different one.
             Replacement mode is staged; ``"a"`` writes in place so its work and
             temporary disk use scale with the new data, without rollback on interruption.
+            ``"a"`` only adds: timesteps later than the store's last, or variables
+            on the same coordinates. Anything that would change what the store
+            holds raises ValueError, except that a radar cube also takes revised
+            and older timesteps. In every mode, a ``store`` path holding something
+            other than a Zarr store is refused.
         stack: Assemble the matched files into one cube, using whichever method
             the dataset's kind uses — radar stacks CombiPrecip timesteps into a
             ``(time, y, x)`` cube incrementally (dask-free, one timestep in

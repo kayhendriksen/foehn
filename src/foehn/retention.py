@@ -18,8 +18,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from foehn.atomicwrite import write_text
+from foehn.coherence import group_csv_files
 from foehn.collections import GRANULARITY_LABELS, ROLLING_TIME_SLICES
-from foehn.meteocsv import group_csv_files, group_csv_paths
+from foehn.meteocsv import group_csv_paths
 from foehn.state import parse_instant
 
 _LISTING = ".foehn-rolling-listing.json"
@@ -68,8 +69,6 @@ def record_listing(bronze: Path, names: list[str], *, now: datetime | None = Non
 
     Unreadable earlier evidence restarts every wait rather than shortening one.
     """
-    if not names:
-        return
     now = now or datetime.now(UTC)
     listed = set(names)
     earlier = _read(bronze)

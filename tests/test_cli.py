@@ -1,13 +1,23 @@
 """Tests for the CLI argument handling."""
 
+import os
+import re
 from datetime import datetime
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import polars as pl
 import pytest
 
-from foehn import registry
+import foehn
+from foehn import cli, registry
 from foehn.cli import main
+from foehn.collections import COLLECTIONS, STAC_API_BASE
+from foehn.fetch import FetchError, HttpFetcher
+from foehn.state import load_cursor, load_etags
+from foehn.transfer import DownloadResult
+from foehn.workspace import Workspace
+from tests.fakes import InMemoryFetcher, stac_collection, stac_item
 
 # The CLI no longer knows which handler serves which dataset — the registry does.
 # What is left to stub is the registry's two entry points plus the C6 climate
@@ -29,9 +39,8 @@ def _start_mocks():
         mocks[name.split(".")[-1]] = mock
     mocks["load_cursor"].return_value = None
     mocks["convert"].return_value = 0
-    # cmd_download reads result.failed from each download call to gate its cursor;
-    # give the download mock a clean (0-failure) DownloadResult by default.
-    mocks["download"].return_value.failed = 0
+    # cmd_download gates each dataset's cursor on the result it is handed.
+    mocks["download"].return_value = DownloadResult()
     return mocks, patchers
 
 
@@ -420,7 +429,6 @@ def test_a_dataset_that_fails_outright_does_not_stop_the_rest(tmp_path, capsys):
     which depends on this one — then skipped the whole day.
     """
     from foehn.fetch import FetchError
-    from foehn.transfer import DownloadResult
 
     def download(dataset, *_args, **_kwargs):
         if dataset == "smn_precip":
@@ -458,6 +466,23 @@ def test_an_interrupt_still_stops_the_whole_download(tmp_path, capsys):
 
     assert code == 130
     assert [c.args[0] for c in downloaded.call_args_list] == ["smn"]
+
+
+def test_an_interrupt_stops_the_download_even_when_its_progress_cannot_be_saved(tmp_path, capsys):
+    """A full disk replaced the interrupt with an OSError, read as one Dataset's failure."""
+    fake = InMemoryFetcher()
+    fake.any_items = [stac_item("tst", "https://data.geo.admin.ch/ogd-smn_tst_d_recent.csv")]
+    fake.any_collection = {"assets": {}}
+    with (
+        patch("foehn.cli.default_fetcher", return_value=fake),
+        patch("foehn.downloads.fetch_all", side_effect=KeyboardInterrupt) as fetched,
+        patch("foehn.state.write_text", side_effect=OSError(28, "No space left on device")),
+    ):
+        code, _, err = _main(["download", "smn", "pollen", "--data-dir", str(tmp_path)], capsys)
+
+    assert code == 130
+    assert fetched.call_count == 1
+    assert "Could not save the progress of smn" in err
 
 
 def test_each_clean_dataset_advances_its_own_cursor(tmp_path):
@@ -931,7 +956,7 @@ def test_the_librarys_log_goes_to_stderr_never_stdout(tmp_path, capsys):
     def download(*_args, **_kwargs):
         logging.getLogger("foehn.transfer").info("  [1/1] Downloaded: x.csv")
         logging.getLogger("foehn.transfer").warning("  Failed: y.csv")
-        return type("Result", (), {"failed": 0})()
+        return DownloadResult()
 
     with patch("foehn.registry.download", side_effect=download), patch("foehn.registry.convert", return_value=0):
         code, out, err = _main(["download", "smn", "--data-dir", str(tmp_path)], capsys)
@@ -947,7 +972,7 @@ def test_a_logged_error_is_labelled_and_survives_double_quiet(tmp_path, capsys):
 
     def download(*_args, **_kwargs):
         logging.getLogger("foehn.transfer").error("disk full")
-        return type("Result", (), {"failed": 0})()
+        return DownloadResult()
 
     with patch("foehn.registry.download", side_effect=download), patch("foehn.registry.convert", return_value=0):
         _, out, err = _main(["download", "smn", "-qq", "--data-dir", str(tmp_path)], capsys)
@@ -976,7 +1001,7 @@ def test_quiet_silences_progress_before_or_after_the_subcommand(tmp_path, capsys
 
     def download(*_args, **_kwargs):
         logging.getLogger("foehn.transfer").info("  [1/1] Downloaded: x.csv")
-        return type("Result", (), {"failed": 0})()
+        return DownloadResult()
 
     with patch("foehn.registry.download", side_effect=download), patch("foehn.registry.convert", return_value=0):
         code, out, err = _main([*argv, "--data-dir", str(tmp_path)], capsys)
@@ -1003,7 +1028,7 @@ def test_verbose_shows_the_librarys_debug_log(tmp_path, capsys):
 
     def download(*_args, **_kwargs):
         logging.getLogger("foehn.fetch").debug("GET https://example")
-        return type("Result", (), {"failed": 0})()
+        return DownloadResult()
 
     with patch("foehn.registry.download", side_effect=download), patch("foehn.registry.convert", return_value=0):
         _, _, quiet_err = _main(["download", "smn", "--data-dir", str(tmp_path)], capsys)
@@ -1153,12 +1178,19 @@ def test_a_polars_error_is_one_line_not_a_traceback(capsys):
 # --- to-parquet: isolation, and saying what was converted ---
 
 
+def _bronze_csv(workspace, dataset, name="ber_d_recent"):
+    path = workspace.bronze(dataset) / f"ogd-{dataset}_{name}.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("station_abbr;reference_timestamp;tre200d0\nBER;01.01.2026 00:00;1.5\n", encoding="utf-8")
+
+
 def test_to_parquet_goes_on_after_a_dataset_that_raises(tmp_path, capsys):
     """The first error used to end the run, leaving every later dataset unconverted."""
 
     def convert(dataset, workspace):
         if dataset == "smn":
             raise ValueError("bad CSV")
+        _bronze_csv(workspace, dataset)
         out = workspace.parquet(dataset)
         out.mkdir(parents=True)
         (out / f"{dataset}_d.parquet").touch()
@@ -1178,8 +1210,50 @@ def test_to_parquet_names_the_datasets_it_had_nothing_to_convert_for(tmp_path, c
 
     assert code == 0
     assert "smn: nothing to convert; run 'foehn download smn' first" in err
-    assert "radar_precip: gridded datasets have no Parquet output; use 'foehn to-zarr radar_precip'" in err
+    assert "radar_precip: gridded datasets have no Parquet output" in err
     assert "Parquet files saved to" not in err
+
+
+@pytest.mark.parametrize("dataset", registry.grid_datasets())
+def test_the_to_zarr_command_to_parquet_suggests_is_one_that_runs(dataset, tmp_path, capsys):
+    """It left out ``--match``, which most grid datasets refuse to run without."""
+    _, _, err = _main(["to-parquet", dataset, "--data-dir", str(tmp_path)], capsys)
+    suggested = re.search(r"'foehn (to-zarr [^']+)'", err)
+    assert suggested is not None
+
+    with patch("foehn.grids.GridReader.open_dataset", side_effect=ValueError("reached the reader")) as opened:
+        _main([*suggested[1].split(), "--data-dir", str(tmp_path)], capsys)
+
+    assert opened.call_args.args == (dataset,)
+    assert opened.call_args.kwargs["match"] == "NAME"
+
+
+@pytest.mark.parametrize("bronze", ["absent", "empty", "metadata only"])
+def test_to_parquet_does_not_take_old_output_for_a_conversion(bronze, tmp_path, capsys):
+    """Parquet left over from an earlier run was reported as saved with nothing in Bronze."""
+    workspace = Workspace(tmp_path)
+    if bronze == "empty":
+        workspace.bronze("smn").mkdir(parents=True)
+    elif bronze == "metadata only":
+        _bronze_csv(workspace, "smn", name="meta_stations")
+    old = workspace.parquet("smn") / "smn_d_historical.parquet"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"from an earlier run")
+
+    code, _, err = _main(["to-parquet", "smn", "--data-dir", str(tmp_path)], capsys)
+
+    assert code == 0
+    assert "smn: nothing to convert; run 'foehn download smn' first" in err
+    assert "Parquet files saved to" not in err
+    assert old.read_bytes() == b"from an earlier run"
+
+
+def test_to_parquet_reports_output_that_was_already_current(tmp_path, capsys):
+    _bronze_csv(Workspace(tmp_path), "smn")
+    for _ in range(2):
+        code, _, err = _main(["to-parquet", "smn", "--data-dir", str(tmp_path)], capsys)
+        assert code == 0
+        assert "Parquet files saved to" in err
 
 
 def test_to_parquet_with_nothing_downloaded_says_so_once(tmp_path, capsys):
@@ -1188,3 +1262,257 @@ def test_to_parquet_with_nothing_downloaded_says_so_once(tmp_path, capsys):
     assert code == 0
     assert err.count("nothing to convert") == 1
     assert "Parquet files saved to" not in err
+
+
+# --- list as CSV, whatever the filter leaves ---
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["--category", c] for c in "ACDE"] + [["--format", f] for f in ("CSV", "TXT", "NetCDF", "GRIB2", "HDF5")],
+    ids=lambda argv: argv[1],
+)
+def test_list_csv_works_for_every_filter(capsys, argv):
+    """No grid dataset has frequencies, and a column of only empty lists would not join."""
+    import io
+
+    import foehn
+
+    code, out, _ = _main(["list", *argv, "--output-format", "csv"], capsys)
+
+    assert code == 0
+    frame = pl.read_csv(io.StringIO(out), infer_schema=False)
+    key = argv[0].removeprefix("--")
+    wanted = [row for row in foehn.list_datasets() if row[key] == argv[1]]
+    assert wanted
+    assert frame["dataset"].to_list() == [row["dataset"] for row in wanted]
+    assert [f or "" for f in frame["frequencies"]] == [",".join(row["frequencies"]) for row in wanted]
+
+
+# --- stdout itself: its encoding, and a reader that has gone ---
+
+
+def _foehn(*argv, **kwargs):
+    import subprocess
+    import sys
+
+    # S603: this interpreter running the package under test, not input.
+    return subprocess.run([sys.executable, "-m", "foehn", *argv], check=False, **kwargs)  # noqa: S603
+
+
+def test_redirected_output_is_utf8_whatever_the_code_page(monkeypatch):
+    """Windows gives a redirected stdout cp1252, which has no box-drawing characters."""
+    import subprocess
+
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
+
+    done = _foehn("list", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    assert (done.returncode, done.stderr) == (0, b"")
+    assert "── A: " in done.stdout.decode("utf-8")
+
+
+def test_a_terminal_keeps_its_encoding_and_loses_only_what_it_lacks(monkeypatch):
+    """UTF-8 sent to a cp1252 terminal would garble the accents it can show."""
+    import io
+    import sys
+
+    class Terminal(io.TextIOWrapper):
+        def isatty(self):
+            return True
+
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", Terminal(raw, encoding="cp1252"))
+    with patch("foehn.cli.metadata", return_value=pl.DataFrame({"name": ["Genève"]})):
+        main(["metadata", "stations", "smn"])
+
+    assert "Genève" in raw.getvalue().decode("cp1252")
+    assert b"??????" in raw.getvalue()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a closed pipe is a different error on Windows")
+@pytest.mark.parametrize("argv", [["list"], ["version"], ["--version"], ["--help"], ["load", "--help"]], ids=" ".join)
+def test_short_output_into_a_closed_pipe_ends_quietly(argv):
+    """It was still buffered when the command finished, so only the interpreter's exit saw the pipe."""
+    import subprocess
+
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        done = _foehn(*argv, stdout=write_end, stderr=subprocess.PIPE)
+    finally:
+        os.close(write_end)
+
+    assert (done.returncode, done.stderr) == (141, b"")
+
+
+def test_a_stdout_the_command_closed_is_not_a_failure(monkeypatch):
+    """The MCP server closes stdout on its way out."""
+    import io
+    import sys
+
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    with patch("foehn.cli.metadata", side_effect=lambda *_: sys.stdout.close() or pl.DataFrame()):
+        main(["metadata", "stations", "smn"])
+
+
+# --- What a listing says about the cursor ---
+
+
+def _smn_item(fetcher, value, updated):
+    href = "https://data.geo.admin.ch/ogd-smn_ber_d_recent.csv"
+    fetcher.add_items(COLLECTIONS["smn"], [stac_item("ber", href, updated=updated)])
+    body = f"station_abbr;reference_timestamp;tre200d0\nBER;01.01.2026 00:00;{value}\n"
+    fetcher.add_body(href, body, etag=f"v{value}")
+
+
+def test_an_empty_listing_does_not_move_the_cursor(fetcher, tmp_path, monkeypatch, capsys):
+    """What was restated before the empty listing is older than a cursor moved past it, and was never fetched."""
+    fetcher.add_collection(COLLECTIONS["smn"], stac_collection(COLLECTIONS["smn"]))
+    days = iter(f"2026-03-0{day}T12:00:00+00:00" for day in (1, 3, 4))
+    monkeypatch.setattr("foehn.cli.run_watermark", lambda: next(days))
+    args = ["download", "smn", "--data-dir", str(tmp_path), "--no-parquet"]
+
+    _smn_item(fetcher, 1, "2026-03-01T00:00:00Z")
+    assert _main(args, capsys)[0] == 0
+    fetcher.add_items(COLLECTIONS["smn"], [])
+    code, _, err = _main(args, capsys)
+    # A season without hail radar is not a failed run.
+    assert code == 0
+    assert "lists no files" in err
+    _smn_item(fetcher, 2, "2026-03-02T00:00:00Z")
+    assert _main(args, capsys)[0] == 0
+
+    assert ";2" in (Workspace(tmp_path).bronze("smn") / "ogd-smn_ber_d_recent.csv").read_text()
+
+
+class _PagedSession:
+    """Serves a two-page smn listing over HTTP, whose second page can be made to fail with a 200."""
+
+    PAGE = "https://data.geo.admin.ch/api/stac/v1/page-2"
+    STATIONS = ("ber", "zur")
+
+    def __init__(self):
+        self.version = 1
+        self.broken = False
+
+    def _json(self, url):
+        smn = COLLECTIONS["smn"]
+        if url == f"{STAC_API_BASE}/collections/{smn}":
+            return stac_collection(smn)
+        if url == self.PAGE and self.broken:
+            return {"code": 500, "description": "try again later"}
+        station = self.STATIONS[url == self.PAGE]
+        href = f"https://data.geo.admin.ch/{smn}/ogd-smn_{station}_d_recent.csv"
+        links = [] if url == self.PAGE else [{"rel": "next", "href": self.PAGE}]
+        return {"features": [stac_item(station, href, updated=f"2026-03-0{self.version}T00:00:00Z")], "links": links}
+
+    def get(self, url, headers=None, **_kwargs):
+        response = MagicMock(status_code=200, headers={"ETag": f"v{self.version}"})
+        if url.endswith(".csv"):
+            response.content = f"version {self.version}".encode()
+            response.status_code = 304 if (headers or {}).get("If-None-Match") == f"v{self.version}" else 200
+        else:
+            response.json.return_value = self._json(url)
+        return response
+
+
+def test_a_listing_that_breaks_off_is_made_up_for_by_the_next_run(tmp_path, monkeypatch, capsys):
+    """From the HTTP response to the files, the cursor and the exit status, through both front ends.
+
+    Taken for the whole listing, the first page alone deleted the other station's
+    file and moved the cursor past the change that station had not been given yet.
+    """
+    session = _PagedSession()
+    http = HttpFetcher()
+    monkeypatch.setattr(http, "_session", lambda: session)
+    monkeypatch.setattr("foehn.fetch._default_fetcher", http)
+    days = iter(f"2026-03-0{day}T12:00:00+00:00" for day in range(1, 5))
+    monkeypatch.setattr("foehn.cli.run_watermark", lambda: next(days))
+    args = ["download", "smn", "--data-dir", str(tmp_path), "--no-parquet"]
+    workspace = Workspace(tmp_path)
+
+    def held():
+        files = {path.name: path.read_text() for path in workspace.bronze("smn").glob("*.csv")}
+        return files, load_etags(workspace), load_cursor(workspace, "smn", ["recent"])
+
+    assert _main(args, capsys)[0] == 0
+    before = held()
+    assert list(before[0].values()) == ["version 1"] * 2
+
+    session.version, session.broken = 2, True
+    code, _, err = _main(args, capsys)
+    assert code == 1
+    assert "did not return a page of items" in err
+    with pytest.raises(FetchError, match="did not return a page of items"):
+        foehn.download("smn", data_dir=tmp_path, since=before[2])
+    assert held() == before
+
+    session.broken = False
+    assert _main(args, capsys)[0] == 0
+    files, _, cursor = held()
+    assert list(files.values()) == ["version 2"] * 2
+    assert cursor != before[2]
+
+
+# --- Options ---
+
+
+@pytest.mark.parametrize(
+    ("argv", "quiet", "verbose"),
+    [
+        (["list"], 0, 0),
+        (["-q", "list"], 1, 0),
+        (["list", "-qq"], 2, 0),
+        (["-q", "list", "-q"], 2, 0),
+        (["-v", "list", "-q"], 1, 1),
+    ],
+)
+def test_counted_flags_add_up_across_the_subcommand(monkeypatch, capsys, argv, quiet, verbose):
+    seen = []
+    monkeypatch.setattr("foehn.cli.cmd_list", lambda args: seen.append((args.quiet, args.verbose)))
+
+    _main(argv, capsys)
+
+    assert seen == [(quiet, verbose)]
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "1.5"])
+def test_a_bad_number_is_described_in_words(capsys, value):
+    code, _, err = _main(["download", "smn", "--workers", value], capsys)
+
+    assert code == 2
+    assert f"must be a positive integer, got {value}" in err
+    assert "_positive_int" not in err
+
+
+# --- Exports ---
+
+
+def test_a_failed_export_keeps_the_previous_file(tmp_path, monkeypatch):
+    out = tmp_path / "out.csv"
+    out.write_text("previous")
+
+    def disk_full(_self, path):
+        Path(path).write_text("half", encoding="utf-8")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pl.DataFrame, "write_csv", disk_full)
+
+    with pytest.raises(OSError, match="disk full"):
+        cli._save_frame(pl.DataFrame({"a": [1]}), out)
+
+    assert out.read_text() == "previous"
+    assert list(tmp_path.iterdir()) == [out]
+
+
+def test_an_export_writes_through_a_link(tmp_path):
+    real = tmp_path / "real.csv"
+    real.write_text("previous")
+    link = tmp_path / "latest.csv"
+    link.symlink_to(real)
+
+    cli._save_frame(pl.DataFrame({"a": [1]}), link)
+
+    assert link.is_symlink()
+    assert real.read_text() == "a\n1\n"

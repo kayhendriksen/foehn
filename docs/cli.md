@@ -46,6 +46,9 @@ foehn load smn --station BER --frequency d --output-format csv > ber.csv
 foehn metadata stations smn --output-format json | jq '.[].name'
 ```
 
+Output redirected to a file or a pipe is always UTF-8, whatever the system's
+locale or `PYTHONIOENCODING` says.
+
 An error is one line on stderr, with a hint where there is one:
 
 ```text
@@ -92,7 +95,7 @@ unless you pass `--output`.
 foehn load smn --station BER --frequency d
 foehn load smn --station BER SMA --frequency d h -n 50
 foehn load smn --station BER --frequency d --year 2026 --month 1 2 3
-foehn load smn --station BER --frequency d --date-from 2025-06-01 --date-to 2025-08-31
+foehn load smn --station BER --frequency d --time-slice historical --date-from 2025-06-01 --date-to 2025-08-31
 foehn load smn --station BER --frequency d --columns tre200d0 rre150d0 --sort desc
 foehn load smn --station BER --frequency d --output-format csv > ber.csv
 foehn load smn --station BER --frequency d --time-slice historical -o ber.parquet
@@ -156,9 +159,9 @@ reporting failures.
 
 After a clean run, the station datasets delete what Bronze no longer needs: a
 `recent` or `now` CSV the collection has stopped listing (a station MeteoSwiss
-dropped), and `forecast_local` runs older than the one just downloaded. A
-`historical` or unsliced file is a record and is kept, and grid datasets are
-never pruned — for radar, Bronze is the archive.
+dropped), and every `forecast_local` run but the one just selected, which is the
+one `load` returns. A `historical` or unsliced file is a record and is kept, and
+grid datasets are never pruned — for radar, Bronze is the archive.
 
 If a whole rolling group stays unlisted upstream for seven days, conversion
 removes its foehn-generated Parquet output once a later successful listing
@@ -250,7 +253,7 @@ foehn to-zarr forecast_icon_ch1 --match=-t_2m-ctrl --stack    # GRIB2 -> (time, 
 |---|---|
 | `--variables` | Restrict to these data variable(s) |
 | `--match` | Keep only source files whose name contains this substring |
-| `--out` | Explicit output path for the .zarr store |
+| `--out` | Explicit output path for the .zarr store. An existing store there is replaced; any other file or non-empty directory is refused |
 | `--stack` | Cube the matched files, by whichever method the dataset's kind uses (radar → time,y,x; GRIB2 → N-D). Takes no value; the v0.4 spellings `--stack auto` and `--stack time` are still accepted and select nothing the kind does not already decide |
 | `--data-dir PATH` | Root data directory; the default store lands under its `zarr/` |
 

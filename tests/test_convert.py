@@ -13,9 +13,12 @@ from unittest.mock import patch
 
 import polars as pl
 import pytest
-from conftest import CLIMATE_SCENARIOS_CSV
+from conftest import CLIMATE_SCENARIOS_CSV, make_zip
 
+import foehn
+from foehn.collections import COLLECTIONS
 from foehn.convert import (
+    ConversionGroup,
     convert_indoor_to_parquet,
     convert_normals_to_parquet,
     convert_preamble_to_parquet,
@@ -24,6 +27,7 @@ from foehn.convert import (
 )
 from foehn.retention import RETIREMENT_GRACE, record_listing
 from foehn.workspace import Workspace
+from tests.fakes import stac_item
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -769,3 +773,50 @@ def test_an_output_whose_recorded_sources_are_garbled_is_rebuilt(tmp_path):
     assert convert_to_parquet("smn", workspace) == 0
 
     assert "station_abbr" in pl.read_parquet(out).columns
+
+
+def test_a_group_that_failed_is_not_counted_as_converted(tmp_path, caplog):
+    """The previous output still standing made the summary call the failure a success."""
+    source = tmp_path / "source.csv"
+    source.write_text("x")
+    out = tmp_path / "out.parquet"
+    out.write_bytes(b"previous")
+
+    with caplog.at_level("INFO", logger="foehn"):
+        assert run_conversions([ConversionGroup(out, [source])], lambda _group: 1, label="smn") == 1
+
+    assert "0 converted" in caplog.text
+
+
+def test_a_station_without_readings_leaves_the_timestamps_dated(tmp_path):
+    """Its header alone turned every timestamp of the table into text."""
+    workspace = Workspace(tmp_path)
+    bronze = workspace.bronze("smn")
+    bronze.mkdir(parents=True)
+    header = "station_abbr;reference_timestamp;tre200d0\n"
+    (bronze / "ogd-smn_ber_d_recent.csv").write_text(header + "BER;01.01.2026 00:00;1.5\n")
+    (bronze / "ogd-smn_zur_d_recent.csv").write_text(header)
+    (bronze / "ogd-smn_meta_parameters.csv").write_text("parameter_shortname;parameter_datatype\ntre200d0;Float\n")
+
+    assert convert_to_parquet("smn", workspace) == 0
+
+    (parquet,) = workspace.parquet("smn").glob("*.parquet")
+    df = pl.read_parquet(parquet)
+    assert df["reference_timestamp"].to_list() == [datetime(2026, 1, 1)]
+    assert df["tre200d0"].to_list() == [1.5]
+
+
+def test_indoor_files_in_folders_are_converted_as_they_are_loaded(fetcher, tmp_path):
+    archive = {"BAS_2030_rcp85_a.csv": _INDOOR_CSV, "folder/BER_2030_rcp85_a.csv": _INDOOR_CSV}
+    href = "https://data.geo.admin.ch/indoor.csv.zip"
+    fetcher.add_items(COLLECTIONS["climate_scenarios_indoor"], [stac_item("archive", href)])
+    fetcher.add_body(href, make_zip({name: text.encode() for name, text in archive.items()}))
+
+    foehn.download("climate_scenarios_indoor", data_dir=tmp_path)
+    foehn.to_parquet("climate_scenarios_indoor", data_dir=tmp_path)
+
+    (parquet,) = Workspace(tmp_path).parquet("climate_scenarios_indoor").glob("*.parquet")
+    converted = pl.read_parquet(parquet).sort("station_abbr", "reference_timestamp")
+    assert converted["station_abbr"].unique().sort().to_list() == ["BAS", "BER"]
+    loaded = foehn.load("climate_scenarios_indoor").sort("station_abbr", "reference_timestamp")
+    assert converted.height == loaded.height

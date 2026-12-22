@@ -32,7 +32,6 @@ Station-level time series in CSV, split into time slices (`historical`, `recent`
 | `radar_derived_grid` | C5 | **Radar-based spatial analyses (hail)** -- gridded hail-day counts (≥2 cm, ≥4 cm) and MESHS/LEHA return-period maps, derived from radar (summer half-year, 2002 onward). | NetCDF (opt-in) |
 | `climate_normals` | C6 | **Station normals** -- 30-year reference averages for 1961--1990 and 1991--2020. Monthly values per station. Ships as a single ZIP rather than a STAC collection, so it downloads and converts but is not available through `load()`. | TXT -> Parquet |
 | `climate_normals_grid` | C7 | **Spatial normals (OGD)** -- unified gridded normals for temperature, precipitation, and sunshine (1961--1990 and 1991--2020) plus radiation and cloud averages (2004--2020), monthly and yearly. | NetCDF (opt-in) |
-| `climate_normals_*` | C7 | **Spatial normals (legacy)** -- gridded 30-year reference maps for precipitation, sunshine, and temperature (both reference periods). | NetCDF / GeoTIFF (opt-in) |
 | `climate_scenarios` | C8 | **CH2025 local scenarios** -- daily station-level climate projections, one column per climate model. Dates are a nominal 30-year period (0001--0030 on a 365-day calendar), not real calendar dates. | CSV -> Parquet |
 | `climate_scenarios_grid` | C9 | **CH2025 gridded scenarios** -- spatially gridded climate projections. | NetCDF (opt-in) |
 | `climate_scenarios_indoor` | -- | **CH2025 indoor climate** -- hourly indoor-climate scenario series per station, scenario (RCP), and variant, delivered as a single ZIP of CSVs. | CSV -> Parquet |
@@ -68,7 +67,7 @@ GRIB2 forecast and analysis collections are large and require `--grids` to downl
 MeteoSwiss retired the standalone `hail_hazard_*` collections; the hail grain size return-period grids are now assets on `radar_derived_grid` (C5), under its `archive-ch` item. Select one with `match`:
 
 ```python
-foehn.describe_grid("radar_derived_grid", match="returnperiod050yleha1")
+foehn.open_dataset("radar_derived_grid", match="returnperiod050yleha1")
 ```
 
 Return periods are `002`, `005`, `010`, `020`, `030`, `050`, `070`, and `100` years, each in a `leha1` (grain size) and a `meshs` variant. The same item also carries hail-day grids (`haildays*`, 2 cm and 4 cm thresholds).

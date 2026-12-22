@@ -24,7 +24,7 @@ from foehn import coherence
 from foehn.assets import Asset, assets_of, other_extensions
 from foehn.collections import COLLECTIONS
 from foehn.fetch import Fetcher, FetchError, worker_pool
-from foehn.transfer import already_current, fetch_all
+from foehn.transfer import already_current, fetch_all, skip_except, upstream_revision
 from foehn.workspace import Workspace
 
 logger = logging.getLogger(__name__)
@@ -56,6 +56,11 @@ _LISTING_WORKERS = 16
 # A sanity bound on the split: an extent wider than this many windows is not
 # the rolling forecast window this is for, so it is walked the plain way.
 _MAX_LISTING_WINDOWS = 400
+
+
+def _as_utc(moment: datetime) -> datetime:
+    """*moment* in UTC, which is what STAC means by a time that names no offset."""
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
 
 
 def _stac_instant(moment: datetime) -> str:
@@ -92,10 +97,7 @@ def _temporal_extent(collection: dict[str, Any]) -> tuple[datetime, datetime] | 
     """The collection's published ``[start, end]``, or None if it states none."""
     try:
         start, end = collection["extent"]["temporal"]["interval"][0]
-        bounds = (
-            datetime.fromisoformat(start),
-            datetime.fromisoformat(end),
-        )
+        bounds = (_as_utc(datetime.fromisoformat(start)), _as_utc(datetime.fromisoformat(end)))
     except (KeyError, IndexError, TypeError, ValueError, AttributeError):
         return None
     return bounds if bounds[0] <= bounds[1] else None
@@ -232,7 +234,15 @@ def _grid_assets(
     Returns the matching assets plus the other extensions seen, which feed the
     "available asset types" hint when nothing matches.
     """
-    matched = assets_of(items, suffixes=suffixes, contains=match)
+    # One file listed under two keys is one file, or it would exceed a one-file cap.
+    # Of what the two say, the latest revision counts: by the other one, a local
+    # copy from before it would pass for current.
+    newest: dict[str, tuple[datetime, Asset]] = {}
+    for asset in assets_of(items, suffixes=suffixes, contains=match):
+        revision = upstream_revision(asset) or datetime.min.replace(tzinfo=UTC)
+        if asset.href not in newest or revision > newest[asset.href][0]:
+            newest[asset.href] = (revision, asset)
+    matched = [asset for _, asset in newest.values()]
     other_exts = {ext for ext in other_extensions(items) if not ext.endswith(suffixes)}
     return matched, other_exts
 
@@ -353,17 +363,9 @@ def _refresh(
     names = [asset.name for asset in matched]
     cached = [out_dir / name for name in names]
 
-    # Files a previous run left at an unknown generation have to be fetched
-    # again whatever the freshness rule says. When a Collection omits ``updated``
-    # — or states it in a form that will not parse — every local file counts as
-    # current, the refresh skips the lot, and clearing the marker on that
-    # "success" released the mix untouched.
-    forced = coherence.blocked(out_dir, names)
-    skip = (
-        already_current
-        if not forced
-        else (lambda asset, path: path.name not in forced and already_current(asset, path))
-    )
+    # Files a previous run left at an unknown generation are fetched again
+    # whatever the freshness rule says.
+    skip = skip_except(already_current, coherence.blocked(out_dir, names))
 
     # Marked before a byte moves. A process killed outright between publishing
     # one file and the next never reaches an exception handler, so a marker

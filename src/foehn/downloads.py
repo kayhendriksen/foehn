@@ -8,13 +8,16 @@ one whichever path a kind takes.
 
 from __future__ import annotations
 
+import contextlib
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from foehn import coherence
+from foehn._urls import asset_filename
 from foehn.assets import Asset, assets_of, collection_assets, latest_run_of, select
 from foehn.collections import (
     CLIMATE_NORMALS_ZIP_URL,
@@ -34,6 +37,8 @@ from foehn.transfer import (
     fetch_all,
     materialization_current,
     materialize_archive,
+    refuse_a_shared_directory,
+    skip_except,
     stream_to_disk,
 )
 from foehn.workspace import Workspace
@@ -50,6 +55,20 @@ def _banner(title: str, out_dir: Path) -> None:
     logger.info("%s", title)
     logger.info("Output dir: %s", out_dir)
     logger.info("%s", "=" * 60)
+
+
+@contextlib.contextmanager
+def _keeping_progress(dataset: str) -> Generator[None]:
+    """Save what an interrupted batch finished, without replacing the interrupt.
+
+    Runs while an exception is on its way out. An error raised in here would
+    take its place, and ``foehn download`` would read a Ctrl-C as one Dataset's
+    failure and go on to the next. Not saving only costs a repeated download.
+    """
+    try:
+        yield
+    except Exception as exc:  # noqa: BLE001 - whatever went wrong, the interrupt matters more
+        logger.warning("  Could not save the progress of %s: %s", dataset, exc)
 
 
 def _since_instant(since: str | None) -> datetime | None:
@@ -73,8 +92,9 @@ def _changed_since(updated: str, cutoff: datetime) -> bool:
 Pruner = Callable[[Path, list[Asset]], list[str]]
 """``(dataset's Bronze directory, the Collection's full listing) -> names deleted``.
 
-Called only after a clean run, with the Dataset's lock held, so nothing is
-reading or replacing the files it removes. Without one, Bronze only ever grew:
+Called only after a clean run over a listing that held files, with the Dataset's
+lock held, so nothing is reading or replacing the files it removes. Without one,
+Bronze only ever grew:
 a forecast run is ~1 GB, and a station MeteoSwiss stopped publishing kept its
 rolling files in every later table.
 """
@@ -92,9 +112,6 @@ def prune_unlisted_rolling(out_dir: Path, listed: list[Asset]) -> list[str]:
     Only those: a ``historical`` or unsliced file is still a correct record of
     what was measured, and nothing upstream will ever serve it again.
     """
-    if not listed:
-        # An empty listing is a broken one, not a Collection to empty Bronze for.
-        return []
     names = {asset.name for asset in listed}
     record_listing(out_dir, sorted(names))
     return _delete(
@@ -106,45 +123,62 @@ def prune_unlisted_rolling(out_dir: Path, listed: list[Asset]) -> list[str]:
     )
 
 
-def prune_superseded_runs(out_dir: Path, listed: list[Asset]) -> list[str]:
-    """Delete Forecast runs older than the one this download selected.
+def prune_other_runs(out_dir: Path, listed: list[Asset]) -> list[str]:
+    """Leave of the forecasts exactly the run this download selected, which is what ``load`` returns.
 
     That run is the newest complete one in the full listing, and a clean run has
-    just put all of it in Bronze — so it is what conversion and ingestion read,
-    and nothing reads an older one. Anchored on the listing rather than on what
-    Bronze holds: on disk, a couple of partial runs left by failed downloads can
-    outnumber the complete one and pass for "typical", and deleting by that
-    measure would delete the run that is actually whole. A partial run *newer*
-    than the selection is kept: it is what the next download finishes.
+    just put all of it in Bronze. Conversion and ingestion choose again from what
+    Bronze holds, by size alone, and anything else there can win: a couple of
+    partial runs left by failed downloads, a file of this run renamed or withdrawn
+    since, or a newer run MeteoSwiss took files out of after it was downloaded. One
+    that is selected again later is downloaded again.
     """
-    keep_from = latest_run_of(listed)
-    if keep_from is None:
+    selected = latest_run_of(listed)
+    if selected is None:
         return []
-    return _delete(
-        [
-            path
-            for path in sorted(out_dir.glob("*.csv"))
-            if (run := forecast_run_from_filename(path.name)) is not None and run < keep_from
-        ]
-    )
+
+    names = {asset.name for asset in listed if asset.forecast_run == selected}
+
+    def left_over(name: str) -> bool:
+        return forecast_run_from_filename(name) is not None and name not in names
+
+    paths = [path for path in sorted(out_dir.glob("*.csv")) if left_over(path.name)]
+    # Pending until they are gone, since a crash or a file in use can keep them, and a
+    # run is not converted while files of it are. Another run that lost only some could
+    # win, and the selected one would get a withdrawn file's column back.
+    if paths:
+        coherence.mark(out_dir, [path.name for path in paths])
+    deleted = _delete(paths)
+    # Nor does anything wait for those that never arrived.
+    coherence.clear(out_dir, [name for name in coherence.read_pending(out_dir) or () if left_over(name)])
+    return deleted
 
 
 def _prune(prune: Pruner | None, out_dir: Path, listed: list[Asset]) -> None:
     if prune is None or not out_dir.is_dir():
         return
     if removed := prune(out_dir, listed):
-        logger.info("  Removed %d file(s) no longer published, or replaced by a newer run", len(removed))
+        logger.info("  Removed %d file(s) no longer published, or of another forecast run", len(removed))
 
 
-def _skip_except(skip: SkipRule | None, forced: set[str]) -> SkipRule:
-    """*skip*, but never for a file whose generation is in question."""
+def _forget_other_sources(store: dict[str, str], wanted: list[Asset], collection_id: str) -> None:
+    """Drop the ETags of other URLs that would be saved under a wanted file's name.
 
-    def decide(asset: Asset, path: Path) -> bool:
-        if path.name in forced:
-            return False
-        return bool(skip(asset, path)) if skip is not None else False
-
-    return decide
+    An ETag vouches for the bytes its own URL last wrote. Once another URL has
+    replaced that file, going back to the first one came back 304 and kept the
+    second one's bytes. A URL that names no Collection may be this one's, and
+    forgetting it costs a download at most.
+    """
+    # The first, as fetch_all keeps where two URLs share a name in one run.
+    sources = {asset.name: asset.href for asset in reversed(wanted)}
+    elsewhere = [f"/{other}/" for other in COLLECTIONS.values() if other != collection_id]
+    others = [
+        href
+        for href in store
+        if sources.get(asset_filename(href), href) != href and not any(part in href for part in elsewhere)
+    ]
+    for href in others:
+        del store[href]
 
 
 def _after_cursor(
@@ -177,15 +211,29 @@ def _mark_refresh(
     pending: set[str],
     *,
     coherent: bool,
+    whole_run: bool,
     force: bool,
 ) -> None:
-    """Persist set replacement state, or individual explicitly invalidated CSVs."""
+    """Record what this refresh is about to replace, until it has.
+
+    A grid set is recorded as one; CSVs one by one, and only those explicitly
+    invalidated. With *whole_run* the CSVs of a Forecast run still missing are
+    recorded too: they are columns of one table, and a run short of a few has to
+    be told apart from a complete one after this process is gone.
+    """
     if coherent:
         replacing = [asset.name for asset in wanted if skip is None or not skip(asset, out_dir / asset.name)]
         if len(wanted) > 1 or force or pending:
             coherence.mark(out_dir, replacing)
-    elif force or pending:
-        coherence.mark(out_dir, [asset.name for asset in wanted if force or asset.name in pending])
+    elif force or pending or whole_run:
+        coherence.mark(
+            out_dir,
+            [
+                asset.name
+                for asset in wanted
+                if force or asset.name in pending or (whole_run and not (out_dir / asset.name).exists())
+            ],
+        )
 
 
 def stac_download(
@@ -225,9 +273,9 @@ def stac_download(
         etags: Whether this kind keeps an ETag store (the conditional-GET path).
         list_items: How to list the Collection, for a kind whose plain walk is
             too slow — the GRIB2 forecasts are one item per file. Defaults to
-            :meth:`~foehn.fetch.Fetcher.items`. Not a ``max_items`` shortcut:
-            the API lists oldest first, so a truncated walk only reaches the
-            oldest run, whose files are already expiring.
+            :meth:`~foehn.fetch.Fetcher.items`. Stopping that walk early is no
+            shortcut: the API lists oldest first, so it only reaches the oldest
+            run, whose files are already expiring.
         excludes: Drop assets whose name contains this, e.g. the ensemble
             members of a forecast run.
         time_sliced: Whether ``time_slice`` narrows this kind's assets. False
@@ -279,6 +327,9 @@ def stac_download(
             # ``every`` is the full pre-filter set — the prune universe below, so
             # ETags for slices outside this run's time_slice are kept.
             every = assets_of(items, suffixes=suffixes, excludes=excludes)
+            if not every:
+                logger.warning("  %s lists no files right now", collection_id)
+                result = replace(result, listed_nothing=True)
             wanted = select(
                 every,
                 time_slices=time_slice if time_sliced else None,
@@ -295,9 +346,6 @@ def stac_download(
             wanted = _after_cursor(wanted, items, cutoff, out_dir, forced)
             if since and not wanted:
                 logger.info("  Nothing changed — skipping")
-                if result.failed == 0:
-                    _prune(prune, out_dir, every)
-                return result
             names = [asset.name for asset in wanted]
             # The conditional-GET writer decides "unchanged" from the server's 304,
             # so the ETag store is this kind's skip rule.
@@ -306,26 +354,28 @@ def stac_download(
             if store is not None:
                 # Unconditional GETs: a stored ETag would come back 304 and keep
                 # whatever is on disk, however damaged. Each asset that downloads
-                # records its new ETag again; one that fails stays without one.
+                # records its new ETag again; one that fails stays without one. So
+                # does one whose file is gone, or an interrupted run would take the
+                # old ETag for proof that it had fetched it.
                 for asset in wanted:
-                    if force or asset.name in forced:
+                    if force or asset.name in forced or not (out_dir / asset.name).exists():
                         store.pop(asset.href, None)
+                _forget_other_sources(store, wanted, collection_id)
 
             # Files a previous run left half-replaced are fetched again whatever
             # the freshness rule says. Without this a retry can find both current
             # — the collection states no ``updated``, or the half-written file's
             # mtime is newer than it — skip everything, call that success and
             # clear a marker over a cache it has not repaired.
-            if force:
-                run_skip = None
-            else:
-                run_skip = _skip_except(skip, forced) if forced else skip
+            run_skip = None if force else skip_except(skip, forced)
 
             # Only the files this run replaces can leave the set mixed; the rest
             # are not touched and keep the generation they had. Marking the whole
             # set made one failed file cost a re-download of every other one on
             # the next run — for radar, a whole day of composites over one 404.
-            _mark_refresh(out_dir, wanted, run_skip, forced, coherent=coherent, force=force)
+            _mark_refresh(
+                out_dir, wanted, run_skip, forced, coherent=coherent, whole_run=latest_run and etags, force=force
+            )
             try:
                 fetched = fetch_all(
                     wanted,
@@ -341,10 +391,11 @@ def stac_download(
                 # Ctrl-C: keep the ETags of the files that finished, or the next
                 # run downloads every one of them again.
                 if etag_run is not None:
-                    etag_run.commit(collection_id)
-                    # An invalidated file had its ETag dropped above, so one that
-                    # is back in the store has been repaired.
-                    coherence.clear(out_dir, [a.name for a in wanted if a.href in etag_run.values])
+                    with _keeping_progress(dataset):
+                        etag_run.commit(collection_id)
+                        # Whatever is pending had its ETag dropped above, so one that
+                        # is back in the store has been fetched.
+                        coherence.clear(out_dir, [a.name for a in wanted if a.href in etag_run.values])
                 raise
             # Only a run that finished can say the set is whole again.
             if coherent and fetched.failed == 0:
@@ -353,18 +404,19 @@ def stac_download(
                 # CSV repairs are independent. Keep only unsuccessful repairs
                 # pending, so one failed station does not refetch its siblings.
                 coherence.clear(out_dir, fetched.filenames)
-            # Only a clean run, too: after a failure the partial run on disk may
-            # be the newest thing there is, and nothing is lost by waiting.
-            if result.failed == fetched.failed == 0:
+            result += fetched
+            # What is no longer listed goes, files and ETags alike, and only after a
+            # clean run: after a failure the partial run on disk may be the newest
+            # thing there is, and nothing is lost by waiting. ``every`` is the whole
+            # Collection even with ``since``, which narrows what is fetched from it,
+            # possibly to nothing.
+            if result.complete:
                 _prune(prune, out_dir, every)
-
             if etag_run is not None:
-                # Only on a clean full listing: with ``since`` the item list is
-                # partial, and after failures the universe may be incomplete.
-                listed = {a.href for a in [*every, *metadata]} if since is None and fetched.failed == 0 else None
+                listed = {a.href for a in [*every, *metadata]} if result.complete else None
                 etag_run.commit(collection_id, listed=listed)
 
-        return result + fetched
+        return result
 
     return download
 
@@ -398,8 +450,9 @@ def _download_metadata_assets(
         if force:
             for asset in assets:
                 etag_run.values.pop(asset.href, None)
+        _forget_other_sources(etag_run.values, assets, COLLECTIONS[dataset])
         try:
-            return fetch_all(
+            result = fetch_all(
                 assets,
                 out_dir,
                 fetcher=fetcher,
@@ -408,9 +461,13 @@ def _download_metadata_assets(
                 etags=etag_run.values,
                 label="metadata file",
             )
-        finally:
-            # Also on Ctrl-C, for the files that finished before it.
-            etag_run.commit(COLLECTIONS[dataset])
+        except BaseException:
+            # Ctrl-C: keep the ETags of the files that finished before it.
+            with _keeping_progress(dataset):
+                etag_run.commit(COLLECTIONS[dataset])
+            raise
+        etag_run.commit(COLLECTIONS[dataset])
+        return result
 
 
 def download_metadata(
@@ -422,7 +479,31 @@ def download_metadata(
     )
 
 
-# --- C6 climate normals ZIP ---
+# --- The Datasets that ship as one ZIP ---
+
+
+def _refresh_archive(
+    dataset: str, asset: Asset, workspace: Workspace, *, title: str, force: bool, fetcher: Fetcher, timeout: int
+) -> DownloadResult:
+    """Fetch and extract *asset* unless Bronze already holds it whole.
+
+    Under the Dataset's lock, which a conversion holds while it reads:
+    publication replaces the whole directory it would be reading from.
+    """
+    out_dir = workspace.bronze(dataset)
+    with coherence.refresh_lock(out_dir):
+        pending = force or coherence.blocked(out_dir, [asset.name])
+        if not pending and materialization_current(asset, out_dir):
+            logger.info("  %s already downloaded and extracted — skipping", dataset)
+            return DownloadResult(total_assets=1, skipped=1)
+        refuse_a_shared_directory(asset, out_dir)  # before anything is written there
+        if force:
+            # Outlives a repair that fails, so the next ordinary run finishes it.
+            # Nothing has to clear it: publication replaces the directory it is in.
+            coherence.mark(out_dir, [asset.name])
+
+        _banner(title, out_dir)
+        return materialize_archive(asset, out_dir, fetcher=fetcher, force=True, timeout=timeout)
 
 
 def download_normals_zip(
@@ -433,20 +514,9 @@ def download_normals_zip(
     A :class:`~foehn.registry.DownloadAdapter` that never lists STAC: this is the
     one dataset MeteoSwiss publishes as a fixed-URL ZIP rather than a collection.
     """
-    out_dir = workspace.bronze(dataset)
     asset = Asset.from_stac("normals", {"href": CLIMATE_NORMALS_ZIP_URL})
-    # The Dataset's lock, which a conversion holds while it reads: publication
-    # replaces the whole directory it would be reading from.
-    with coherence.refresh_lock(out_dir):
-        if not force and materialization_current(asset, out_dir):
-            logger.info("  %s already downloaded and extracted — skipping", dataset)
-            return DownloadResult(total_assets=1, downloaded=0, skipped=1, filenames=[])
-
-        _banner("Climate normals (C6): fixed-URL ZIP", out_dir)
-        return materialize_archive(asset, out_dir, fetcher=fetcher, force=force, timeout=120)
-
-
-# --- Indoor climate scenarios ZIP (single .csv.zip of per-station CSVs) ---
+    title = "Climate normals (C6): fixed-URL ZIP"
+    return _refresh_archive(dataset, asset, workspace, title=title, force=force, fetcher=fetcher, timeout=120)
 
 
 def download_indoor_zip(
@@ -455,25 +525,15 @@ def download_indoor_zip(
     """Download and extract the indoor climate scenarios ZIP.
 
     A :class:`~foehn.registry.DownloadAdapter` that does not go through
-    :func:`stac_download`: the collection ships a single ``.csv.zip`` rather than
-    individual CSV assets, and its skip rule is "has anything been extracted",
-    which is a property of the output directory rather than of one asset.
+    :func:`stac_download`: the collection ships a single ``.csv.zip`` of
+    per-station CSVs rather than individual CSV assets, and its skip rule is "has
+    all of it been extracted", which is a property of the output directory rather
+    than of one asset.
     """
     collection_id = COLLECTIONS[dataset]
-    out_dir = workspace.bronze(dataset)
-
-    items = fetcher.items(collection_id)
-    archives = assets_of(items, suffixes=(".zip",))
-    archive = archives[0] if archives else None
-    if archive is None:
+    archives = assets_of(fetcher.items(collection_id), suffixes=(".zip",))
+    if not archives:
         logger.warning("  No .zip asset found for %s", dataset)
-        return DownloadResult()
-
-    # Held for the same reason as download_normals_zip's.
-    with coherence.refresh_lock(out_dir):
-        if not force and materialization_current(archive, out_dir):
-            logger.info("  %s already extracted and current — skipping", dataset)
-            return DownloadResult(total_assets=1, downloaded=0, skipped=1, filenames=[])
-
-        _banner(f"Indoor scenarios: {collection_id}", out_dir)
-        return materialize_archive(archive, out_dir, fetcher=fetcher, force=force, timeout=300)
+        return DownloadResult(listed_nothing=True)
+    title = f"Indoor scenarios: {collection_id}"
+    return _refresh_archive(dataset, archives[0], workspace, title=title, force=force, fetcher=fetcher, timeout=300)

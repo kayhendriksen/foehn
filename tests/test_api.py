@@ -1116,6 +1116,29 @@ def test_load_columns_nonexistent_raises(fetcher):
         load("smn", station="BER", frequency="d", columns=["temp", "nonexistent"])
 
 
+@pytest.mark.parametrize("filters", [{"columns": ["temp", "nope"]}, {"columns": ["temp"], "drop_null": "nope"}])
+def test_an_unknown_column_is_answered_with_every_column_there_is(fetcher, filters):
+    """Only the requested columns are parsed, and the message listed those as all the dataset has."""
+    _setup_filter_fetcher(fetcher)
+
+    with pytest.raises(ValueError, match=r"\['nope'\].*has: precip, reference_timestamp, station_abbr, temp$"):
+        load("smn", station="BER", frequency="d", **filters)
+
+
+def test_an_unknown_forecast_column_is_answered_with_every_parameter(fetcher):
+    """Only the requested parameters' files are fetched, so the others were missing from the answer."""
+    _forecast_run(
+        fetcher,
+        {
+            "dkl010h0": _param_csv("dkl010h0", [(7, 1, 280)]),
+            "tre200h0": _param_csv("tre200h0", [(7, 1, 12)]),
+        },
+    )
+
+    with pytest.raises(ValueError, match=r"\['nope'\].*has: .*dkl010h0.*tre200h0"):
+        load("forecast_local", columns=["tre200h0", "nope"])
+
+
 def test_load_all_filters_combined(fetcher):
     _setup_filter_fetcher(fetcher)
     df = load(

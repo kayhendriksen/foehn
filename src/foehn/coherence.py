@@ -22,19 +22,24 @@ for, with nothing on disk to say so.
 Explicitly forced CSV refreshes use the same pending filenames for retry state:
 an invalidated local file must be repaired even when its upstream timestamp is
 older than the incremental cursor. CSV repairs clear independently; a grid set
-is released only after its complete refresh succeeds.
+is released only after its complete refresh succeeds. The files a Forecast run is
+still missing are pending too, which is what tells a partial run on disk from a
+complete one: :func:`group_csv_files` leaves it out.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
 from foehn._locking import reentrant_lock
 from foehn.atomicwrite import recover_directory, write_text
+from foehn.collections import DatasetKind, forecast_run_from_filename, kind
+from foehn.meteocsv import group_csv_paths
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +48,16 @@ LOCK = ".foehn-refresh.lock"
 
 
 def _lock_path(out_dir: Path) -> Path:
-    return out_dir.parent / f".{out_dir.name}{LOCK}"
+    """Where the lock of *out_dir* is: beside the directory itself, however it is reached.
+
+    Two workspaces can link to one directory, and beside each link they held a
+    lock of their own. Where nothing can be created beside the directory, as with
+    the root of a disk, the place of the link has to do.
+    """
+    real = out_dir.resolve()
+    if real.parent.exists() and not os.access(real.parent, os.W_OK):
+        real = out_dir.parent.resolve() / out_dir.name
+    return real.with_name(f".{real.name}{LOCK}")
 
 
 @contextmanager
@@ -68,6 +82,7 @@ def refresh_lock(out_dir: Path) -> Generator[None]:
     a directory with a file open inside it.
     """
     with reentrant_lock(_lock_path(out_dir)):
+        out_dir = out_dir.resolve()
         # A killed archive publication can leave its complete previous version
         # only in the backup. Recover before mkdir obscures that missing target,
         # and while holding the dataset lock so a second caller cannot race it.
@@ -162,4 +177,26 @@ def blocked(out_dir: Path, names: list[str]) -> set[str]:
     return pending & set(names)
 
 
-__all__ = ["LOCK", "MARKER", "blocked", "clear", "mark", "read_pending", "refresh_lock"]
+def group_csv_files(csv_dir: Path, dataset: str) -> dict[tuple[str, ...], list[Path]]:
+    """Group the data CSVs in a Dataset's Bronze directory into the tables built from them.
+
+    Shared by the Parquet converter and the Delta ingestion script, which build
+    one table per group and must agree on where the boundaries are. The naming
+    rules are :func:`~foehn.meteocsv.group_csv_paths`'s; what is added here is
+    what only the directory can say. An archive's members are found in its
+    subdirectories too, as the load path finds them, and a Forecast run whose
+    download is still missing files is left out: two partial runs left by failed
+    downloads outnumber the complete one before them, and by size alone would
+    pass for the usual run.
+    """
+    archive = kind(dataset) is DatasetKind.ARCHIVE_CSV
+    csv_files = sorted(csv_dir.rglob("*.csv") if archive else csv_dir.glob("*.csv"))
+    if kind(dataset) is DatasetKind.FORECAST_CSV:
+        pending = read_pending(csv_dir)
+        missing = [path.name for path in csv_files] if pending is None else pending
+        unfinished = {run for name in missing if (run := forecast_run_from_filename(name)) is not None}
+        csv_files = [path for path in csv_files if forecast_run_from_filename(path.name) not in unfinished]
+    return group_csv_paths(csv_files, dataset)
+
+
+__all__ = ["LOCK", "MARKER", "blocked", "clear", "group_csv_files", "mark", "read_pending", "refresh_lock"]

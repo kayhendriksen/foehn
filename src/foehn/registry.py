@@ -26,6 +26,7 @@ from foehn.collections import (
     DEFAULT_TIME_SLICE,
     GRANULARITIES,
     KIND_OF,
+    RADAR_SUFFIXES,
     TIME_SLICES,
     DatasetKind,
     kind,
@@ -39,7 +40,7 @@ from foehn.convert import (
 from foehn.downloads import (
     download_indoor_zip,
     download_normals_zip,
-    prune_superseded_runs,
+    prune_other_runs,
     prune_unlisted_rolling,
     stac_download,
 )
@@ -125,7 +126,7 @@ _download_forecast_csv = stac_download(
     # Forecast filenames carry no time slice; the newest run bounds them instead.
     latest_run=True,
     with_metadata=True,
-    prune=prune_superseded_runs,
+    prune=prune_other_runs,
 )
 
 _download_netcdf = stac_download(
@@ -160,7 +161,7 @@ _download_grib2 = stac_download(
 
 # Radar items are days, ~16 of them, so the full listing is one page.
 _download_radar = stac_download(
-    suffixes=(".h5", ".hdf5"),
+    suffixes=RADAR_SUFFIXES,
     title="Radar collection",
     label="binary file",
     skip=already_current,
@@ -273,7 +274,7 @@ KINDS: dict[DatasetKind, KindSpec] = {
             # so ``stack`` has nothing left to assemble.
             cube=None,
             # Uncapped, an unfiltered read downloaded the whole collection —
-            # 3,698 files and 30 GB for surface_derived_grid — because nothing
+            # about 3,800 files and 30 GB for surface_derived_grid — because nothing
             # stopped it before the network. The cap has to clear the legitimate
             # uses: the largest single-parameter match published today is 170
             # files, and climate_scenarios_grid is meant to open unfiltered at
@@ -313,7 +314,7 @@ KINDS: dict[DatasetKind, KindSpec] = {
         load=None,
         grid=GridReader(
             acquire=ensure_grid_files,
-            suffixes=(".h5",),
+            suffixes=RADAR_SUFFIXES,
             require=require_radar,
             open=open_radar,
             cube=cube_radar,
@@ -439,6 +440,8 @@ def _grid_reader(dataset: str) -> GridReader:
     re-derives.
     """
     reader = spec(dataset).grid
+    if reader is None and not spec(dataset).tabular:
+        raise ValueError(unreadable_message(dataset))
     if reader is None:
         fmt = COLLECTION_META[dataset]["format"]
         raise ValueError(f"Dataset {dataset!r} is tabular ({fmt}). Use foehn.load() to get a Polars DataFrame instead.")
@@ -489,10 +492,13 @@ def write_zarr(
     read — so it falls through to the single write rather than raising. Which
     method, not how: what a Dataset needs doing to it on the way to a store is
     ``grids.write_zarr``'s.
+
+    A link is followed once, here. A cube is read back while it is extended, and
+    a link pointed elsewhere meanwhile would mix one store into another.
     """
     _grid_reader(dataset).write_store(
         dataset,
-        store,
+        store.resolve(),
         match=match,
         variables=variables,
         rechunk=rechunk,
@@ -519,6 +525,15 @@ def convert(dataset: str, workspace: Workspace) -> int:
         return 0
     with coherence.refresh_lock(bronze):
         return converter(dataset, workspace)
+
+
+def has_sources(dataset: str, workspace: Workspace) -> bool:
+    """Whether Bronze holds a data file to convert, metadata tables aside.
+
+    Parquet on disk does not say so: it outlives the Bronze it was built from.
+    """
+    bronze = workspace.bronze(dataset)
+    return bool(coherence.group_csv_files(bronze, dataset)) or any(bronze.glob("*.txt"))
 
 
 def tabular_datasets() -> list[str]:
