@@ -69,8 +69,9 @@ Point-forecast CSVs named by **Forecast run**, with no **Time slice** and no
 Static gridded climate analyses, normals and scenarios. Combines across files.
 
 **GRIB2 grid** (3 datasets):
-ICON-CH1/CH2 forecasts and KENDA analysis, on an unstructured `values` grid.
-One field per file.
+ICON-CH1/CH2 forecasts and KENDA analysis, on an unstructured `values` grid. One
+variable at one time per file: a control file holds one member, a perturbed file
+all the others.
 
 **Radar grid** (`radar_precip`, `radar_hail`):
 ODIM-H5 Cartesian composites, one per timestep.
@@ -106,6 +107,10 @@ MeteoSwiss's word, and foehn's. The public parameter is spelled `frequency` for
 backwards compatibility; prefer granularity everywhere else.
 _Avoid_: resolution, interval
 
+**Rolling group**:
+All of a **Dataset**'s `recent` or `now` files of one **Granularity**, which foehn
+converts into one table.
+
 **Forecast run**:
 The `YYYYMMDDHHMM` issue time embedded in a forecast **Asset**'s filename — when
 the forecast was made. Sorts lexicographically, so the newest run is `max()`.
@@ -116,6 +121,17 @@ _Avoid_: reference timestamp, forecast time
 **Reference timestamp**:
 The timestamp of a measurement or of a forecast step's interval, inside the file.
 Not the **Forecast run**.
+
+**Revision**:
+One published state of the same data. MeteoSwiss restates an **Asset** under its
+old name, or a radar timestep under a better quality code.
+_Avoid_: version, edition, correction
+
+**Radar product**:
+What one radar file measures: the letters its name starts with and, where it has
+one, the accumulation period in minutes, e.g. `cpc` over 60 minutes. A **Dataset**
+can hold several.
+_Avoid_: product (unqualified), series
 
 ### Storage and transport
 
@@ -132,6 +148,21 @@ _Avoid_: raw, landing (the Databricks ingest script's word for the same place)
 **Pruner**:
 The rule by which a clean download removes superseded files from a CSV **Dataset
 kind**'s **Bronze**. Grid kinds have none.
+
+**Generation**:
+The state one finished refresh leaves a set of **Bronze** files in. A set at one
+generation is coherent; a refresh that stops part-way leaves it mixing two. Files
+at one generation can hold **Revisions** of different dates.
+_Avoid_: version
+
+**Pending file**:
+A **Bronze** file recorded as needing another download before it can be trusted,
+because the last attempt did not finish.
+
+**Retired**:
+Said of a **Rolling group** whose table foehn has removed or emptied, because
+MeteoSwiss stopped listing all its files at least seven days ago.
+_Avoid_: withdrawn (MeteoSwiss withdraws a file; foehn retires a table)
 
 **Fetcher**:
 What makes every HTTP call foehn sends to MeteoSwiss: STAC listing and metadata,
@@ -181,6 +212,14 @@ a **Reader** or a **Grid reader**, never both.
 _Avoid_: engine, backend (those are xarray's, and one grid reader uses no xarray
 engine at all), format reader
 
+**Cube**:
+Radar or GRIB2 files stacked along the axes they differ in — time, lead time or
+member — and written as one Zarr store. A radar cube holds one **Radar product**,
+and can start with one timestep and grow. NetCDF files combine when they are read,
+so they never form a **Cube**.
+_Avoid_: stack (that is the verb: files are stacked into a **Cube**), cubing, data
+cube
+
 **Filters**:
 One load query, normalised: stations and granularities lowercased, scalars
 widened to tuples, an empty list read as "no filter".
@@ -196,6 +235,9 @@ _Avoid_: query, params, options
 
 ## Flagged ambiguities
 
+- "Coherent" was used both for files at one **Generation** and for files that can be
+  combined into one Dataset. Resolved: it means one **Generation**; the others are
+  files that combine.
 - "Collection" was used for both foehn's short key and the STAC id. Resolved: the
   short key is a **Dataset**; the STAC id is a **Collection**.
 - "Frequency" and "granularity" both refer to the aggregation interval. Resolved:
