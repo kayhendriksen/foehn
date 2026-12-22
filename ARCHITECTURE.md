@@ -89,6 +89,14 @@ Explicitly forced repairs also use the dataset's pending-file marker, so a faile
 replacement cannot be hidden by an older successful cursor. **Pending files**
 bypass freshness checks until they have actually been repaired.
 
+A refresh of a grid set records the files it will replace in the same marker, and
+releases each one as it finishes, saved every few seconds for a process that is
+killed. So a refresh that stops costs only the files it had not reached. That needs
+the listing to state when a file was updated, which is how the next run tells a
+finished file from a later **Generation**. Without that date, one failure keeps
+every replaced file pending. A set with a pending file is refused offline, whether
+that file is an old copy or never arrived.
+
 ### Readers
 
 One per tabular kind, selected from the registry exactly as its download and

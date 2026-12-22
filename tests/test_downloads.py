@@ -6,7 +6,10 @@ few that do check traffic are the ones where traffic *is* the behaviour: an ETag
 skip, a ``since`` filter, first-page-only listing.
 """
 
+import contextlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,6 +20,7 @@ from foehn import coherence, downloads, registry
 from foehn.collections import CLIMATE_NORMALS_ZIP_URL, COLLECTIONS
 from foehn.downloads import download_indoor_zip, download_metadata, download_normals_zip
 from foehn.fetch import FetchError
+from foehn.gridfiles import ensure_grid_files
 from foehn.state import load_etags, save_etags
 from foehn.transfer import DownloadResult
 from foehn.workspace import Workspace
@@ -1273,7 +1277,7 @@ def test_incremental_retry_repairs_pending_grid_files_before_filtering(tmp_path)
     result = registry.download("surface_derived_grid", workspace, since="2021-01-01T00:00:00Z", fetcher=fake)
 
     assert result.failed == 0
-    assert set(fake.streams) == set(urls)
+    assert fake.streams == [urls[1]]  # the forced refresh had finished the other
     assert not coherence.blocked(workspace.bronze("surface_derived_grid"), ["a.nc", "b.nc"])
     assert (workspace.bronze("surface_derived_grid") / "b.nc").read_bytes() == b"fresh"
 
@@ -1341,6 +1345,161 @@ download_normals_zip('climate_normals', workspace, force=True, fetcher=fetcher)
 
     assert (target / "sample.txt").read_text() == "previous complete data"
     assert not backup.exists()
+
+
+# --- a grid download that stops part-way ---
+
+_GRIDS = {
+    "surface_derived_grid": [f"m{month:02}_rhiresd.nc" for month in range(1, 7)],
+    "forecast_icon_ch1": [f"icon-ch1-eps-202612220600-{lead}-t_2m-ctrl.grib2" for lead in range(6)],
+    "radar_hail": [f"bzc26356{hour:02}00vl.801.h5" for hour in range(6)],
+}
+
+
+def _grid_listing(dataset, *, updated="2026-12-22T06:00:00Z", names=None):
+    urls = [f"https://data.geo.admin.ch/{COLLECTIONS[dataset]}/x/{name}" for name in names or _GRIDS[dataset]]
+    dated = {"updated": updated} if updated else {}
+    return urls, [{"id": url, "assets": {"d": {"href": url}}, "properties": dated} for url in urls]
+
+
+def _read_offline(dataset, workspace, match):
+    offline = InMemoryFetcher()
+    offline.fail(COLLECTIONS[dataset])
+    reader = registry.spec(dataset).grid
+    return ensure_grid_files(dataset, workspace, suffixes=reader.suffixes, match=match, fetcher=offline)
+
+
+@pytest.mark.parametrize("stop", [FetchError("timed out"), KeyboardInterrupt()], ids=["failure", "interrupt"])
+@pytest.mark.parametrize("held", [False, True], ids=["first download", "restated upstream"])
+@pytest.mark.parametrize(("dataset", "match"), zip(_GRIDS, ["rhiresd", "t_2m", "bzc"], strict=True))
+def test_a_grid_download_that_stopped_fetches_only_the_rest(tmp_path, dataset, match, held, stop):
+    """One failed file cost a forecast run of 3,500 files and 8 GB all over again."""
+    workspace = Workspace(tmp_path)
+    urls, items = _grid_listing(dataset)
+    if held:
+        registry.download(dataset, workspace, fetcher=_fake(items, body=b"old"))
+        urls, items = _grid_listing(dataset, updated="2026-12-22T09:00:00Z")
+    fake = _fake(items, body=b"new")
+    fake.fail(urls[3], stop)
+
+    with contextlib.suppress(KeyboardInterrupt):
+        registry.download(dataset, workspace, workers=1, fetcher=fake)
+
+    arrived = {url for url in urls if _content(workspace, dataset, url) == b"new"}
+    assert arrived
+    with pytest.raises(FetchError, match="mixes file generations" if held else "is incomplete"):
+        _read_offline(dataset, workspace, match)
+
+    fake.errors.clear()
+    fake.streams.clear()
+    assert registry.download(dataset, workspace, fetcher=fake).failed == 0
+    assert set(fake.streams) == set(urls) - arrived
+    with pytest.warns(UserWarning, match="locally cached"):
+        assert {path.read_bytes() for path in _read_offline(dataset, workspace, match)} == {b"new"}
+
+
+def _content(workspace, dataset, url):
+    path = workspace.bronze(dataset) / url.rsplit("/", 1)[-1]
+    return path.read_bytes() if path.exists() else None
+
+
+@pytest.mark.parametrize("how", ["download", "read"])
+def test_a_killed_grid_refresh_fetches_only_the_rest(tmp_path, how):
+    """A killed process reaches no handler, so what finished has to be on record already."""
+    script = """
+import os, sys, time
+from pathlib import Path
+from foehn import coherence, registry
+from foehn.gridfiles import ensure_grid_files
+from foehn.workspace import Workspace
+from tests.fakes import InMemoryFetcher, stac_item
+
+coherence._SAVE_COST_FACTOR = 0  # record every file as it finishes
+workspace, how, urls = Workspace(Path(sys.argv[1])), sys.argv[2], sys.argv[3:]
+fake = InMemoryFetcher()
+fake.any_items = [stac_item("grids", *urls, updated="2026-12-22T06:00:00Z")]
+last = urls[-1].rsplit("/", 1)[-1]
+
+def stream(url, path):
+    if url == urls[-1]:
+        deadline = time.monotonic() + 20
+        while coherence.read_pending(workspace.bronze("surface_derived_grid")) != {last}:
+            if time.monotonic() > deadline:
+                os._exit(3)
+            time.sleep(0.01)
+        os._exit(9)
+    path.write_bytes(b"x")
+
+fake.stream_hook = stream
+if how == "read":
+    ensure_grid_files("surface_derived_grid", workspace, match="rhiresd", fetcher=fake)
+else:
+    registry.download("surface_derived_grid", workspace, workers=1, fetcher=fake)
+"""
+    urls, items = _grid_listing("surface_derived_grid")
+    killed = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script, str(tmp_path), how, *urls],
+        cwd=Path(__file__).parents[1],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert killed.returncode == 9, killed.stderr
+
+    workspace = Workspace(tmp_path)
+    with pytest.raises(FetchError, match="is incomplete"):
+        _read_offline("surface_derived_grid", workspace, "rhiresd")
+    fake = _fake(items)
+    registry.download("surface_derived_grid", workspace, fetcher=fake)
+    assert fake.streams == [urls[-1]]
+
+
+def test_undated_grid_files_are_all_fetched_again_after_a_failure(tmp_path):
+    """With no date the next run cannot tell a finished file from a later generation."""
+    workspace = Workspace(tmp_path)
+    urls, items = _grid_listing("surface_derived_grid", updated=None)
+    fake = _fake(items)
+    fake.fail(urls[-1])
+    registry.download("surface_derived_grid", workspace, fetcher=fake)
+
+    fake.errors.clear()
+    fake.streams.clear()
+    registry.download("surface_derived_grid", workspace, fetcher=fake)
+    assert set(fake.streams) == set(urls)
+
+
+@pytest.mark.parametrize("how", ["download", "read"])
+def test_a_file_withdrawn_before_it_arrived_does_not_hold_up_offline_reads(tmp_path, how):
+    """Nothing delivers it any more, so waiting for it refused the complete set for good."""
+    workspace = Workspace(tmp_path)
+    urls, items = _grid_listing("surface_derived_grid")
+    fake = _fake(items)
+    fake.fail(urls[-1])
+    registry.download("surface_derived_grid", workspace, fetcher=fake)
+
+    fake.any_items = items[:-1]
+    if how == "download":
+        registry.download("surface_derived_grid", workspace, fetcher=fake)
+    else:
+        ensure_grid_files("surface_derived_grid", workspace, match="rhiresd", fetcher=fake)
+
+    with pytest.warns(UserWarning, match="locally cached"):
+        assert len(_read_offline("surface_derived_grid", workspace, "rhiresd")) == len(urls) - 1
+
+
+def test_an_empty_listing_does_not_forget_what_is_still_missing(tmp_path):
+    """An empty Collection says nothing about which files were withdrawn."""
+    workspace = Workspace(tmp_path)
+    urls, items = _grid_listing("surface_derived_grid")
+    fake = _fake(items)
+    fake.fail(urls[-1])
+    registry.download("surface_derived_grid", workspace, fetcher=fake)
+
+    registry.download("surface_derived_grid", workspace, fetcher=_fake([]))
+
+    with pytest.raises(FetchError, match="is incomplete"):
+        _read_offline("surface_derived_grid", workspace, "rhiresd")
 
 
 # --- an interrupted download ---

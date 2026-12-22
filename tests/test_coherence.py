@@ -171,3 +171,63 @@ def test_concurrent_marker_updates_do_not_lose_entries(tmp_path):
         thread.join()
 
     assert coherence.read_pending(out_dir) == {"a_rhiresd.nc", "b_rhiresd.nc", "c_tabsd.nc", "d_tabsd.nc"}
+
+
+# --- releasing what finished ---
+
+
+def test_only_the_files_named_up_front_are_released(tmp_path):
+    coherence.mark(tmp_path, ["dated.nc", "undated.nc", "unfinished.nc"])
+
+    with coherence.releasing(tmp_path, ["dated.nc", "unfinished.nc"]) as finished:
+        finished("dated.nc")
+        finished("undated.nc")
+
+    assert coherence.read_pending(tmp_path) == {"undated.nc", "unfinished.nc"}
+
+
+def test_progress_is_recorded_within_seconds_and_not_for_every_file(tmp_path, monkeypatch):
+    """The whole record is written each time, which for thousands of files adds up."""
+    now = [0.0]
+    writes = []
+    write = coherence._write
+
+    def slow_write(out_dir, names):
+        now[0] += 1.0  # a slow disk: 20 times this is more than the limit
+        writes.append(len(names))
+        write(out_dir, names)
+
+    names = [f"{i}.nc" for i in range(100)]
+    coherence.mark(tmp_path, names)
+    monkeypatch.setattr(coherence, "_write", slow_write)
+    monkeypatch.setattr(coherence.time, "monotonic", lambda: now[0])
+
+    with coherence.releasing(tmp_path, names) as finished:
+        for name in names[:-1]:
+            finished(name)
+            now[0] += 0.5
+
+    # The first at once, then one per five seconds of the fifty, then what was left.
+    assert writes[0] == 99
+    assert 9 <= len(writes) <= 12
+    assert coherence.read_pending(tmp_path) == {names[-1]}
+
+
+def test_progress_that_cannot_be_saved_does_not_end_the_refresh(tmp_path, monkeypatch, caplog):
+    """Raised, it would replace the interrupt already on its way out."""
+    coherence.mark(tmp_path, ["a.nc", "b.nc"])
+
+    def full(*_):
+        raise OSError("disk full")
+
+    def interrupted_refresh():
+        with coherence.releasing(tmp_path, ["a.nc", "b.nc"]) as finished:
+            finished("a.nc")
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(coherence, "_write", full)
+    with caplog.at_level("WARNING"), pytest.raises(KeyboardInterrupt):
+        interrupted_refresh()
+
+    assert "disk full" in caplog.text
+    assert coherence.read_pending(tmp_path) == {"a.nc", "b.nc"}

@@ -170,6 +170,9 @@ local source alone does not authorize output removal.
 Failed forced repairs remain pending and are retried on the next incremental
 download, even when the upstream timestamp has not changed.
 
+A download that stops part-way, through a failed file, Ctrl-C or a killed job, keeps
+the grid files that arrived. Run the same command again to fetch the rest.
+
 ```bash
 foehn download              # all non-grid datasets
 foehn download smn pollen   # specific datasets only

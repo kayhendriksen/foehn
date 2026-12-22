@@ -156,6 +156,11 @@ changes**. The same notes are published with each
   changes it needs.
 - Ctrl-C during a CSV download keeps the progress made: the next run skips the
   files that finished instead of downloading them all again.
+- **A grid download that stops part-way continues where it stopped.** After one
+  failed file, a Ctrl-C or a killed job, the next run fetched every file again,
+  about 3,500 files and 8 GB for an ICON-CH1 run. It now fetches only what had not
+  arrived, and so does the next `open_dataset` or `to_zarr`. Until then, reading an
+  incomplete set offline is still refused.
 - A date bound written without dashes (`date_to="20250831"`) covers the whole
   day, as `"2025-08-31"` does. It used to stop at that day's midnight.
 - `to_zarr` reports an invalid `mode=` or a missing dask, and

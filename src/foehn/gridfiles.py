@@ -186,24 +186,35 @@ def _product_range_hint(assets: list[Asset], match: str) -> str:
     return f" The collection holds {product.group(0)} files from {names[0]} to {names[-1]} now."
 
 
+def _absent(out_dir: Path, suffixes: tuple[str, ...], match: str | None) -> set[str]:
+    """The files a ``match`` selects that a stopped refresh recorded and never fetched."""
+    pending = coherence.missing(out_dir)
+    return {name for name in pending if name.endswith(suffixes) and (match is None or match in name)}
+
+
 # A refresh that fails part-way can leave a set where some files are the new
 # generation and the rest the old one. That fact has to outlive the process: the
 # next attempt would otherwise measure the mixed cache it inherited, find nothing
 # changed since *it* started, and hand it back as complete — and an attempt that
 # cannot reach the listing at all has no Asset metadata to judge coherence with.
-def _raise_if_incoherent(dataset: str, out_dir: Path, names: list[str]) -> None:
-    """Refuse to *hand back* files a previous run recorded as mixed.
+def _raise_if_incoherent(dataset: str, out_dir: Path, names: list[str], absent: set[str] | None = None) -> None:
+    """Refuse to *hand back* files a previous run recorded as mixed, or a set it left short.
 
     Checked where the cache would be returned, never before the fetch: a marker
     that blocked the refresh too would make the mix permanent, since finishing
     the download is exactly what repairs it.
+
+    *absent* are the pending files of the set that are not on disk. The ones that
+    did arrive are no longer pending themselves, so nothing else says they are
+    not all of it.
     """
     stuck = coherence.blocked(out_dir, names)
-    if not stuck:
+    if not stuck and not absent:
         return
+    problem = "mixes file generations" if stuck else "is incomplete"
     raise FetchError(
-        f"The local cache for {dataset!r} mixes file generations: a previous refresh failed part-way "
-        f"through and {len(stuck)} of these file(s) were never completed. It is not safe to read. "
+        f"The local cache for {dataset!r} {problem}: a previous refresh failed part-way "
+        f"through and {len(stuck | (absent or set()))} of these file(s) were never completed. It is not safe to read. "
         f"Re-run with the collection reachable to finish the refresh, or delete {out_dir} to start clean."
     )
 
@@ -322,7 +333,7 @@ def _refresh(
             # what's cached so an over-broad match can't slip through silently.
             # The marker is the only thing that can speak for coherence here —
             # there is no Asset metadata to compare the files against.
-            _raise_if_incoherent(dataset, out_dir, [f.name for f in cached])
+            _raise_if_incoherent(dataset, out_dir, [f.name for f in cached], _absent(out_dir, suffixes, match))
             _raise_if_too_many(dataset, match, [f.name for f in cached], max_files)
             warnings.warn(
                 f"Could not reach the STAC API to verify the {dataset!r} cache "
@@ -380,21 +391,28 @@ def _refresh(
     # ``on_error="raise"`` rather than the download paths' count-and-continue: a
     # grid read cannot proceed on a partial set, so the first failure is fatal.
     # Destination de-duplication and the worker pool are the transfer module's.
+    #
+    # What finished is released on its own, so the next open fetches only the rest.
+    # Only with a date to compare: without one that open could not tell the file
+    # from a later generation.
+    dated = [asset.name for asset in matched if upstream_revision(asset) is not None]
     try:
-        fetch_all(
-            matched,
-            out_dir,
-            fetcher=fetcher,
-            skip=skip,
-            on_error="raise",
-            label="grid file",
-        )
+        with coherence.releasing(out_dir, dated) as finished:
+            fetch_all(
+                matched,
+                out_dir,
+                fetcher=fetcher,
+                skip=skip,
+                on_error="raise",
+                finished=finished,
+                label="grid file",
+            )
     except BaseException as exc:
         # A refresh that did not finish cannot say whether it left the set mixed,
-        # so it never clears the mark it made. Detecting "nothing was replaced"
-        # by size and mtime looked like a safe exception and was not: a file can
-        # be rewritten with different bytes at the same length and its mtime put
-        # back, and both signals then say nothing happened.
+        # so the files it did not reach stay marked. Detecting "nothing was
+        # replaced" by size and mtime looked like a safe exception and was not: a
+        # file can be rewritten with different bytes at the same length and its
+        # mtime put back, and both signals then say nothing happened.
         if not isinstance(exc, FetchError):
             raise  # the mark is on disk; propagate the real cause unchanged
         if marked:
@@ -417,8 +435,9 @@ def _refresh(
 
     # Every file in *this* set is now at one generation. Files outside it stay
     # marked: finishing ``tabs`` says nothing about whether ``rhiresd`` ever
-    # completed.
-    coherence.clear(out_dir, names)
+    # completed. All of this set has arrived, so one that is still absent is no longer
+    # listed, and nothing will deliver it.
+    coherence.clear(out_dir, [*names, *_absent(out_dir, suffixes, match)])
     return sorted(set(cached))
 
 
