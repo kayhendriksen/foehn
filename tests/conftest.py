@@ -41,6 +41,14 @@ def fetcher(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _skip_without_required_modules(request):
+    """Skip a test marked ``requires`` where one of the modules it names cannot be imported."""
+    for marker in request.node.iter_markers("requires"):
+        for module in marker.args:
+            pytest.importorskip(module)
+
+
+@pytest.fixture(autouse=True)
 def _clear_process_caches():
     """Reset foehn's process-level memoisation between tests.
 
@@ -82,6 +90,7 @@ def write_odim_composite(
     long_name=None,
     values=None,
     unit=None,
+    where=None,
 ):
     """Write a tiny ODIM-H5 Cartesian COMP composite (offline radar fixture).
 
@@ -101,9 +110,9 @@ def write_odim_composite(
         what.attrs["object"] = obj
         what.attrs["date"] = date
         what.attrs["time"] = time
-        where = f.create_group("where")
-        where.attrs.update({"xsize": 3, "ysize": 2, "xscale": 1000.0, "yscale": 1000.0, "projdef": _SWISS_PROJ})
-        where.attrs.update({"UL_lon": 2.68942, "UL_lat": 49.3744})
+        grid = {"xsize": data.shape[1], "ysize": data.shape[0], "xscale": 1000.0, "yscale": 1000.0}
+        corner = {"UL_lon": 2.68942, "UL_lat": 49.3744, "projdef": _SWISS_PROJ}
+        f.create_group("where").attrs.update({**grid, **corner, **(where or {})})
         d1 = f.create_group("dataset1").create_group("data1")
         d1.create_dataset("data", data=data)
         dwhat = d1.create_group("what")
@@ -112,3 +121,32 @@ def write_odim_composite(
             dwhat.attrs["unit"] = unit
         if long_name is not None:
             f.create_group("how").create_group("MeteoSwiss").attrs["long_name"] = long_name
+
+
+def write_grib2_members(path, members):
+    """A tiny regular-grid GRIB2 file holding one field per ensemble member."""
+    eccodes = pytest.importorskip("eccodes")
+    import numpy as np
+
+    with path.open("wb") as stream:
+        for number in members:
+            gid = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+            for key, value in {
+                "Ni": 3,
+                "Nj": 2,
+                "latitudeOfFirstGridPointInDegrees": 47.0,
+                "longitudeOfFirstGridPointInDegrees": 7.0,
+                "latitudeOfLastGridPointInDegrees": 46.0,
+                "longitudeOfLastGridPointInDegrees": 9.0,
+                "iDirectionIncrementInDegrees": 1.0,
+                "jDirectionIncrementInDegrees": 1.0,
+                "shortName": "2t",
+                "productDefinitionTemplateNumber": 1,
+                "perturbationNumber": number,
+                "numberOfForecastsInEnsemble": 3,
+                "typeOfEnsembleForecast": 0 if number == 0 else 1,
+            }.items():
+                eccodes.codes_set(gid, key, value)
+            eccodes.codes_set_values(gid, np.arange(6, dtype=float) + number)
+            eccodes.codes_write(gid, stream)
+            eccodes.codes_release(gid)

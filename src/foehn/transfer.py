@@ -22,12 +22,13 @@ import hashlib
 import json
 import logging
 import os
+import zipfile
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from foehn import atomicwrite
 from foehn._urls import redact_urls, safe_url
@@ -57,6 +58,22 @@ class DownloadResult:
     skipped: int = 0
     failed: int = 0
     filenames: list[str] = field(default_factory=list)
+    listed_nothing: bool = False
+    """The Collection listed no file of this kind, so this run says nothing about what changed.
+
+    Not a failure: the hail radar is empty out of season.
+    """
+
+    @property
+    def complete(self) -> bool:
+        """Whether this run saw everything there is and fetched all it wanted of it.
+
+        The one test of a run that later ones may build on: only then is a file that
+        is not listed really gone, and only then may ``since`` move past this run. A
+        cursor moved past a failure, or past an empty listing, skips whatever was
+        restated before it.
+        """
+        return self.failed == 0 and not self.listed_nothing
 
     def __add__(self, other: DownloadResult) -> DownloadResult:
         """Combine two results, for callers that run more than one pass.
@@ -70,6 +87,7 @@ class DownloadResult:
             skipped=self.skipped + other.skipped,
             failed=self.failed + other.failed,
             filenames=self.filenames + other.filenames,
+            listed_nothing=self.listed_nothing or other.listed_nothing,
         )
 
 
@@ -105,13 +123,28 @@ def exists(_asset: Asset, filepath: Path) -> bool:
     return filepath.exists()
 
 
+def skip_except(skip: SkipRule | None, forced: set[str]) -> SkipRule:
+    """*skip*, but never for a file whose generation is in question.
+
+    When a Collection omits ``updated``, or states it in a form that will not
+    parse, every local file counts as current. A retry then skipped the files it
+    was there to repair, and clearing their marker on that "success" released
+    the mix untouched.
+    """
+
+    def decide(asset: Asset, path: Path) -> bool:
+        return path.name not in forced and skip is not None and skip(asset, path)
+
+    return decide
+
+
 # How far a file's mtime may sit below the ``updated`` it was dated with and
 # still count as that revision. A filesystem that keeps whole (or even) seconds
 # rounds the date down, and without slack it would read as stale on every run.
 _MTIME_SLACK = timedelta(seconds=2)
 
 
-def _upstream_revision(asset: Asset) -> datetime | None:
+def upstream_revision(asset: Asset) -> datetime | None:
     """When MeteoSwiss last restated *asset*, or None if the listing does not say."""
     if not asset.updated:
         return None
@@ -137,7 +170,7 @@ def already_current(asset: Asset, filepath: Path) -> bool:
     """
     if not filepath.exists():
         return False
-    remote_dt = _upstream_revision(asset)
+    remote_dt = upstream_revision(asset)
     if remote_dt is None:
         return True
     try:
@@ -157,7 +190,7 @@ def _date_by_revision(path: Path, asset: Asset) -> None:
     Best effort: where the filesystem refuses, the file keeps its completion
     time.
     """
-    revision = _upstream_revision(asset)
+    revision = upstream_revision(asset)
     if revision is None:
         return
     with contextlib.suppress(OSError):
@@ -205,21 +238,28 @@ def _href_digest(href: str) -> str:
     return hashlib.sha256(href.encode("utf-8")).hexdigest()
 
 
+def _recorded_materialization(out_dir: Path) -> dict[str, Any]:
+    """What the marker in *out_dir* says, or nothing if there is none that can be read."""
+    try:
+        recorded = json.loads((out_dir / _MATERIALIZATION_MARKER).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    return recorded if isinstance(recorded, dict) else {}
+
+
 def materialization_current(asset: Asset, out_dir: Path) -> bool:
     """Whether ``out_dir`` is a complete materialization of this Archive Asset."""
-    marker = out_dir / _MATERIALIZATION_MARKER
-    try:
-        recorded = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return False
-    if not isinstance(recorded, dict):
-        return False
+    recorded = _recorded_materialization(out_dir)
     # "href" is the pre-0.5 spelling. Still honoured on read so an existing
     # workspace is not re-downloaded; only ever written as a digest.
     legacy = recorded.get("href") == asset.href
     if not (recorded.get("href_sha256") == _href_digest(asset.href) or legacy):
         return False
     if asset.updated and recorded.get("updated") != asset.updated:
+        return False
+    # A marker without the list says nothing about them, and is taken at its word.
+    members = recorded.get("members")
+    if isinstance(members, list) and not all((out_dir / str(name)).is_file() for name in members):
         return False
     if legacy:
         # Accepting it is not enough: the URL it holds can carry a query token,
@@ -228,7 +268,7 @@ def materialization_current(asset: Asset, out_dir: Path) -> bool:
         # If that rewrite fails, the token is still there — swallowing the error
         # and reporting "current" would leave it there for good, so report not
         # current instead and let the archive be materialized again.
-        return _migrate_marker(marker, asset)
+        return _migrate_marker(out_dir / _MATERIALIZATION_MARKER, asset)
     return True
 
 
@@ -250,6 +290,62 @@ def _migrate_marker(marker: Path, asset: Asset) -> bool:
     return True
 
 
+# What a file manager leaves in a folder that was merely looked at.
+_FILE_MANAGER_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
+
+
+def _files_not_of(asset: Asset, directory: Path) -> list[str]:
+    """The files in *directory* that no download of this Archive Asset put there."""
+    members = _recorded_materialization(directory).get("members")
+    if not isinstance(members, list):
+        # foehn 0.5 did not list them, but it left the ZIP they came from beside them.
+        members = []
+        with (
+            contextlib.suppress(OSError, ValueError, zipfile.BadZipFile),
+            zipfile.ZipFile(directory / asset.name) as zf,
+        ):
+            members = zf.namelist()
+    ours = {asset.name, *map(str, members)}
+    found = {
+        path.relative_to(directory).as_posix()
+        for path in directory.rglob("*")
+        if (path.is_symlink() or not path.is_dir()) and path.name not in _FILE_MANAGER_FILES
+    }
+    return sorted(name for name in found - ours if not name.startswith(".foehn-"))
+
+
+def refuse_a_shared_directory(asset: Asset, out_dir: Path, destination: Path | None = None) -> None:
+    """Raise ValueError if *out_dir* is a link to a directory an archive may not replace.
+
+    Publishing one replaces the whole directory. Behind a link that can be any
+    directory: the one the link is in, another Dataset's, or one with other files.
+    A download completed there earlier does not settle it, since anyone who uses
+    the directory can have added to it since.
+
+    *destination* is the directory about to be replaced, where that was settled
+    earlier. *out_dir* has to lead there still: a link pointed elsewhere meanwhile
+    would have the new place judged and the old one replaced.
+    """
+    real, bronze = out_dir.resolve(), out_dir.parent.resolve()
+    if destination is not None and destination != real:
+        raise ValueError(
+            f"{out_dir} led to {destination} when this download started, and now leads to {real}. "
+            "Nothing was replaced. Run the download again."
+        )
+    if real == bronze / out_dir.name:
+        return  # no link: a directory of foehn's own
+    if real.is_relative_to(bronze) or bronze.is_relative_to(real):
+        held = "which holds other downloads, or is among them"
+    elif others := _files_not_of(asset, real):
+        held = f"which holds files foehn has no record of, such as {others[0]!r}"
+    else:
+        return
+    raise ValueError(
+        f"{out_dir} is a link to {real}, {held}. Downloading this dataset would replace all of it. "
+        "Keep only this dataset there, or link to an empty directory instead."
+    )
+
+
 def materialize_archive(
     asset: Asset,
     out_dir: Path,
@@ -261,13 +357,17 @@ def materialize_archive(
     """Fetch and extract one Archive Asset as a staged, complete Bronze directory."""
     if not force and materialization_current(asset, out_dir):
         return DownloadResult(total_assets=1, skipped=1)
+    refuse_a_shared_directory(asset, out_dir)
 
     def write(fetcher: Fetcher, asset: Asset, path: Path, _etag: str | None) -> WriteResult:
         with atomicwrite.staged(path, suffix=".transfer") as staged:
             fetcher.stream(asset.href, staged, timeout=timeout)
         return WriteResult(downloaded=True)
 
-    with atomicwrite.staged_directory(out_dir) as staged_dir:
+    def check(destination: Path) -> None:
+        refuse_a_shared_directory(asset, out_dir, destination)
+
+    with atomicwrite.staged_directory(out_dir, check=check) as staged_dir:
         result = fetch_all(
             [asset],
             staged_dir,
@@ -277,9 +377,17 @@ def materialize_archive(
             label="archive",
         )
         safe_extract(staged_dir / asset.name, staged_dir)
+        # The archive itself is not a member: deleting it to save space is fine.
+        members = sorted(
+            path.relative_to(staged_dir).as_posix()
+            for path in staged_dir.rglob("*")
+            if path.is_file() and path != staged_dir / asset.name
+        )
         atomicwrite.write_text(
             staged_dir / _MATERIALIZATION_MARKER,
-            json.dumps({"href_sha256": _href_digest(asset.href), "updated": asset.updated}, sort_keys=True),
+            json.dumps(
+                {"href_sha256": _href_digest(asset.href), "updated": asset.updated, "members": members}, sort_keys=True
+            ),
             mode=atomicwrite.PRIVATE_FILE_MODE,
         )
     return result
@@ -454,5 +562,7 @@ __all__ = [
     "fetch_all",
     "materialization_current",
     "materialize_archive",
+    "refuse_a_shared_directory",
+    "skip_except",
     "stream_to_disk",
 ]

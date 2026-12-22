@@ -28,7 +28,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from foehn import __version__
-from foehn._urls import safe_url, validate_download_href, validate_stac_url
+from foehn._urls import names_a_file, safe_url, validate_download_href, validate_stac_url
 from foehn.atomicwrite import staged
 from foehn.collections import STAC_API_BASE
 
@@ -123,14 +123,14 @@ class Fetcher(Protocol):
         *,
         cache: bool = False,
         datetime_filter: str | None = None,
-        max_items: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Return STAC items in a collection, following pagination.
+        """Return every STAC item in a collection, following pagination.
 
         ``cache`` permits serving a recent listing instead of re-walking; how
         long one stays valid is the fetcher's decision, not the caller's.
-        ``datetime_filter`` narrows the listing server-side. ``max_items`` stops
-        paginating early, in the API's order — which is oldest first.
+        ``datetime_filter`` narrows the listing server-side. A walk that cannot
+        be finished raises :class:`FetchError`: callers delete what a listing
+        leaves out, so a partial one must never be returned as if it were whole.
         """
         ...
 
@@ -175,6 +175,34 @@ class _AllowlistedSession(requests.Session):
                     f"Refusing redirect from {safe_url(resp.url)} to {safe_url(location)!r}"
                 ) from exc
         return target
+
+
+def _names_its_files(item: object) -> bool:
+    """Whether *item* says where each of its files is, as STAC requires.
+
+    A file whose address is missing or names no file would pass for one that was
+    withdrawn, and a download deletes those.
+    """
+    assets = item.get("assets") if isinstance(item, dict) else None
+    return isinstance(assets, dict) and all(
+        isinstance(asset, dict) and names_a_file(asset.get("href")) for asset in assets.values()
+    )
+
+
+def _next_page(page: dict[str, Any], url: str) -> str | None:
+    """Where the listing goes on after *page*, found at *url*, or None if it was the last one.
+
+    A page that announces another without saying where is an error. Taken for the
+    last one, it made every file after it look withdrawn.
+    """
+    links = page.get("links", [])
+    if isinstance(links, list) and all(isinstance(link, dict) for link in links):
+        following = [link.get("href") for link in links if link.get("rel") == "next"]
+        if not following:
+            return None
+        if isinstance(following[0], str) and following[0]:
+            return validate_stac_url(following[0])
+    raise FetchError(f"{safe_url(url)} does not say where the listing continues.")
 
 
 class HttpFetcher:
@@ -268,7 +296,6 @@ class HttpFetcher:
         *,
         cache: bool = False,
         datetime_filter: str | None = None,
-        max_items: int | None = None,
     ) -> list[dict[str, Any]]:
         """Paginate through a collection's items.
 
@@ -282,16 +309,9 @@ class HttpFetcher:
         never cheaper to re-fetch than to keep (see ``_LISTING_TTL_FACTOR``). Only
         the fetcher can measure that, which is why callers say whether a stale
         listing is acceptable and not for how long.
-
-        ``max_items`` stops after the first page(s) covering that many items.
-        The API lists oldest first, so those are the *oldest* items: no download
-        path uses it, because the newest run or timestep is never on the first
-        page. Truncated listings are never cached, so a partial result is never
-        served later as if it were complete.
         """
-        cacheable = cache and max_items is None
         key = (collection_id, datetime_filter)
-        if cacheable:
+        if cache:
             with self._cache_lock:
                 hit = self._listing_cache.get(key)
             if hit is not None and time.monotonic() - hit[0] < hit[1]:
@@ -304,21 +324,27 @@ class HttpFetcher:
         url: str | None = first_page
         session = self._session()
         started = time.monotonic()
+        walked: set[str] = set()
         while url:
+            if url in walked:
+                raise FetchError(f"The listing of {collection_id} loops: {safe_url(url)} came up as its own next page.")
+            walked.add(url)
             with _as_fetch_error(url):
                 resp = session.get(url, timeout=30)
                 resp.raise_for_status()
                 data = resp.json()
-            collected.extend(data.get("features", []))
-            if max_items is not None and len(collected) >= max_items:
-                return collected[:max_items]
-            next_href = next(
-                (link["href"] for link in data.get("links", []) if link.get("rel") == "next"),
-                None,
-            )
-            url = validate_stac_url(next_href) if next_href else None
+            features = data.get("features") if isinstance(data, dict) else None
+            if not isinstance(features, list):
+                # An error body served with status 200. Read as an empty page, it
+                # ended the walk early and everything after it looked unpublished.
+                raise FetchError(f"{safe_url(url)} did not return a page of items.")
+            if unusable := [item for item in features if not _names_its_files(item)]:
+                name = unusable[0].get("id") if isinstance(unusable[0], dict) else unusable[0]
+                raise FetchError(f"{safe_url(url)} lists {name!r} without a usable address for each of its files.")
+            collected.extend(features)
+            url = _next_page(data, url)
 
-        if cacheable:
+        if cache:
             elapsed = time.monotonic() - started
             ttl = min(max(elapsed * _LISTING_TTL_FACTOR, _LISTING_TTL_MIN_SECONDS), _LISTING_TTL_MAX_SECONDS)
             self._store_listing(key, time.monotonic(), ttl, collected)

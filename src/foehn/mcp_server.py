@@ -85,7 +85,7 @@ _INSPECTABLE_GRIDS = sorted(registry.grid_datasets())
 # ``load_data`` named twelve loadable datasets when the registry had thirteen.
 _CATEGORY_CODES = ", ".join(sorted(CATEGORIES))
 
-# The most data one load_data or describe_data call may download. This layer's
+# The most data one load_data, describe_data or aggregate_data call may download. This layer's
 # own, like the row cap: the calendar filters trim rows only after each file has
 # been downloaded, so without a ceiling one call — frequency="t" over every
 # station's history, say — fetched gigabytes into the server's memory. Sized to
@@ -93,8 +93,8 @@ _CATEGORY_CODES = ", ".join(sorted(CATEGORIES))
 # with the filters that would narrow it, rather than run until the host fails.
 _LOAD_BUDGET_BYTES = 1_000_000_000
 
-# Every listing tool returns a page at a time, at most this many rows: it bounds
-# what goes back to a model's context window. The smn inventory is ~19,500 rows
+# load_data and the listings that can be long return a page at a time, at most this
+# many rows: it bounds what goes back to a model's context window. The smn inventory is ~19,500 rows
 # (~600k tokens) and the forecast points ~5,800 (~340k tokens); either alone
 # overflowed it before they were paged.
 _PAGE_MAX = 500
@@ -824,7 +824,7 @@ def describe_grid(
     **Cost warning:** foehn is download-then-lazy — the first call downloads the
     *entire* matched file(s) to the local cache before it can report anything. An
     unfiltered NetCDF collection means the whole collection: surface_derived_grid
-    is ~30 GB over 3,698 files, satellite_derived_grid ~9 GB. Pass `match` unless
+    is ~30 GB over about 3,800 files, satellite_derived_grid ~9 GB. Pass `match` unless
     you mean it. climate_scenarios_grid is ~900 MB unfiltered, and a single
     GRIB2/radar file is only a few MB. Above 1,000 files the call is refused
     rather than started. Several NetCDF files are combined in memory unless the
@@ -843,6 +843,8 @@ def describe_grid(
     # purpose: its message names the MCP tools rather than the Python functions,
     # which is the guidance an LLM caller can act on.
     if dataset in COLLECTIONS and dataset not in _INSPECTABLE_GRIDS:
+        if not registry.spec(dataset).tabular:
+            raise ValueError(registry.unreadable_message(dataset))
         raise ValueError(f"Dataset {dataset!r} is CSV/tabular. Use describe_data() or load_data() instead.")
     # open_dataset enforces the single-file match= requirement for GRIB2/radar.
 
@@ -1065,16 +1067,19 @@ load_data(), describe_data() and aggregate_data() support these filters (all com
 - **year** — e.g. year=[2025] or year=[2020, 2021, 2022]
 - **month** — e.g. month=[6, 7, 8] for summer months (works across years)
 - **date_from / date_to** — e.g. date_from="2025-06-01", date_to="2025-08-31"
-- **columns** — e.g. columns=["tre200s0"] to return only temperature
 - **drop_null** — e.g. drop_null="w3pnd2y0" to keep only rows with hail data
+
+load_data() also takes:
+
+- **columns** — e.g. columns=["tre200s0"] to return only temperature
 - **sort** — "asc" (oldest first) or "desc" (newest first). Omitted means
   unsorted: rows come back grouped by station, not in timestamp order.
 
 ## Limits and performance
 
 load_data() returns at most {_PAGE_MAX} rows per call — page on with
-`offset`/`next_offset`; `total` says how many rows match — and load_data() and
-describe_data() may each download at most {load_budget}; a call
+`offset`/`next_offset`; `total` says how many rows match — and load_data(),
+describe_data() and aggregate_data() may each download at most {load_budget}; a call
 past that is refused with the filters that would narrow it. MeteoSwiss publishes
 one file per station and time slice, so:
 - **station, frequency and time_slice decide the download** — narrow them first,

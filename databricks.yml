@@ -76,7 +76,6 @@ _worker: &worker
     num_workers: 0                        # single-node
     spark_conf:
       spark.master: "local[*]"
-      spark.databricks.delta.schema.autoMerge.enabled: "true"
     azure_attributes:
       availability: SPOT_WITH_FALLBACK    # cost savings; remove for AWS/GCP
 
@@ -104,7 +103,7 @@ resources:
 
       tasks:
         - task_key: download
-          description: "foehn --recent → bronze CSVs written to Unity Catalog Volume"
+          description: "foehn download → bronze CSVs written to Unity Catalog Volume"
           job_cluster_key: worker
           python_wheel_task:
             package_name: foehn
@@ -266,7 +265,7 @@ resources:
 
       tasks:
         - task_key: download_historical
-          description: "foehn --historical → bronze CSVs in Unity Catalog Volume"
+          description: "foehn download --historical → bronze CSVs in Unity Catalog Volume"
           job_cluster_key: worker
           python_wheel_task:
             package_name: foehn

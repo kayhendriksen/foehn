@@ -822,6 +822,11 @@ class TestAggregateData:
 
 
 class TestDescribeGrid:
+    def test_climate_normals_are_not_called_loadable(self):
+        with pytest.raises(ValueError, match="climate_normals") as refused:
+            describe_grid("climate_normals")
+        assert "load_data()" not in str(refused.value)
+
     def test_grids_are_cached_in_the_user_cache_not_the_working_directory(self, monkeypatch):
         """A client starts the server wherever it likes — often ``/``, where nothing can be written."""
         from foehn.workspace import DATA_DIR_ENV, user_cache_root

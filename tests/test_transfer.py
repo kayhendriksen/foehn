@@ -15,6 +15,7 @@ import time
 import pytest
 
 from foehn.assets import Asset
+from foehn.atomicwrite import staged
 from foehn.fetch import FetchError
 from foehn.transfer import DownloadResult, WriteResult, already_current, csv_to_disk, fetch_all, stream_to_disk
 from tests.fakes import InMemoryFetcher
@@ -441,3 +442,19 @@ def test_an_interrupted_batch_records_every_transfer_that_finished(tmp_path):
         fetch_all([slow, interrupt], tmp_path, fetcher=InMemoryFetcher(), workers=2, write=write, etags=etags)
 
     assert etags == {slow.href: "fresh", interrupt.href: "old"}
+
+
+def test_a_name_near_the_filesystem_limit_can_be_staged_twice(tmp_path):
+    """A download is staged by the transfer and again by the fetcher, and both names carried the target's."""
+
+    class Staging(InMemoryFetcher):
+        def stream(self, url, path, *, timeout=120):
+            with staged(path, suffix=".part") as tmp:
+                super().stream(url, tmp, timeout=timeout)
+
+    name = "x" * 200 + ".nc"
+    fake = Staging()
+    fake.default_body = b"grid"
+
+    assert fetch_all([asset(name)], tmp_path, fetcher=fake).failed == 0
+    assert (tmp_path / name).read_bytes() == b"grid"

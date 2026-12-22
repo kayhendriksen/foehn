@@ -2,6 +2,7 @@
 
 import re
 import shutil
+from datetime import UTC, datetime
 from unittest.mock import MagicMock, call, patch
 
 import polars as pl
@@ -9,6 +10,7 @@ import pytest
 from conftest import FIXTURES_DIR
 
 from foehn import registry
+from foehn.collections import RADAR_SUFFIXES
 from scripts.ingest_delta import (
     INGESTED_DATASETS,
     RADAR_PRODUCT_PATTERN,
@@ -249,6 +251,16 @@ def test_write_to_delta(mock_spark):
     writer = mock_spark.createDataFrame.return_value.write
     writer.mode.assert_called_with("overwrite")
     writer.mode.return_value.option.assert_called_with("overwriteSchema", "true")
+
+
+def test_write_to_delta_labels_timestamps_as_utc(mock_spark):
+    """Unlabelled, Spark reads them in the session's time zone and stores another instant."""
+    _require_arrow()
+    _write_to_delta(mock_spark, pl.DataFrame({"at": [datetime(2026, 7, 1, 12)]}), "`c`.`s`.`t`")
+
+    (table,) = mock_spark.createDataFrame.call_args.args
+    assert str(table.schema.field("at").type) == "timestamp[us, tz=UTC]"
+    assert table.column("at").to_pylist() == [datetime(2026, 7, 1, 12, tzinfo=UTC)]
 
 
 def test_write_to_delta_maps_columns_by_name_when_a_name_needs_it(mock_spark):
@@ -712,6 +724,17 @@ def test_radar_product_reads_meteoswiss_lowercase_names(name, product):
     found = re.match(RADAR_PRODUCT_PATTERN, name)
     assert found is not None
     assert found.group(0).upper() == product
+
+
+@pytest.mark.parametrize("suffix", RADAR_SUFFIXES)
+def test_radar_files_are_indexed_under_every_suffix_that_is_downloaded(tmp_path, mock_spark, suffix):
+    h5_dir = tmp_path / "radar_precip"
+    h5_dir.mkdir()
+    (h5_dir / f"cpc2630112000_00060.001{suffix}").write_bytes(b"x")
+
+    _ingest_radar(mock_spark, tmp_path, "`main`", "`meteoswiss`", ("radar_precip",))
+
+    mock_spark.read.format.return_value.option.assert_called_once_with("pathGlobFilter", "*{.h5,.hdf5}")
 
 
 def test_radar_merge_backfills_products_an_earlier_run_left_empty(tmp_path, mock_spark):

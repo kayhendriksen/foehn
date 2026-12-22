@@ -265,6 +265,7 @@ filterwarnings = [
 ]
 markers = [
     "live: opt-in tests that hit the live MeteoSwiss STAC/S3 (run with -m live)",
+    "requires(*modules): skip the test where one of these optional modules is missing",
 ]
 
 [tool.hatch.build.targets.wheel]

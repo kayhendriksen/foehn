@@ -7,13 +7,17 @@ readers take — the normalisation that used to be written out once per reader.
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import polars as pl
 import pytest
 from conftest import CLIMATE_SCENARIOS_CSV, make_zip
 
+import foehn
+from foehn.collections import COLLECTIONS
 from foehn.fetch import DEFAULT_WORKERS
 from foehn.readers import Filters, apply_time_filters, read_archive, read_preamble, read_standard
-from tests.fakes import InMemoryFetcher, stac_item
+from tests.fakes import InMemoryFetcher, stac_collection, stac_item
 
 # --- Normalisation ---
 
@@ -125,7 +129,7 @@ def test_date_bounds_must_not_be_reversed():
 def test_timezone_bounds_are_normalized_before_polars_compares_them():
     filters = Filters.build(date_from="2025-01-01T00:00:00+01:00")
 
-    assert filters.date_from == "2024-12-31T23:00:00"
+    assert filters.date_from == datetime(2024, 12, 31, 23)
     assert apply_time_filters(_frame(["2024-12-31 22:00", "2024-12-31 23:00"]), filters).height == 1
 
 
@@ -283,3 +287,106 @@ def test_archive_reader_refuses_a_station_beside_a_known_one():
 
     with pytest.raises(ValueError, match=r"station=\['zzz'\]\. It has: ABE\."):
         read_archive("climate_scenarios_indoor", Filters.build(station=["ABE", "ZZZ"]), fetcher=fake)
+
+
+def _flip_a_data_byte(zip_bytes: bytes) -> bytes:
+    damaged = bytearray(zip_bytes)
+    damaged[zip_bytes.index(b"21.5")] ^= 0xFF
+    return bytes(damaged)
+
+
+@pytest.mark.parametrize("damage", [lambda _: b"<html>502</html>", lambda z: z[: len(z) // 2], _flip_a_data_byte])
+def test_a_damaged_archive_is_named_in_a_value_error(damage):
+    """``BadZipFile`` is neither a ValueError nor an OSError, so the CLI let it out as a traceback."""
+    intact = make_zip({"ABE_2020_RCP26_a.csv": b"time.yy,top\n2020,21.5\n"})
+    fake = _fetcher([stac_item("i", "https://data.geo.admin.ch/x/indoor.zip")], body=damage(intact))
+
+    with pytest.raises(ValueError, match=r"indoor\.zip is not a readable ZIP archive"):
+        read_archive("climate_scenarios_indoor", Filters.build(), fetcher=fake)
+
+
+# --- Files that differ from their siblings ---
+
+
+def _serve_smn(fetcher, second):
+    """Two daily station files, the second one given in full."""
+    urls = [f"https://data.geo.admin.ch/ogd-smn_{station}_d_recent.csv" for station in ("ber", "zur")]
+    fetcher.add_items(COLLECTIONS["smn"], [stac_item(url[-19:-16], url) for url in urls])
+    meta = "https://data.geo.admin.ch/ogd-smn_meta_parameters.csv"
+    fetcher.add_collection(COLLECTIONS["smn"], stac_collection(COLLECTIONS["smn"], meta))
+    fetcher.add_body(meta, "parameter_shortname;parameter_datatype\ntre200d0;Float\n")
+    fetcher.add_body(urls[0], "station_abbr;reference_timestamp;tre200d0\nBER;01.01.2026 00:00;1.5\n")
+    fetcher.add_body(urls[1], second)
+
+
+@pytest.mark.parametrize("filters", [{}, {"month": 1}, {"date_from": "2026-01-01"}])
+def test_a_station_file_without_rows_does_not_untype_the_others(fetcher, filters):
+    """The header alone made the timestamps text, and the first calendar filter then failed."""
+    _serve_smn(fetcher, "station_abbr;reference_timestamp;tre200d0\n")
+
+    df = foehn.load("smn", frequency="d", **filters)
+
+    assert df["reference_timestamp"].to_list() == [datetime(2026, 1, 1)]
+
+
+def test_the_last_representable_day_is_a_valid_bound(fetcher):
+    _serve_smn(fetcher, "station_abbr;reference_timestamp;tre200d0\nZUR;01.01.2026 00:00;2.5\n")
+
+    assert foehn.load("smn", frequency="d", date_from="2025-01-01", date_to="9999-12-31").height == 2
+
+
+def test_a_bare_day_ends_with_its_last_instant():
+    df = _frame(["2025-08-31 00:00", "2025-08-31 23:50", "2025-09-01 00:00"])
+
+    assert apply_time_filters(df, Filters.build(date_to="2025-08-31")).height == 2
+    assert apply_time_filters(df, Filters.build(date_to="2025-08-31T00:00")).height == 1
+
+
+def test_a_column_two_forecast_files_share_does_not_double_the_rows(fetcher):
+    """Joined on whatever the files had in common, a flag that differed kept them apart."""
+    collection = COLLECTIONS["forecast_local"]
+    fetcher.add_collection(collection, stac_collection(collection))
+    urls = []
+    for name, flag in (("temp", 0), ("rain", 1)):
+        urls.append(f"https://data.geo.admin.ch/vnut12.lssw.202612210000.{name}.csv")
+        fetcher.add_body(urls[-1], f"point_id;point_type_id;Date;flag;{name}\n1;1;202612211200;{flag};5\n")
+    fetcher.add_items(collection, [stac_item("day", *urls)])
+
+    df = foehn.load("forecast_local")
+
+    assert df.height == 1
+    assert (df["temp"][0], df["rain"][0]) == (5, 5)
+
+
+def test_a_column_every_forecast_file_has_is_kept_once_per_parameter(fetcher):
+    """The second clash asked polars for a second ``flag_right``, and the load failed."""
+    collection = COLLECTIONS["forecast_local"]
+    fetcher.add_collection(collection, stac_collection(collection))
+    urls = [f"https://data.geo.admin.ch/vnut12.lssw.202612210000.{name}.csv" for name in ("aaa", "bbb", "ccc")]
+    for flag, url in enumerate(urls):
+        fetcher.add_body(url, f"point_id;point_type_id;Date;flag;{url[-7:-4]}\n1;1;202612211200;{flag};5\n")
+    fetcher.add_items(collection, [stac_item("day", *urls)])
+
+    df = foehn.load("forecast_local")
+    assert df.select("flag_aaa", "flag_bbb", "flag_ccc").rows() == [(0, 1, 2)]
+    assert not {"flag", "flag_right"} & set(df.columns)
+
+    # The name is the same whichever files are read, and says which are needed.
+    fetcher.gets.clear()
+    some = foehn.load("forecast_local", columns=["aaa", "flag_bbb"])
+    assert some.select("aaa", "flag_bbb").rows() == [(5, 1)]
+    assert [url for url in fetcher.gets if "vnut12" in url] == urls[:2]
+
+
+def test_forecast_columns_follow_the_first_file(fetcher):
+    """The timestamp each file derives stays beside it, whatever joins the files."""
+    collection = COLLECTIONS["forecast_local"]
+    fetcher.add_collection(collection, stac_collection(collection))
+    urls = [f"https://data.geo.admin.ch/vnut12.lssw.202612210000.{name}.csv" for name in ("aaa", "bbb", "ccc")]
+    for url in urls:
+        fetcher.add_body(url, f"point_id;point_type_id;Date;{url[-7:-4]}\n1;1;202612211200;5\n")
+    fetcher.add_items(collection, [stac_item("day", *urls)])
+
+    df = foehn.load("forecast_local")
+
+    assert df.columns == ["point_id", "point_type_id", "Date", "aaa", "reference_timestamp", "bbb", "ccc"]

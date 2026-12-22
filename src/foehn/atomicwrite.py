@@ -20,7 +20,7 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from pathlib import Path
 
 from foehn._locking import exclusive_directory_lock
@@ -100,9 +100,8 @@ def _reap_stale_stages(path: Path) -> None:
     at least a day ago — cannot appear while this process runs, so the first
     scan of a directory finds everything a per-write scan would.
 
-    Target-specific legacy patterns migrate workspaces created before the
-    shared namespace was introduced. Their age gate avoids touching a live
-    writer from an older foehn process during a rolling upgrade.
+    Only foehn's own namespace: the parent can be any directory a user exports to,
+    and a hidden file named after the target there is theirs.
     """
     parent = path.parent
     with _reaped_lock:
@@ -111,15 +110,7 @@ def _reap_stale_stages(path: Path) -> None:
         _reaped.add(parent)
 
     cutoff = time.time() - _STALE_AFTER_SECONDS
-    patterns = (
-        f"{_STAGE_PREFIX}*",
-        f".{path.name}.*.tmp",
-        f".{path.name}.*.part",
-        f".{path.name}.*.transfer",
-        f".{path.name}.staging-*",
-    )
-    candidates = {candidate for pattern in patterns for candidate in parent.glob(pattern)}
-    for candidate in candidates:
+    for candidate in list(parent.glob(f"{_STAGE_PREFIX}*")):
         try:
             if candidate.stat().st_mtime < cutoff:
                 _remove_tree(candidate)
@@ -129,7 +120,9 @@ def _reap_stale_stages(path: Path) -> None:
 
 
 def _stage_name(path: Path, suffix: str) -> Path:
-    return path.parent / f"{_STAGE_PREFIX}{uuid.uuid4().hex}-{path.name}{suffix}"
+    # Only the end of the target's name, which is there for a person looking at
+    # the directory: a stage can itself be staged, and filesystems cap a name at 255.
+    return path.parent / f"{_STAGE_PREFIX}{uuid.uuid4().hex}-{path.name[-40:]}{suffix}"
 
 
 def _new_stage_file(path: Path, suffix: str) -> Path:
@@ -254,6 +247,7 @@ def recover_directory(path: Path) -> None:
     Checking first is safe because a publication's backup only exists while its
     publisher holds the same dataset lock, or after that publisher was killed.
     """
+    path = path.resolve()  # where staged_directory puts the backup
     backup_path = path.with_name(_BACKUP_PREFIX + path.name)
     if backup_path.exists():
         with _directory_lock(path.parent):
@@ -261,7 +255,7 @@ def recover_directory(path: Path) -> None:
 
 
 @contextlib.contextmanager
-def staged_directory(path: Path) -> Generator[Path]:
+def staged_directory(path: Path, *, check: Callable[[Path], None] | None = None) -> Generator[Path]:
     """Build a complete sibling directory, then publish it at ``path``.
 
     An existing directory remains untouched while the replacement is written.
@@ -272,7 +266,15 @@ def staged_directory(path: Path) -> Generator[Path]:
     The previous generation is parked under ``_BACKUP_PREFIX``, inside foehn's
     own namespace. Publication moves and deletes it, so under a plain name like
     ``<target>.previous`` it could destroy a user's own directory.
+
+    ``check`` is called with *path* right before what is there is deleted, and
+    raises to keep it. Asking only before the build is not enough: a build can
+    take minutes, and the directory can fill up meanwhile.
+
+    A link is written through. Replaced by a directory, it would leave whoever
+    opens the place it pointed to with the old contents.
     """
+    path = path.resolve()
     backup_path = path.with_name(_BACKUP_PREFIX + path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
     _reap_stale_stages(path)
@@ -285,6 +287,8 @@ def staged_directory(path: Path) -> Generator[Path]:
         staged_path.chmod(_published_directory_mode(path))
         with _directory_lock(path.parent):
             _recover_directory(path, backup_path)
+            if check is not None:
+                check(path)
             if path.exists():
                 path.replace(backup_path)
             try:

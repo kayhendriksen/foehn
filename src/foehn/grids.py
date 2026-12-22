@@ -41,6 +41,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import re
@@ -49,8 +50,8 @@ import threading
 import time
 import uuid
 import warnings
-from collections.abc import Callable, Generator
-from dataclasses import dataclass
+from collections.abc import Callable, Generator, Hashable, Mapping
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from types import ModuleType
@@ -65,6 +66,7 @@ from foehn.workspace import Workspace
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    import numpy as np
     import xarray as xr
     from xarray import Dataset as XrDataset  # for scopes where a parameter named ``xr`` hides the module
 
@@ -206,6 +208,12 @@ def _reap_stale_snapshots(out_dir: Path) -> None:
             shutil.rmtree(candidate, ignore_errors=True)
         except OSError:
             continue
+    # A process that is killed leaves its hold's file behind too. Only the
+    # process that made one ever locks it, so an old one nobody holds is done with.
+    for lock in out_dir.glob(f"{_HOLD_PREFIX}*.lock"):
+        with contextlib.suppress(OSError):
+            if lock.stat().st_mtime < cutoff and not is_held(lock):
+                lock.unlink()
 
 
 def _inode_key(out_dir: Path, files: list[Path]) -> _InodeKey | None:
@@ -513,6 +521,7 @@ class GridReader:
         engine: str | None = None,
     ) -> xr.Dataset:
         """Validate, materialize, and open one Grid Dataset."""
+        _check_match(match)
         if self.max_files == 1 and match is None:
             fmt = COLLECTION_META[dataset]["format"]
             raise ValueError(
@@ -564,6 +573,13 @@ class GridReader:
             raise ValueError("rechunk= is not supported with stack= (the cube is written separately).")
         # Asked before anything is fetched: the source can be hundreds of MB.
         _check_mode(mode)
+        _check_match(match)
+        _refuse_a_foreign_target(store)
+        if workspace.bronze(dataset).resolve().is_relative_to(store.resolve()):
+            raise ValueError(
+                f"{store} is where the downloads for this store would go, and it would replace them. "
+                f"Choose a path beside them, e.g. {workspace.root / 'zarr' / 'grid.zarr'}."
+            )
         if rechunk:
             self.require()
             _require_dask()
@@ -587,21 +603,10 @@ class GridReader:
                     run_datetime=self.run_datetime,
                     fetcher=fetcher,
                 )
-                if mode == "w":
-                    with atomicwrite.staged_directory(store) as staged:
-                        self.cube(
-                            files,
-                            staged,
-                            dataset=dataset,
-                            workspace=workspace,
-                            fetcher=fetcher,
-                            variables=variables,
-                            mode=mode,
-                        )
-                else:
+                with _destination(store, mode) as target:
                     self.cube(
                         files,
-                        store,
+                        target,
                         dataset=dataset,
                         workspace=workspace,
                         fetcher=fetcher,
@@ -622,11 +627,7 @@ class GridReader:
                 fetcher=fetcher,
             ) as ds,
         ):
-            if mode == "w":
-                with atomicwrite.staged_directory(store) as staged:
-                    _write_zarr(ds, staged, mode, rechunk=rechunk)
-            else:
-                _write_zarr(ds, store, mode, rechunk=rechunk)
+            write_zarr(ds, store, mode, rechunk=rechunk)
 
 
 # --- Writing ---------------------------------------------------------------
@@ -660,6 +661,231 @@ def _sanitize_noncf_time_units(ds: xr.Dataset) -> xr.Dataset:
     return ds
 
 
+# How every refused append ends: what the caller can do instead.
+_REBUILD = 'Write to another store, or pass mode="w" to replace this one.'
+
+
+def _is_zarr_store(path: Path) -> bool:
+    """Whether *path* is the root of a Zarr group or array, and Zarr can read it as one.
+
+    Not by a file's name, nor by what it claims to be: this is what lets
+    ``mode="w"`` delete a directory, and any folder can hold a ``zarr.json``.
+    """
+
+    def metadata(name: str) -> dict[str, Any]:
+        try:
+            found = json.loads((path / name).read_bytes())
+        except (OSError, ValueError):
+            return {}
+        return found if isinstance(found, dict) else {}
+
+    v3 = metadata("zarr.json")
+    kind = v3.get("node_type") if v3.get("zarr_format") == 3 else None
+    if kind not in ("group", "array"):
+        in_v2 = {".zgroup": "group", ".zarray": "array"}
+        kind = next((kind for name, kind in in_v2.items() if metadata(name).get("zarr_format") == 2), None)
+    if kind is None:
+        return False
+    try:
+        import zarr
+    except ImportError:
+        return True  # nothing can be written without it, so nothing is replaced either
+    try:
+        if kind == "group":
+            # Its own metadata is what counts. A damaged summary of its members does
+            # not make it any less of a store, and replacing it repairs that.
+            zarr.open_group(str(path), mode="r", use_consolidated=False)
+        else:
+            zarr.open_array(str(path), mode="r")
+    except Exception:  # noqa: BLE001 - it raises whatever the missing or odd entry trips up
+        return False
+    return True
+
+
+def _refuse_a_foreign_target(store: Path) -> None:
+    """Refuse a target holding something other than a Zarr store.
+
+    Replacing a store deletes the directory that was there, so a mistyped path
+    (``store="~/Documents"``) would take everything in it along.
+    """
+    if not store.exists() or _is_zarr_store(store):
+        return
+    if store.is_dir() and not any(store.iterdir()):
+        return
+    what = "a directory with other files in it" if store.is_dir() else "a file"
+    raise ValueError(
+        f"{store} is {what}, not a Zarr store, and writing there could destroy it. "
+        f"Choose a path that does not exist yet, e.g. {store / 'grid.zarr' if store.is_dir() else f'{store}.zarr'}."
+    )
+
+
+@contextlib.contextmanager
+def _destination(store: Path, mode: str) -> Generator[Path]:
+    """Where a write goes: a stage that replaces *store* once complete, or *store* itself to extend it."""
+    if mode != "w":
+        yield store
+        return
+    with atomicwrite.staged_directory(store, check=_refuse_a_foreign_target) as staged:
+        yield staged
+
+
+@contextlib.contextmanager
+def _opened_store(xr: ModuleType, store: Path, **kwargs: object) -> Generator[xr.Dataset]:
+    """Open a Zarr store to read it back, closing it afterwards."""
+    with warnings.catch_warnings():
+        # foehn writes consolidated metadata, but the store may be something
+        # else's. The slower path is fine here and the advice is not for us.
+        warnings.filterwarnings("ignore", message=".*consolidated metadata.*", category=RuntimeWarning)
+        opened = xr.open_zarr(store, **kwargs)
+    with opened:
+        yield opened
+
+
+def _reads_back(xr: ModuleType, new: xr.Variable, stored: xr.Variable) -> bool:
+    """Whether *new*'s times survive being written in the unit *stored* counts in.
+
+    xarray encodes them with the store's encoding, and where that cannot hold
+    them — five minutes, in a store counting whole days — it switches to a finer
+    unit without restating the unit in the store: 5 minutes read back as 5 days.
+    """
+    units = stored.encoding.get("units")
+    if not isinstance(units, str) or " since " not in units:
+        return True
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # xarray warns of the switch; the answer below is what counts
+        encoded = xr.conventions.encode_cf_variable(xr.Variable(new.dims, new.values, encoding=stored.encoding))
+        attrs = {**encoded.attrs, "units": units}
+        decoded = xr.conventions.decode_cf_variable("time", xr.Variable(encoded.dims, encoded.values, attrs))
+        return bool(decoded.equals(xr.Variable(new.dims, new.values)))
+
+
+# How MeteoSwiss writes "no dimension". Its satellite products went from the number
+# 1.0 to the text "1", so one series carries both.
+_DIMENSIONLESS = frozenset({"1.0", "1", "-"})
+
+
+def _units(ds: xr.Dataset) -> dict[Hashable, str]:
+    """The unit of each variable that states one, also where it was moved aside as non-CF.
+
+    That covers what a time counts from: every monthly grid counts "months since"
+    its own month, so two different months both read 0.
+    """
+    units = {name: str(var.attrs.get("units", var.attrs.get("units_noncf", ""))) for name, var in ds.variables.items()}
+    return {name: "1" if unit in _DIMENSIONLESS else unit for name, unit in units.items() if unit}
+
+
+def _refuse_other_units(ds: xr.Dataset, stored: Mapping[Hashable, str], store: Path) -> None:
+    """Raise ValueError if *store* would state another unit for *ds*'s values than they are in.
+
+    xarray keeps the attributes a store has and converts nothing, so 2 cm written
+    into a store of millimetres read back as 2 mm. Numbers that state no unit are
+    refused there too. A store that states none claims nothing, and is left to be
+    extended: radar cubes written by foehn 0.5.0 are like that.
+    """
+    ours = _units(ds)
+    for name, unit in stored.items():
+        if name in ds.variables and ours.get(name) != unit:
+            raise ValueError(
+                f"{store.name} holds {str(name)!r} in {unit!r} and the data being written has it in "
+                f"{ours.get(name, 'no stated unit')!r}, which would read back as {unit!r}. {_REBUILD}"
+            )
+
+
+def _plan_append(ds: xr.Dataset, store: Path, mode: str) -> str | None:
+    """The dimension to append *ds* to *store* along, or None if it only adds variables.
+
+    Left to itself, xarray's append mode overwrites every variable the two share:
+    writing January to a store of December left January alone. So a write that
+    would change what the store holds is refused here, before anything is
+    touched. ``r+`` exists to overwrite values, so it is refused only what would
+    change the meaning of others: a unit, or a coordinate they are placed by.
+    """
+    xr = _require_xarray()
+    with _opened_store(xr, store) as existing:
+        shared = sorted((name for name in ds.variables if name in existing.variables), key=lambda n: ds[n].size)
+
+        def unchanged(name: Hashable) -> bool:
+            return ds.variables[name].equals(existing.variables[name])
+
+        _refuse_other_units(ds, _units(existing), store)
+        garbled = [n for n in shared if not _reads_back(xr, ds.variables[n], existing.variables[n])]
+        if mode == "r+":
+            _refuse_moving_others(ds, existing, store, unchanged)
+        else:
+            # A dimension without coordinates has only its size to compare, and
+            # xarray writes a variable of another size without complaint: the
+            # store then no longer opens.
+            resized = any(existing.sizes.get(dim, size) != size for dim, size in ds.sizes.items())
+            # Smallest first, so a differing time axis settles it before any field is read.
+            if not resized and all(unchanged(name) for name in shared):
+                return None
+            _refuse_unless_later(ds, existing, store, unchanged)
+        if garbled:
+            unit = existing[garbled[0]].encoding["units"]
+            raise ValueError(
+                f"{store.name} counts {garbled[0]!r} in {unit!r}, which cannot hold the times being written; "
+                f"they would read back wrong. {_REBUILD}"
+            )
+    return None if mode == "r+" else "time"
+
+
+def _refuse_moving_others(
+    ds: xr.Dataset, existing: xr.Dataset, store: Path, unchanged: Callable[[Hashable], bool]
+) -> None:
+    """Raise ValueError if writing *ds* over *existing* would place or date a variable *ds* does not hold anew."""
+    changed = {name for name in ds.coords if name in existing.coords and not unchanged(name)}
+    moved = sorted(
+        str(name) for name, var in existing.data_vars.items() if name not in ds.variables and changed & set(var.coords)
+    )
+    if moved:
+        raise ValueError(
+            f"{sorted(map(str, changed))} of the data being written differ from {store.name}'s, which would move "
+            f"{moved} there as well. {_REBUILD}"
+        )
+
+
+def _refuse_unless_later(
+    ds: xr.Dataset, existing: xr.Dataset, store: Path, unchanged: Callable[[Hashable], bool]
+) -> None:
+    """Raise ValueError unless *ds* continues *existing* along ``time`` and changes nothing else."""
+    ours, theirs = _along_time(ds), _along_time(existing)
+    overwritten = sorted(
+        str(name)
+        for name in ds.variables
+        if name in existing.variables and str(name) not in ours & theirs and not unchanged(name)
+    )
+    if overwritten:
+        single = "time" in overwritten and not existing["time"].dims
+        hint = " It holds one timestep; to collect several, build a new store with stack=True." if single else ""
+        raise ValueError(f'mode="a" would overwrite {overwritten} in {store.name}, not add to them.{hint} {_REBUILD}')
+    sizes = {
+        str(dim): (existing.sizes[dim], size)
+        for dim, size in ds.sizes.items()
+        if dim != "time" and existing.sizes.get(dim, size) != size
+    }
+    if sizes:
+        differing = ", ".join(f"{dim} ({held} in the store, {new} here)" for dim, (held, new) in sorted(sizes.items()))
+        raise ValueError(f"The data being appended is on another grid than {store.name}: {differing}. {_REBUILD}")
+    if ours != theirs or "time" not in ours:
+        raise ValueError(
+            f"{store.name} holds {sorted(theirs)} along time and the data being appended "
+            f"{sorted(ours)}; appending would leave them different lengths. {_REBUILD}"
+        )
+    new, stored = ds.indexes["time"], existing.indexes["time"]
+    if new.dtype.kind != stored.dtype.kind:
+        raise ValueError(
+            f"{store.name} counts time in {stored.dtype} and the data being appended in {new.dtype}, "
+            f"so they cannot share an axis. {_REBUILD}"
+        )
+    if not (new.is_monotonic_increasing and new.is_unique and new[0] > stored.max()):
+        known = len(new.intersection(stored))
+        raise ValueError(
+            f'{store.name} already reaches {stored.max()}, and mode="a" only adds later timesteps: of the '
+            f"{len(new)} being appended (from {new.min()}), {known} are already in it. "
+            f"Narrow match= to the new files. {_REBUILD}"
+        )
+
+
 def _write_zarr(
     ds: xr.Dataset,
     store: Path,
@@ -667,6 +893,7 @@ def _write_zarr(
     *,
     rechunk: dict[str, int] | None = None,
     append_dim: str | None = None,
+    zarr_format: int | None = None,
 ) -> None:
     """Write inside a staged replacement or directly into an append target.
 
@@ -676,6 +903,8 @@ def _write_zarr(
     'grids' extra does not install.
     """
     ds = _sanitize_noncf_time_units(ds)
+    if append_dim is None and mode not in {"w", "w-"} and _is_zarr_store(store):
+        append_dim = _plan_append(ds, store, mode)
     if rechunk:
         _require_dask()
         ds = ds.chunk(rechunk)
@@ -697,7 +926,7 @@ def _write_zarr(
         if append_dim is not None:
             ds.to_zarr(store, mode=zarr_mode, append_dim=append_dim)
         else:
-            ds.to_zarr(store, mode=zarr_mode)
+            ds.to_zarr(store, mode=zarr_mode, zarr_format=zarr_format)
 
 
 def write_zarr(
@@ -709,11 +938,8 @@ def write_zarr(
     append_dim: str | None = None,
 ) -> None:
     """Stage replacement stores; append to existing stores without copying them."""
-    if mode == "w":
-        with atomicwrite.staged_directory(store) as staged:
-            _write_zarr(ds, staged, mode, rechunk=rechunk, append_dim=append_dim)
-    else:
-        _write_zarr(ds, store, mode, rechunk=rechunk, append_dim=append_dim)
+    with _destination(store, mode) as target:
+        _write_zarr(ds, target, mode, rechunk=rechunk, append_dim=append_dim)
 
 
 def _unknown_variables(ds: xr.Dataset, wanted: list[str]) -> list[str]:
@@ -932,16 +1158,16 @@ def open_radar(files: list[Path], **_: object) -> xr.Dataset:
 _STACK_TIME_ENCODING = {"units": "seconds since 1970-01-01", "calendar": "proleptic_gregorian", "dtype": "int64"}
 
 
-def _time_keys(ds: xr.Dataset) -> frozenset[int]:
-    """The timestamps *ds* carries, as integer nanoseconds.
+def _timestamps(ds: xr.Dataset) -> list[int]:
+    """The timestamps *ds* carries, in order, as integer nanoseconds.
 
-    Normalised to one unit because the two sides of the comparison do not share
+    Normalised to one unit because the two sides of a comparison do not share
     one: an ODIM composite opens at ``datetime64[s]`` while the same instant read
     back out of a Zarr store is ``datetime64[ns]``. Worse, ``.tolist()`` on those
     two returns different *types* — ``datetime`` for seconds, ``int`` for
-    nanoseconds — so the sets never intersected and every timestep looked new.
+    nanoseconds — so they never compare equal and every timestep looks new.
     """
-    return frozenset(ds["time"].values.ravel().astype("datetime64[ns]").astype("int64").tolist())
+    return ds["time"].values.ravel().astype("datetime64[ns]").astype("int64").tolist()
 
 
 # Every Zarr write mode xarray accepts. Validated before anything branches on
@@ -949,6 +1175,15 @@ def _time_keys(ds: xr.Dataset) -> frozenset[int]:
 # could skip a file as already stored or take the in-place region update.
 _ZARR_MODES = ("w", "w-", "a", "a-", "r+")
 ZarrMode = Literal["w", "w-", "a", "a-", "r+"]
+
+
+def _check_match(match: str | None) -> None:
+    """Refuse a blank ``match``: every name contains it, so it selects the whole collection.
+
+    A radar cube has no file cap, and downloaded ~13,000 files for one.
+    """
+    if match is not None and not match.strip():
+        raise ValueError("match= is blank, which would select every file. Give part of the filenames you want.")
 
 
 def _check_mode(mode: str) -> None:
@@ -961,108 +1196,161 @@ def _source_fingerprint(data: bytes) -> str:
     return hashlib.blake2b(data, digest_size=16).hexdigest()
 
 
-def _cube_times(xr: ModuleType, store: Path) -> frozenset[int]:
-    """The timestamps an existing cube already holds, or nothing if it has none.
+def _along_time(ds: xr.Dataset) -> set[str]:
+    """The variables that have a value per timestep, the time axis itself among them."""
+    return {str(name) for name, var in ds.variables.items() if "time" in var.dims}
 
-    A store that cannot be opened is treated as holding nothing: the append then
-    skips no timestep, rather than failing on the way to a write that would have
-    worked.
+
+@dataclass(frozen=True)
+class _Layout:
+    """What all timesteps of a cube share, and one that is added or revised has to match.
+
+    xarray checks none of it. It overwrites the axes on an append, which moved
+    every earlier timestep onto the new one's grid, and ignores them on a revision.
     """
-    if not store.exists():
-        return frozenset()
-    try:
-        with warnings.catch_warnings():
-            # foehn writes consolidated metadata, but this may be reading a store
-            # written by something that did not. Only the time coordinate is
-            # wanted, so the slower path is fine and the advice is not for us.
-            warnings.filterwarnings("ignore", message=".*consolidated metadata.*", category=RuntimeWarning)
-            with xr.open_zarr(store) as existing:
-                if "time" not in existing.coords:
-                    return frozenset()
-                return _time_keys(existing)
-    except Exception as exc:  # noqa: BLE001 - an unreadable store means "unknown", not "fail"
-        logger.debug("Could not read existing times from %s (%s); appending without de-duplication", store, exc)
-        return frozenset()
+
+    units: dict[Hashable, str]
+    fields: set[str]
+    axes: dict[str, np.ndarray]
+
+    @classmethod
+    def of(cls, ds: xr.Dataset) -> _Layout:
+        axes = {str(name): index.to_numpy() for name, index in ds.indexes.items() if name != "time"}
+        return cls(_units(ds), _along_time(ds), axes)
+
+    def refuse_another(self, ds: xr.Dataset, path: Path, store: Path) -> None:
+        """Raise ValueError unless *ds*, read from *path*, can share the cube in *store*."""
+        _refuse_other_units(ds, self.units, store)
+        theirs = _Layout.of(ds)
+        if theirs.fields != self.fields:
+            # One would grow without the other, and the store then no longer opens.
+            raise ValueError(
+                f"{store.name} holds {sorted(self.fields)} along time and {path.name} has {sorted(theirs.fields)}, "
+                f"so they cannot share a cube. {_REBUILD}"
+            )
+        for name, new in theirs.axes.items():
+            held = self.axes.get(name, new)
+            if not odim.same_axis(new, held):
+                raise ValueError(
+                    f"{path.name} is on another grid than {store.name}: {name} has {new.size} cells from {new[0]} "
+                    f"to {new[-1]}, and {held.size} from {held[0]} to {held[-1]} in the store. {_REBUILD}"
+                )
 
 
-def _refuse_a_duplicated_axis(xr: ModuleType, store: Path) -> None:
-    """Refuse to extend a cube whose time axis already repeats a timestamp.
+def _held(xr: ModuleType, store: Path) -> tuple[dict[int, int], _Layout | None]:
+    """Where each timestep sits on an existing cube's time axis, and what they share. Nothing if there is no cube.
 
-    Stores written before revisions were resolved per observation can hold the
-    same instant twice — once per CombiPrecip quality code — and extending one
-    cannot tell which copy is the correction. It is rebuilt, not guessed at.
+    Refuses an axis that repeats a timestamp. Stores written before revisions
+    were resolved per observation can hold the same instant twice — once per
+    CombiPrecip quality code — and extending one cannot tell which copy is the
+    correction. It is rebuilt, not guessed at.
     """
-    if not store.exists():
-        return
-    try:
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=".*consolidated metadata.*", category=RuntimeWarning)
-            with xr.open_zarr(store) as existing:
-                if "time" not in existing.coords:
-                    return
-                stamps = existing["time"].values.ravel().astype("datetime64[ns]")
-    except Exception as exc:  # noqa: BLE001 - unreadable: the append path reports it, as before
-        logger.debug("Could not check the time axis of %s (%s)", store, exc)
-        return
-    unique = len(set(stamps.astype("int64").tolist()))
-    if unique == len(stamps):
-        return
-    raise ValueError(
-        f"{store.name} repeats {len(stamps) - unique} timestamp(s) on its time axis, left by a foehn "
-        "version that appended two revisions of one radar observation. Extending it would keep "
-        'whichever copy came first. Rebuild it with mode="w" (the default), e.g. '
-        'foehn.to_zarr(dataset, match=..., stack=True, mode="w").'
-    )
+    if not _is_zarr_store(store):
+        return {}, None
+    with _opened_store(xr, store) as existing:
+        stamps = _timestamps(existing) if "time" in existing.coords else []
+        layout = _Layout.of(existing)
+    axis = {stamp: position for position, stamp in enumerate(stamps)}
+    if len(axis) < len(stamps):
+        raise ValueError(
+            f"{store.name} repeats {len(stamps) - len(axis)} timestamp(s) on its time axis, left by a foehn "
+            "version that appended two revisions of one radar observation. Extending it would keep "
+            'whichever copy came first. Rebuild it with mode="w" (the default), e.g. '
+            'foehn.to_zarr(dataset, match=..., stack=True, mode="w").'
+        )
+    return axis, layout
 
 
-def _cube_time_index(xr: ModuleType, store: Path) -> dict[int, int]:
-    """Map each stored timestamp to its position on the cube's time axis."""
-    if not store.exists():
-        return {}
-    try:
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=".*consolidated metadata.*", category=RuntimeWarning)
-            with xr.open_zarr(store) as existing:
-                if "time" not in existing.coords:
-                    return {}
-                stamps = existing["time"].values.ravel().astype("datetime64[ns]").astype("int64").tolist()
-        return {stamp: position for position, stamp in enumerate(stamps)}
-    except Exception as exc:  # noqa: BLE001 - an unindexable axis is reported by the write that needs it
-        logger.debug("Could not index the time axis of %s (%s)", store, exc)
-        return {}
+@dataclass
+class _CubeHistory:
+    """What produced each timestep of a radar cube, kept in the store's own attributes.
 
-
-def _stored_sources(store: Path) -> dict[str, str]:
-    """Which revision of which file produced each stored timestep.
-
-    Kept in the store's own attributes so it survives the process. Without it an
-    append can only ask whether a timestamp is present, and MeteoSwiss restates
-    a timestamp's *values* under the same name — CombiPrecip reanalysis replaces
-    the original hourly file about eight days later. Presence alone would skip
-    that file forever and leave the cube on the superseded numbers.
+    There, so it survives the process. Without it an append can only ask whether
+    a timestamp is present, and MeteoSwiss restates a timestamp's *values* under
+    the same name — CombiPrecip reanalysis replaces the original hourly file
+    about eight days later. Presence alone would skip that file forever and leave
+    the cube on the superseded numbers.
     """
-    try:
+
+    sources: dict[str, str] = field(default_factory=dict)
+    """Timestamp to the fingerprint of the file it was read from."""
+
+    qualities: dict[str, int] = field(default_factory=dict)
+    """Timestamp to CombiPrecip's quality code. Absent where a product has none."""
+
+    series: str | None = None
+    """The product the cube holds, or None if it was written before that was recorded."""
+
+    def record(self, key: str, fingerprint: str, quality: int | None, series: str | None) -> None:
+        """Note that the timestep *key* holds the file with *fingerprint*, of *series*.
+
+        For a file found to be there already as well: a better quality code can come
+        with the very same bytes, and a cube from before its product was recorded
+        learns it that way. Never before that is known, or a file that is refused
+        would leave its own product behind as the cube's.
+        """
+        self.series = series
+        self.sources[key] = fingerprint
+        if quality is not None:
+            self.qualities[key] = max(quality, self.qualities.get(key, quality))
+
+    @classmethod
+    def read(cls, store: Path) -> _CubeHistory:
+        """The recorded history. Empty where there is no store, or an older foehn recorded none.
+
+        One that is there and makes no sense is refused. Taken for an empty one, it
+        let a poorer revision or another product into a cube it was protecting.
+        """
+        if not _is_zarr_store(store):
+            return cls()
         import zarr
 
-        recorded = zarr.open_group(str(store), mode="r").attrs.get("foehn_sources")
-        return {str(key): str(value) for key, value in recorded.items()} if isinstance(recorded, dict) else {}
-    except Exception as exc:  # noqa: BLE001 - fingerprints only save work; without them a timestep is rewritten
-        logger.debug("Could not read source fingerprints from %s (%s)", store, exc)
-        return {}
+        attrs: dict[str, Any] = dict(zarr.open_group(str(store), mode="r").attrs)
+        sources, qualities = attrs.get("foehn_sources", {}), attrs.get("foehn_qualities", {})
+        series = attrs.get("foehn_series")
+        readable = {
+            "foehn_sources": isinstance(sources, dict) and all(isinstance(v, str) for v in sources.values()),
+            "foehn_qualities": isinstance(qualities, dict) and all(type(v) is int for v in qualities.values()),
+            "foehn_series": series is None or isinstance(series, str),
+        }
+        if damaged := [name for name, fine in readable.items() if not fine]:
+            raise ValueError(
+                f"{store.name} has a damaged record of what it holds ({', '.join(damaged)} in its attributes), so "
+                f"nothing would stop a poorer or foreign file from replacing good data. {_REBUILD} "
+                "To extend it without that record, delete the attribute."
+            )
+        return cls(sources, qualities, series)
 
+    def attributes(self) -> dict[str, Any]:
+        """This history as it is kept in a store. A copy, to be compared with later."""
+        return {
+            "foehn_sources": dict(self.sources),
+            "foehn_qualities": dict(self.qualities),
+            "foehn_series": self.series,
+        }
 
-def _record_sources(store: Path, recorded: dict[str, str]) -> None:
-    """Note which file revision produced the timesteps just written."""
-    try:
+    def write(self, store: Path) -> None:
+        """Record this history in *store*."""
         import zarr
 
-        group = zarr.open_group(str(store), mode="a")
-        existing = group.attrs.get("foehn_sources")
-        merged = {str(key): str(value) for key, value in existing.items()} if isinstance(existing, dict) else {}
-        merged.update(recorded)
-        group.attrs["foehn_sources"] = merged
-    except Exception as exc:  # noqa: BLE001 - never worth failing a good write over  # pragma: no cover
-        logger.debug("Could not record source fingerprints in %s (%s)", store, exc)
+        zarr.open_group(str(store), mode="r+").attrs.update(self.attributes())
+
+    @contextlib.contextmanager
+    def kept_in(self, store: Path) -> Generator[None]:
+        """Record in *store* what changes in here, also when it ends in an error."""
+        before = self.attributes()
+        try:
+            yield
+        except BaseException:
+            # What stopped it is what the caller has to hear about, Ctrl-C above all.
+            if self.attributes() != before:
+                try:
+                    self.write(store)
+                except Exception as exc:  # noqa: BLE001 - the error on its way out matters more
+                    logger.warning("Could not record what %s holds (%s)", store.name, exc)
+            raise
+        if self.attributes() != before:
+            self.write(store)
 
 
 # Radar composites are named product, observation time, then a per-product code:
@@ -1075,34 +1363,63 @@ _RADAR_NAME_RE = re.compile(
 )
 
 
+@dataclass(frozen=True)
+class _RadarName:
+    """What a radar composite's filename says about it."""
+
+    series: str
+    """Product and accumulation period, e.g. ``cpc_00060``: what makes two files comparable."""
+
+    time: str
+    quality: int | None
+
+    @classmethod
+    def parse(cls, name: str) -> _RadarName | None:
+        found = _RADAR_NAME_RE.match(name)
+        if found is None:
+            return None
+        product, code = found["product"].lower(), found["code"]
+        quality = int(code) if product == "cpc" and code.isdigit() else None
+        return cls(product + (found["accumulation"] or ""), found["time"], quality)
+
+
 def _one_file_per_observation(files: list[Path]) -> list[Path]:
     """Keep one revision of each observation: the best quality, then the newest file.
 
-    Appended as two equal timestamps, two files for one observation would let the
-    next append "revise" the pair with whichever comes first — putting the
-    superseded values back over the correction. Names that do not
-    follow the convention are kept as they are; the unique-axis rule in
-    :func:`cube_radar` still applies to them.
+    Names that do not follow the convention are kept as they are; the
+    unique-axis rule in :func:`cube_radar` still applies to them.
     """
-    best: dict[tuple[str, str, str], tuple[tuple[int, float, str], Path]] = {}
+    best: dict[tuple[str, str], tuple[tuple[int, float, str], Path]] = {}
     unnamed: list[Path] = []
     for path in files:
-        found = _RADAR_NAME_RE.match(path.name)
-        if found is None:
+        name = _RadarName.parse(path.name)
+        if name is None:
             unnamed.append(path)
             continue
-        product = found["product"].lower()
-        code = found["code"]
-        quality = int(code) if product == "cpc" and code.isdigit() else -1
-        rank = (quality, path.stat().st_mtime, path.name)
-        observation = (product, found["time"], found["accumulation"] or "")
+        rank = (-1 if name.quality is None else name.quality, path.stat().st_mtime, path.name)
+        observation = (name.series, name.time)
         if observation not in best or rank > best[observation][0]:
-            if observation in best:
-                logger.debug("%s supersedes %s for the same observation", path.name, best[observation][1].name)
             best[observation] = (rank, path)
-        else:
-            logger.debug("%s superseded by %s for the same observation", path.name, best[observation][1].name)
     return sorted([*(path for _, path in best.values()), *unnamed])
+
+
+def _single_series(files: list[Path], store: Path, recorded: str | None) -> str | None:
+    """The one product *files* and the cube hold, refusing a mixture before anything is written.
+
+    Five-minute and hourly sums at alternating timesteps would read as one
+    series, and two products fail part-way through with an xarray error that
+    names neither.
+    """
+    found = {name.series for path in files if (name := _RadarName.parse(path.name)) is not None}
+    if recorded is not None:
+        found.add(recorded)
+    if len(found) > 1:
+        holds = f" ({store.name} holds {recorded})" if recorded is not None else ""
+        raise ValueError(
+            f"A radar cube holds one product, and this one would mix {', '.join(sorted(found))}{holds}. "
+            "Start match= with the letters of the product you want, or write to another store."
+        )
+    return next(iter(found), None)
 
 
 def cube_radar(
@@ -1124,9 +1441,10 @@ def cube_radar(
     Both matter: a ``match``'s listing is cumulative, so the same files come back
     every time, and MeteoSwiss restates a timestamp's values under its original
     name days later — or under a second name, when CombiPrecip's quality code
-    changes, in which case only the best revision is used. The time axis stays
-    unique within a call too: a timestep this call already wrote is revised in
-    place rather than appended again.
+    changes, in which case only the best revision is used, whether the other is
+    in this match or already in the store. The time axis stays unique within a
+    call too: a timestep this call already wrote is revised in place rather than
+    appended again.
     """
     xr = _require_xarray()
 
@@ -1138,93 +1456,151 @@ def cube_radar(
     # "w-" (create, never clobber) and "r+" (modify, never truncate) into a
     # silent overwrite of the store they were chosen to protect.
     extending = mode not in {"w", "w-"}
-    if extending:
-        _refuse_a_duplicated_axis(xr, store)
-    stored_times = _cube_times(xr, store) if extending else frozenset()
-    stored_sources = _stored_sources(store) if extending else {}
+    # Read once and kept in step below, so a call costs one pass over the axis
+    # however many timesteps it revises.
+    axis, layout = _held(xr, store) if extending else ({}, None)
+    history = _CubeHistory.read(store) if extending else _CubeHistory()
+    chosen = _one_file_per_observation(files)
+    series = _single_series(chosen, store, history.series)
+
     # An exact file fingerprint also identifies the timestamp inside its header.
     # Ignore orphaned records for timestamps the current store no longer holds.
-    known_times = {stored_sources[key]: key for key in map(str, stored_times) if key in stored_sources}
+    known_times = {history.sources[key]: key for key in map(str, axis) if key in history.sources}
     requested = {variables} if isinstance(variables, str) else set(variables or ())
     requested_fields = requested - {"time", "x", "y"}
 
-    written = 0
-    # Collected and written once at the end: xarray restates the group's
-    # attributes on every append, so recording them per file left only the last.
-    recorded: dict[str, str] = {}
-    # Radar filenames embed a zero-padded timestamp, so lexical order is chronological.
-    for path in _one_file_per_observation(files):
-        data = path.read_bytes()
-        fingerprint = _source_fingerprint(data)
-        known_time = known_times.get(fingerprint)
-        # A previous file in this call may already have revised this timestamp.
-        unchanged = known_time is not None and stored_sources[known_time] == fingerprint
-        # Each composite has one data variable. Let xarray resolve other names,
-        # including virtual coordinates such as time.year.
-        if unchanged and (not requested_fields or requested_fields == {odim.composite_variable(data)}):
-            continue
-        ds = odim.open_composite(xr, path, data=data)
-        if "time" not in ds.coords:
-            raise ValueError(f"{path.name}: no time coordinate — cannot stack along time.")
-        # Narrowed per file rather than once at the end: only one timestep is ever
-        # in memory. Same rule as everywhere else, hence the same call.
-        ds = select_variables(ds, variables).expand_dims("time")
-        ds["time"].encoding.update(_STACK_TIME_ENCODING)
-
-        keys = _time_keys(ds)
-        if keys and keys <= stored_times:
-            if all(stored_sources.get(str(key)) == fingerprint for key in keys):
-                logger.debug("%s: already in %s and unchanged, not appending again", path.name, store.name)
+    written = False
+    with history.kept_in(store):
+        # Radar filenames embed a zero-padded timestamp, so lexical order is chronological.
+        for path in chosen:
+            name = _RadarName.parse(path.name)
+            quality = name.quality if name is not None else None
+            data = path.read_bytes()
+            fingerprint = _source_fingerprint(data)
+            known_time = known_times.get(fingerprint)
+            # A previous file in this call may already have revised this timestamp.
+            if known_time is not None and history.sources[known_time] != fingerprint:
+                known_time = None
+            # Each composite has one data variable. Let xarray resolve other names,
+            # including virtual coordinates such as time.year.
+            if known_time is not None and (not requested_fields or requested_fields == {odim.composite_variable(data)}):
+                history.record(known_time, fingerprint, quality, series)
                 continue
-            _revise_in_place(xr, ds, store, keys)
-            recorded.update({str(key): fingerprint for key in keys})
-            stored_sources = {**stored_sources, **{str(key): fingerprint for key in keys}}
-            continue
+            ds = odim.open_composite(xr, path, data=data)
+            if "time" not in ds.coords:
+                raise ValueError(f"{path.name}: no time coordinate — cannot stack along time.")
+            # Narrowed per file rather than once at the end: only one timestep is ever
+            # in memory. Same rule as everywhere else, hence the same call.
+            ds = select_variables(ds, variables).expand_dims("time")
+            ds["time"].encoding.update(_STACK_TIME_ENCODING)
+            # A composite is one instant.
+            (stamp,) = _timestamps(ds)
+            key = str(stamp)
+            position = axis.get(stamp)
+            if position is not None:
+                if history.sources.get(key) == fingerprint:
+                    history.record(key, fingerprint, quality, series)
+                    logger.debug("%s: already in %s and unchanged, not appending again", path.name, store.name)
+                    continue
+                if quality is not None and quality < history.qualities.get(key, quality):
+                    logger.debug("%s: %s already holds a better revision", path.name, store.name)
+                    continue
+            if layout is None:
+                layout = _Layout.of(ds)
+            else:
+                layout.refuse_another(ds, path, store)
+            if position is not None:
+                _revise_in_place(ds, store, position)
+            else:
+                write_mode = "a" if written else mode
+                # "a" against a path that does not exist yet creates the store, and there
+                # is no axis to extend on that first write.
+                creating = write_mode in {"w", "w-"} or not store.exists()
+                # xarray replaces the store's attributes with these on every append, so
+                # they carry the history: a run killed here must not leave the other
+                # timesteps unprotected. Without this one, which is not written yet.
+                ds.attrs.update(history.attributes())
+                _write_zarr(ds, store, write_mode, append_dim=None if creating else "time")
+                axis[stamp] = len(axis)
+                written = True
+            history.record(key, fingerprint, quality, series)
 
-        write_mode = "a" if written else mode
-        # "a" against a path that does not exist yet creates the store, and there
-        # is no axis to extend on that first write.
-        creating = write_mode in {"w", "w-"} or not store.exists()
-        _write_zarr(ds, store, write_mode, append_dim=None if creating else "time")
-        recorded.update({str(key): fingerprint for key in keys})
-        written += 1
-        # What this call wrote is "stored" for the rest of it. Captured only at
-        # the start, a second file for the same instant was appended beside the
-        # first instead of revising it.
-        stored_times = stored_times | keys
-        stored_sources = {**stored_sources, **{str(key): fingerprint for key in keys}}
-
-    if recorded:
-        # Merged over what the store held when this call started: an append
-        # restates the group's attributes, so recording only this call's entries
-        # dropped every earlier one — and the next incremental write then had no
-        # history to skip against and rewrote regions that had not changed.
-        _record_sources(store, {**stored_sources, **recorded})
+    if extending and mode != "r+":
+        _restore_time_order(xr, store, list(axis))
 
 
-def _revise_in_place(xr: ModuleType, ds: xr.Dataset, store: Path, keys: frozenset[int]) -> None:
-    """Overwrite the timesteps *ds* covers, leaving the rest of the cube alone.
+# Timesteps held in memory at once while a cube is rewritten.
+_REORDER_BLOCK = 16
 
-    A region write rather than an append: the timestamps already exist, so
-    appending them would duplicate the axis instead of correcting it.
+
+def _restore_time_order(xr: ModuleType, store: Path, stamps: list[int]) -> None:
+    """Rewrite *store* in time order, if *stamps*, its axis, is out of order.
+
+    An append can only add at the end, so a timestep older than the cube's last
+    one — a backfill, or a file published late — lands after it, and selecting a
+    time range then raises. Rebuilding from the listing would lose what upstream
+    no longer holds, so the store is reordered from itself: staged, a few
+    timesteps at a time, and only when it has to be.
     """
-    positions = _cube_time_index(xr, store)
-    missing = sorted(key for key in keys if key not in positions)
-    if missing:
-        raise ValueError(f"Cannot revise {store.name}: its time axis no longer holds the timestep being rewritten.")
+    order = sorted(range(len(stamps)), key=stamps.__getitem__)
+    if order == list(range(len(stamps))):
+        return
+    logger.info("Rewriting %s in time order: it holds timesteps added after later ones", store.name)
+    import zarr
 
-    ordered = sorted(positions[key] for key in keys)
-    if ordered != list(range(ordered[0], ordered[0] + len(ordered))):
-        raise ValueError(f"Cannot revise {store.name}: the timesteps being rewritten are not contiguous.")
+    # In the format it has: the compressors of one are not valid in the other.
+    zarr_format = zarr.open_group(str(store), mode="r").metadata.zarr_format
+    with atomicwrite.staged_directory(store) as staged, _opened_store(xr, store, chunks=None) as cube:
+        for start in range(0, len(order), _REORDER_BLOCK):
+            block = cube.isel(time=order[start : start + _REORDER_BLOCK]).load()
+            if start:
+                _write_zarr(block, staged, "a", append_dim="time")
+            else:
+                _write_zarr(block, staged, "w", zarr_format=zarr_format)
+        _carry_over(store, staged)
 
-    region = {"time": slice(ordered[0], ordered[0] + len(ordered))}
+
+# The metadata of a Zarr store's root, in either format.
+_ROOT_METADATA = frozenset({"zarr.json", ".zgroup", ".zattrs", ".zmetadata"})
+
+
+def _carry_over(store: Path, staged: Path) -> None:
+    """Take along into *staged* what *store* holds beside the cube: other groups, or any file.
+
+    The cube is all that xarray reads from the root, and the directory is replaced
+    whole.
+    """
+    beside = [path for path in store.iterdir() if path.name not in _ROOT_METADATA and not (staged / path.name).exists()]
+    if not beside:
+        return
+    for path in beside:
+        if path.is_dir() and not path.is_symlink():
+            shutil.copytree(path, staged / path.name, symlinks=True)
+        else:
+            shutil.copy2(path, staged / path.name, follow_symlinks=False)
+    import zarr
+
+    with warnings.catch_warnings():
+        # The staged root lists its members, and these were not among them yet. The
+        # warnings are about that listing not being in the v3 specification, and
+        # about files that are not Zarr's.
+        warnings.simplefilter("ignore")
+        zarr.consolidate_metadata(str(staged))
+
+
+def _revise_in_place(ds: xr.Dataset, store: Path, position: int) -> None:
+    """Overwrite the timestep at *position* with *ds*, leaving the rest of the cube alone.
+
+    A region write rather than an append: the timestamp already exists, so
+    appending it would duplicate the axis instead of correcting it.
+    """
     # Coordinates are not part of a region write — they already exist and must
     # not be restated.
     payload = ds.drop_vars([name for name in ds.coords if name in ds.variables])
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=".*consolidated metadata.*", category=RuntimeWarning)
-        payload.to_zarr(store, region=region)
-    logger.debug("Revised %d timestep(s) in %s in place", len(ordered), store.name)
+        payload.to_zarr(store, region={"time": slice(position, position + 1)})
+    logger.debug("Revised timestep %d of %s in place", position, store.name)
 
 
 def cube_grib2(

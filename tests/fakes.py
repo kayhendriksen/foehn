@@ -46,7 +46,7 @@ class InMemoryFetcher:
         # care about traffic (ETag skips, the listing cache, first-page-only).
         self.gets: list[str] = []
         self.streams: list[str] = []
-        self.listings: list[tuple[str, bool, str | None, int | None]] = []
+        self.listings: list[tuple[str, bool, str | None]] = []
         self.collection_calls: list[str] = []
 
     # --- wiring ---------------------------------------------------------
@@ -104,15 +104,13 @@ class InMemoryFetcher:
         *,
         cache: bool = False,
         datetime_filter: str | None = None,
-        max_items: int | None = None,
     ) -> list[dict]:
-        self.listings.append((collection_id, cache, datetime_filter, max_items))
+        self.listings.append((collection_id, cache, datetime_filter))
         self._check(collection_id)
         found = self.items_by_collection.get(collection_id)
         if found is None:
             found = self.any_items if self.any_items is not None else []
-        found = list(found)
-        return found[:max_items] if max_items is not None else found
+        return list(found)
 
     def collection(self, collection_id: str, *, timeout: int = 30) -> dict:
         self.collection_calls.append(collection_id)

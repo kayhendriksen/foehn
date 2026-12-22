@@ -13,11 +13,11 @@ import polars as pl
 import pytest
 from conftest import CLIMATE_SCENARIOS_CSV
 
+from foehn.coherence import group_csv_files
 from foehn.meteocsv import (
     add_forecast_local_timestamp,
     decode_meteoswiss_csv,
     derive_timestamp,
-    group_csv_files,
     load_metadata_types,
     parse_climate_scenarios_csv,
     parse_csv_bytes,

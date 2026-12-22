@@ -18,12 +18,11 @@ from typing import Literal
 import polars as pl
 
 from foehn.atomicwrite import staged
+from foehn.coherence import group_csv_files
 from foehn.meteocsv import (
     column_from_dtype_error,
     combine_frames,
     derive_timestamp,
-    group_csv_files,
-    indoor_station,
     load_metadata_types,
     read_normals_txt,
     scan_climate_scenarios_csv,
@@ -147,12 +146,14 @@ def run_conversions(groups: Iterable[ConversionGroup], convert_one: ConvertOne, 
             continue
         group.out_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            failed += convert_one(group)
+            failures = convert_one(group)
         except Exception as e:  # noqa: BLE001 - one group's failure is counted, not allowed to stop the rest
             failed += 1
             logger.warning("  %s (%d files)... FAIL: %s", group.out_path.name, len(group.sources), e)
             continue
-        if group.out_path.exists():
+        failed += failures
+        # A conversion that failed can leave the previous output standing.
+        if not failures and group.out_path.exists():
             converted += 1
 
     logger.info("  Done: %d converted, %d skipped (up-to-date), %d failed", converted, skipped, failed)
@@ -210,7 +211,7 @@ def _convert_standard_group(collection_key: str, metadata_types: dict[str, type[
         while True:
             try:
                 lazy_frames = [scan_standard_csv(f, schema_overrides=overrides) for f in group.sources]
-                combined = combine_frames(lazy_frames, collection_key)
+                combined = combine_frames(lazy_frames, collection_key, [f.name for f in group.sources])
                 combined = derive_timestamp(combined, collection_key)
                 _write_parquet_atomic(combined, group)
                 break
@@ -276,24 +277,15 @@ def convert_indoor_to_parquet(dataset: str, workspace: Workspace) -> int:
     {station}_{period}_{scenario}_{variant}, which become columns alongside a
     synthesised reference_timestamp. All files are concatenated into one Parquet.
     """
-    csv_files = sorted(workspace.bronze(dataset).glob("*.csv"))
+    # The metadata CSV the archive ships alongside the data is not in the group.
+    csv_files = group_csv_files(workspace.bronze(dataset), dataset).get((), [])
     if not csv_files:
         return 0
 
     def convert_one(group: ConversionGroup) -> int:
-        frames: list[pl.LazyFrame] = []
-        skipped = 0
-        for f in group.sources:
-            if indoor_station(f.name) is None:
-                # The archive ships a metadata CSV alongside the data; not a failure.
-                skipped += 1
-                logger.info("  Skipping non-data file: %s", f.name)
-                continue
-            frames.append(scan_indoor_csv(f))
-        if not frames:
-            return 0
+        frames = [scan_indoor_csv(path) for path in group.sources]
         _write_parquet_atomic(pl.concat(frames, how="diagonal_relaxed"), group)
-        logger.info("  Done: wrote %s (%d files, %d non-data skipped)", group.out_path.name, len(frames), skipped)
+        logger.info("  Done: wrote %s (%d files)", group.out_path.name, len(frames))
         return 0
 
     out_path = workspace.parquet(dataset) / f"{dataset}.parquet"
@@ -302,7 +294,7 @@ def convert_indoor_to_parquet(dataset: str, workspace: Workspace) -> int:
 
 def convert_preamble_to_parquet(dataset: str, workspace: Workspace) -> int:
     """Convert CH2025 climate-scenario CSVs (with metadata preamble) to one Parquet."""
-    csv_files = sorted(f for f in workspace.bronze(dataset).glob("*.csv") if "_meta_" not in f.name)
+    csv_files = group_csv_files(workspace.bronze(dataset), dataset).get((), [])
     if not csv_files:
         return 0
 

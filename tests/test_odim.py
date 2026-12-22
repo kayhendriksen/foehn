@@ -10,6 +10,7 @@ from conftest import write_odim_composite
 
 pytest.importorskip("h5py")
 pytest.importorskip("pyproj")
+np = pytest.importorskip("numpy")
 xr = pytest.importorskip("xarray")
 
 from foehn.odim import open_composite  # noqa: E402
@@ -101,3 +102,14 @@ def test_the_stated_unit_is_carried_onto_the_variable(tmp_path):
     write_odim_composite(path, unit=b"mm")
 
     assert open_composite(xr, path)["acrr"].attrs["units"] == "mm"
+
+
+def test_two_infinite_sentinels_are_told_apart(tmp_path):
+    """Opposite infinities are not the same value: one is "no data", the other "nothing detected"."""
+    path = tmp_path / "composite.h5"
+    write_odim_composite(path, nodata=float("inf"), undetect=float("-inf"))
+
+    values = open_composite(xr, path)["acrr"].values
+
+    assert np.isnan(values[0, 2])
+    assert values[1, 0] == 0

@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import h5py
+    import numpy as np
     import xarray as xr
 
 
@@ -58,6 +59,19 @@ def _snap(origin: float, step: float) -> float:
     """
     snapped = round(origin / step) * step
     return snapped if abs(snapped - origin) <= _SNAP_TOLERANCE * step else origin
+
+
+def same_axis(ours: np.ndarray, theirs: np.ndarray) -> bool:
+    """Whether two axes of cell centres belong to one grid.
+
+    As closely as :func:`_snap` takes a corner for one on the lattice, not
+    exactly: foehn 0.5.0 left it the few metres off, and its cubes are still
+    extended.
+    """
+    if ours.shape != theirs.shape:
+        return False
+    cell = abs(theirs[1] - theirs[0]) if theirs.size > 1 else 0.0
+    return bool((abs(ours - theirs) <= _SNAP_TOLERANCE * cell).all())
 
 
 def open_composite(xr: ModuleType, path: Path, *, data: bytes | None = None) -> xr.Dataset:
@@ -106,14 +120,12 @@ def open_composite(xr: ModuleType, path: Path, *, data: bytes | None = None) -> 
         if "how" in f and "MeteoSwiss" in f["how"]:
             long_name = _attr(f["how"]["MeteoSwiss"], "long_name", "")
 
-    # Physical values: scale, then mask the ODIM sentinels (NaN/Inf-safe).
+    # Physical values: scale, then replace the ODIM sentinels. Compared exactly,
+    # which holds for either infinity; a NaN sentinel equals nothing and needs no
+    # help, since scaling leaves NaN as it is. nodata last, so it wins a tie.
     values = offset + gain * raw
-    nodata_mask = np.isnan(raw) if np.isnan(nodata) else (raw == nodata)
-    values[nodata_mask] = np.nan
-    if np.isinf(undetect):
-        values[np.isinf(raw)] = 0.0
-    elif not np.isnan(undetect):
-        values[raw == undetect] = 0.0
+    values[raw == undetect] = 0.0
+    values[raw == nodata] = np.nan
 
     # Swiss LV95 cell-centre coordinates. The grid is axis-aligned in the ODIM
     # projection, so transforming the upper-left corner gives the origin; row 0
@@ -141,4 +153,4 @@ def open_composite(xr: ModuleType, path: Path, *, data: bytes | None = None) -> 
     return ds
 
 
-__all__ = ["composite_variable", "open_composite"]
+__all__ = ["composite_variable", "open_composite", "same_axis"]

@@ -389,3 +389,20 @@ def test_quiet_cfgrib_drops_only_cfgrib_noise(caplog):
         "a cfgrib problem worth reporting",
         "ecCodes provides no latitudes/longitudes for gridType='unstructured_grid'",
     ]
+
+
+def test_editing_one_datasets_coordinates_leaves_the_next_alone(tmp_path):
+    """The arrays are kept between opens, so a Dataset has to be handed its own."""
+    np = pytest.importorskip("numpy")
+    xr = pytest.importorskip("xarray")
+    kept = np.array([46.0, 47.0])
+
+    def opened():
+        ds = xr.Dataset({"t_2m": ("values", [1.0, 2.0])})
+        return icon.attach_lonlat(ds, "forecast_icon_ch1", Workspace(tmp_path), fetcher=_fake(), what="t_2m")
+
+    with patch.object(icon, "unstructured_lonlat", return_value=(kept, kept)):
+        opened()["lat"].values[0] = -30.0
+
+        assert opened()["lat"].values.tolist() == [46.0, 47.0]
+        assert opened()["lon"].values.tolist() == [46.0, 47.0]
