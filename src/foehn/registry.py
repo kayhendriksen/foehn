@@ -492,10 +492,13 @@ def write_zarr(
     read — so it falls through to the single write rather than raising. Which
     method, not how: what a Dataset needs doing to it on the way to a store is
     ``grids.write_zarr``'s.
+
+    A link is followed once, here. A cube is read back while it is extended, and
+    a link pointed elsewhere meanwhile would mix one store into another.
     """
     _grid_reader(dataset).write_store(
         dataset,
-        store,
+        store.resolve(),
         match=match,
         variables=variables,
         rechunk=rechunk,

@@ -271,6 +271,24 @@ def test_an_incremental_run_prunes_etags_only_when_it_is_clean(tmp_path, failing
     assert (stale in load_etags(Workspace(tmp_path))) is failing
 
 
+@pytest.mark.parametrize("failing", [False, True], ids=["clean", "failed"])
+def test_an_incremental_run_with_nothing_new_prunes_etags_like_any_other(tmp_path, failing):
+    """It deleted the file that was no longer listed and kept its ETag."""
+    listed, gone = (f"{_SMN}/{name}/ogd-smn_{name}_d_recent.csv" for name in ("tst", "old"))
+    save_etags(Workspace(tmp_path), {listed: '"listed"', gone: '"gone"'})
+    bronze = _bronze(tmp_path, "smn", "ogd-smn_old_d_recent.csv", "ogd-smn_tst_d_recent.csv")
+    metadata = "https://data.geo.admin.ch/ogd-smn_meta_stations.csv"
+    fake = _fake([_stac_item(listed)], collection={"assets": {"s": {"href": metadata}}})
+    if failing:
+        fake.fail(metadata)
+
+    result = registry.download("smn", Workspace(tmp_path), since="2026-02-01T00:00:00Z", fetcher=fake)
+
+    assert result.complete is not failing
+    assert ("ogd-smn_old_d_recent.csv" in _files(bronze)) is failing
+    assert load_etags(Workspace(tmp_path)) == {listed: '"listed"'} | ({gone: '"gone"'} if failing else {})
+
+
 def test_csv_download_since_filter(tmp_path):
     """Items older than `since` whose file is on disk are skipped without any HTTP call."""
     url = "https://data.geo.admin.ch/ogd-smn_tst_d_recent.csv"
@@ -1491,6 +1509,31 @@ def test_a_pruning_that_was_interrupted_leaves_no_run_to_convert_by_mistake(tmp_
     assert coherence.read_pending(bronze) == set()
 
 
+@pytest.mark.parametrize("stop", [0, 1, 2])
+def test_an_interrupted_run_is_not_complete_on_the_strength_of_old_etags(tmp_path, stop):
+    """An ETag outlives its file, and passed for proof that this download had fetched it."""
+    workspace, bronze = Workspace(tmp_path), tmp_path / "bronze" / "forecast_local"
+    names = [f"vnut12.lssw.202612210600.{name}.csv" for name in ("aaa", "bbb", "ccc")]
+    fake = _fake(_forecast_listing(*names))
+    fake.default_etag = '"v1"'
+    registry.download("forecast_local", workspace, fetcher=fake)
+    urls = {url.rsplit("/", 1)[1]: url for url in load_etags(workspace)}
+    assert sorted(urls) == names
+    for name in names:
+        (bronze / name).unlink()
+
+    fake.fail(urls[names[stop]], KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        registry.download("forecast_local", workspace, workers=1, fetcher=fake)
+    assert names[stop] in coherence.read_pending(bronze) == set(names) - set(_files(bronze))
+    assert coherence.group_csv_files(bronze, "forecast_local") == {}
+
+    fake.errors.clear()
+    assert registry.download("forecast_local", workspace, fetcher=fake).complete
+    (files,) = coherence.group_csv_files(bronze, "forecast_local").values()
+    assert [path.name for path in files] == names
+
+
 @pytest.mark.parametrize("now", [("temp", "precip"), ("temp",)], ids=["renamed", "withdrawn"])
 @pytest.mark.parametrize("others", [(), ("vnut12.lssw.202612210000.temp.csv",)], ids=["alone", "beside-another-run"])
 def test_a_withdrawn_file_that_could_not_be_deleted_is_not_converted(tmp_path, others, now):
@@ -1742,6 +1785,38 @@ def test_a_linked_archive_is_replaced_whole_by_the_next_edition(tmp_path, zip_ke
 
     assert _files(shared) == ["c.txt", "normwerte.zip"]
     assert not (shared / ".DS_Store").exists()
+
+
+@pytest.mark.parametrize("then", ["linked elsewhere", "removed", "replaced by a folder"])
+@pytest.mark.parametrize("added", [True, False])
+def test_an_archive_is_not_published_where_its_link_no_longer_leads(tmp_path, added, then):
+    """The new place was judged, and the old one replaced along with what had been added to it."""
+    old, new, workspace = tmp_path / "old", tmp_path / "new", Workspace(tmp_path / "data")
+    old.mkdir()
+    new.mkdir()
+    link = workspace.bronze("climate_normals")
+    link.parent.mkdir(parents=True)
+    link.symlink_to(old, target_is_directory=True)
+    fake = _fake([])
+    _archive(fake, "climate_normals")
+    stream = fake.stream
+
+    def meanwhile(*args, **kwargs):
+        if added:
+            (old / "notes.txt").write_text("mine")
+        link.unlink()
+        if then == "linked elsewhere":
+            link.symlink_to(new, target_is_directory=True)
+        elif then == "replaced by a folder":
+            link.mkdir()
+        return stream(*args, **kwargs)
+
+    with patch.object(fake, "stream", meanwhile), pytest.raises(ValueError, match="now leads to"):
+        registry.download("climate_normals", workspace, fetcher=fake)
+    assert (_files(old), _files(new)) == (["notes.txt"] if added else [], [])
+
+    assert registry.download("climate_normals", workspace, fetcher=fake).downloaded == 1
+    assert (link / "a.txt").read_bytes() == b"good"
 
 
 @pytest.mark.parametrize("linked", ["bronze", "bronze/climate_normals"])

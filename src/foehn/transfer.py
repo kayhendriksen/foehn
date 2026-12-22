@@ -314,15 +314,24 @@ def _files_not_of(asset: Asset, directory: Path) -> list[str]:
     return sorted(name for name in found - ours if not name.startswith(".foehn-"))
 
 
-def refuse_a_shared_directory(asset: Asset, out_dir: Path) -> None:
+def refuse_a_shared_directory(asset: Asset, out_dir: Path, destination: Path | None = None) -> None:
     """Raise ValueError if *out_dir* is a link to a directory an archive may not replace.
 
     Publishing one replaces the whole directory. Behind a link that can be any
     directory: the one the link is in, another Dataset's, or one with other files.
     A download completed there earlier does not settle it, since anyone who uses
     the directory can have added to it since.
+
+    *destination* is the directory about to be replaced, where that was settled
+    earlier. *out_dir* has to lead there still: a link pointed elsewhere meanwhile
+    would have the new place judged and the old one replaced.
     """
     real, bronze = out_dir.resolve(), out_dir.parent.resolve()
+    if destination is not None and destination != real:
+        raise ValueError(
+            f"{out_dir} led to {destination} when this download started, and now leads to {real}. "
+            "Nothing was replaced. Run the download again."
+        )
     if real == bronze / out_dir.name:
         return  # no link: a directory of foehn's own
     if real.is_relative_to(bronze) or bronze.is_relative_to(real):
@@ -355,8 +364,10 @@ def materialize_archive(
             fetcher.stream(asset.href, staged, timeout=timeout)
         return WriteResult(downloaded=True)
 
-    # The link is what is judged, and staged_directory has already followed it.
-    with atomicwrite.staged_directory(out_dir, check=lambda _: refuse_a_shared_directory(asset, out_dir)) as staged_dir:
+    def check(destination: Path) -> None:
+        refuse_a_shared_directory(asset, out_dir, destination)
+
+    with atomicwrite.staged_directory(out_dir, check=check) as staged_dir:
         result = fetch_all(
             [asset],
             staged_dir,

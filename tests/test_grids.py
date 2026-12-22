@@ -1728,6 +1728,39 @@ def test_a_timestep_written_twice_in_one_call_is_revised_not_duplicated(tmp_path
         assert cube["acrr"].values[0, 0, 0] == 7.0
 
 
+@requires("xarray", "h5py", "pyproj", "zarr")
+def test_a_cube_is_not_mixed_with_another_when_its_link_moves(fetcher, tmp_path):
+    """Put back in time order, the one the link had led to was filled from the one it led to by then."""
+    import xarray as xr
+
+    base = tmp_path / "bronze" / "radar_precip"
+    names = [f"cpc26130{hour}000.h5" for hour in ("00", "06", "07")]
+    fetcher.any_items = _items_for(*names)
+    mine, other, link = (tmp_path / f"{name}.zarr" for name in ("mine", "other", "link"))
+    for store, values in ((other, (70.0, 80.0, 90.0)), (mine, (1.0, 2.0, 3.0))):
+        for name, value in zip(names, values, strict=True):
+            write_odim_composite(base / name, time=f"{name[8:10]}0000", values=[[value] * 3] * 2)
+        if store is mine:
+            fetcher.any_items = _items_for(*names[1:])  # midnight comes late
+        to_zarr("radar_precip", store=store, data_dir=tmp_path, match="cpc26130", stack=True)
+    link.symlink_to(mine, target_is_directory=True)
+    fetcher.any_items = _items_for(*names)
+    staged_directory = grids.atomicwrite.staged_directory
+
+    def meanwhile(*args, **kwargs):
+        link.unlink()
+        link.symlink_to(other, target_is_directory=True)
+        return staged_directory(*args, **kwargs)
+
+    with patch.object(grids.atomicwrite, "staged_directory", meanwhile):
+        written = to_zarr("radar_precip", store=link, data_dir=tmp_path, match="cpc26130", stack=True, mode="a")
+
+    assert written == link
+    for store, values in ((mine, [1.0, 2.0, 3.0]), (other, [70.0, 80.0, 90.0])):
+        with xr.open_zarr(store) as cube:
+            assert cube["acrr"].values[:, 0, 0].tolist() == values
+
+
 @requires("xarray", "cfgrib", "zarr")
 def test_a_control_and_an_ensemble_file_cube_along_number(tmp_path):
     """The control file's ``number`` is a scalar; the ensemble file's is already a dimension."""

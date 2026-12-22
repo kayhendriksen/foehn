@@ -346,9 +346,6 @@ def stac_download(
             wanted = _after_cursor(wanted, items, cutoff, out_dir, forced)
             if since and not wanted:
                 logger.info("  Nothing changed — skipping")
-                if result.complete:
-                    _prune(prune, out_dir, every)
-                return result
             names = [asset.name for asset in wanted]
             # The conditional-GET writer decides "unchanged" from the server's 304,
             # so the ETag store is this kind's skip rule.
@@ -357,9 +354,11 @@ def stac_download(
             if store is not None:
                 # Unconditional GETs: a stored ETag would come back 304 and keep
                 # whatever is on disk, however damaged. Each asset that downloads
-                # records its new ETag again; one that fails stays without one.
+                # records its new ETag again; one that fails stays without one. So
+                # does one whose file is gone, or an interrupted run would take the
+                # old ETag for proof that it had fetched it.
                 for asset in wanted:
-                    if force or asset.name in forced:
+                    if force or asset.name in forced or not (out_dir / asset.name).exists():
                         store.pop(asset.href, None)
                 _forget_other_sources(store, wanted, collection_id)
 
@@ -394,8 +393,8 @@ def stac_download(
                 if etag_run is not None:
                     with _keeping_progress(dataset):
                         etag_run.commit(collection_id)
-                        # An invalidated file had its ETag dropped above, so one that
-                        # is back in the store has been repaired.
+                        # Whatever is pending had its ETag dropped above, so one that
+                        # is back in the store has been fetched.
                         coherence.clear(out_dir, [a.name for a in wanted if a.href in etag_run.values])
                 raise
             # Only a run that finished can say the set is whole again.
@@ -409,7 +408,8 @@ def stac_download(
             # What is no longer listed goes, files and ETags alike, and only after a
             # clean run: after a failure the partial run on disk may be the newest
             # thing there is, and nothing is lost by waiting. ``every`` is the whole
-            # Collection even with ``since``, which narrows what is fetched from it.
+            # Collection even with ``since``, which narrows what is fetched from it,
+            # possibly to nothing.
             if result.complete:
                 _prune(prune, out_dir, every)
             if etag_run is not None:

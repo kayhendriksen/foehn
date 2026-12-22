@@ -78,7 +78,8 @@ changes**. The same notes are published with each
   second copy and left the original as it was. Workspaces that link to the same
   download folder now also share its lock. A ZIP dataset replaces its whole folder,
   so a link from there to a folder that holds anything else is now a `ValueError`,
-  also when it was added after an earlier download.
+  also when it was added after an earlier download. A link that is pointed
+  elsewhere while a download or a write runs no longer mixes the two places up.
 - Radar cubes stay in time order when an older timestep is appended. It used to
   land at the end, and selecting a time range then raised `KeyError`. A cube left
   that way is repaired by the next append. Other groups and files in the store are
@@ -107,6 +108,7 @@ changes**. The same notes are published with each
   for the usual size, and wrote a table without the missing parameters. A run is
   also no longer held back by a file MeteoSwiss renamed after it failed to download,
   and a file withdrawn from the current run no longer stays behind as a column.
+  Nor does a run whose download was interrupted pass for complete.
   When MeteoSwiss takes files out of the newest run and `load()` goes back to the
   one before, so do the tables: `foehn download` now keeps only the run it selects.
 - **A failed `--full-refresh` of a ZIP dataset is finished by the next run.** It
