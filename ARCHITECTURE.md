@@ -102,7 +102,7 @@ One per grid kind, selected from the registry exactly as a **Reader** is. Carrie
 what its kind needs opened and owns the sequence from requirement validation
 through an injected fresh-file acquisition Adapter, single/cube selection and Zarr
 writing. Replacement stores are staged; append stores are updated in place. Where
-the kind has one, it also carries how matched files assemble into a cube.
+the kind has one, it also carries how matched files are stacked into a **Cube**.
 
 ### Filters
 

@@ -69,8 +69,9 @@ Point-forecast CSVs named by **Forecast run**, with no **Time slice** and no
 Static gridded climate analyses, normals and scenarios. Combines across files.
 
 **GRIB2 grid** (3 datasets):
-ICON-CH1/CH2 forecasts and KENDA analysis, on an unstructured `values` grid.
-One field per file.
+ICON-CH1/CH2 forecasts and KENDA analysis, on an unstructured `values` grid. One
+variable at one time per file: a control file holds one member, a perturbed file
+all the others.
 
 **Radar grid** (`radar_precip`, `radar_hail`):
 ODIM-H5 Cartesian composites, one per timestep.
@@ -116,6 +117,12 @@ _Avoid_: reference timestamp, forecast time
 **Reference timestamp**:
 The timestamp of a measurement or of a forecast step's interval, inside the file.
 Not the **Forecast run**.
+
+**Radar product**:
+What one radar file measures: the letters its name starts with and, where it has
+one, the accumulation period in minutes, e.g. `cpc` over 60 minutes. A **Dataset**
+can hold several.
+_Avoid_: product (unqualified), series
 
 ### Storage and transport
 
@@ -180,6 +187,14 @@ How one gridded **Dataset kind** becomes an xarray Dataset. A **Dataset kind** h
 a **Reader** or a **Grid reader**, never both.
 _Avoid_: engine, backend (those are xarray's, and one grid reader uses no xarray
 engine at all), format reader
+
+**Cube**:
+Radar or GRIB2 files stacked along the axes they differ in — time, lead time or
+member — and written as one Zarr store. A radar cube holds one **Radar product**,
+and can start with one timestep and grow. NetCDF files combine when they are read,
+so they never form a **Cube**.
+_Avoid_: stack (that is the verb: files are stacked into a **Cube**), cubing, data
+cube
 
 **Filters**:
 One load query, normalised: stations and granularities lowercased, scalars
