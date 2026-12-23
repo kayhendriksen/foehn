@@ -91,8 +91,10 @@ replace what an earlier call left. The table comes in one or more parts with the
 columns and types. A group with unreadable files names all of them and writes nothing.
 
 What a destination needs beyond the table stays with it: for Parquet, the skip rule,
-the footer, **Staging** and removing what is **Retired**. A column that is not declared
-and is blank in a whole file still becomes text.
+the footer, **Staging** and removing what is **Retired**; for Delta, the chunks, their
+staging table and the column comments. A chunk of whole numbers and a later one with
+decimals get the same type, since Delta would store the decimals cut off. A column that
+is not declared and is blank in a whole file still becomes text.
 
 ### Staging
 
@@ -303,8 +305,8 @@ Each entry gives the problem, then what resolved it.
 - That retry stayed in the convert stage at first, because it has to wrap the write.
   Delta needs one too and grew another: it read every file again with a shorter look
   ahead, so one decimal could turn a different column into text. Resolved:
-  `tablegroups` owns the retry and takes the write as a function. Parquet goes
-  through it; the Databricks ingest script does not yet.
+  `tablegroups` owns the retry and takes the write as a function, for Parquet and
+  Delta alike.
 - The **Archive CSV** kind's member files were read in two places — `readers`
   for the load path, `convert` for the Parquet stage — each spelling out
   upstream's separator and schema window and then calling the two `meteocsv`

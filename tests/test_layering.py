@@ -291,11 +291,13 @@ def test_the_convert_stage_states_no_upstream_csv_conventions():
 
 
 def test_one_module_turns_a_table_groups_files_into_its_table():
-    """The convert stage says where a table goes, not how its CSVs are read, combined or typed."""
+    """Parquet and Delta say where a table goes, not how its CSVs are read, combined or typed."""
     assert _imports("tablegroups") == {"bronze", "collections", "meteocsv"}
     assert {module for module, deps in _graph().items() if "tablegroups" in deps} == {"convert"}
     steps = {"scan_dataset_csv", "combine_frames", "column_from_dtype_error", "load_metadata_types"}
-    assert not _names_used(SRC / "convert.py") & steps
+    for destination in (SRC / "convert.py", SRC.parents[1] / "scripts" / "ingest_delta.py"):
+        assert "table_groups" in _names_used(destination)
+        assert not _names_used(destination) & steps
 
 
 def test_delta_ingest_uses_the_shared_meteoswiss_csv_implementation():
@@ -324,4 +326,4 @@ def test_delta_ingest_uses_the_shared_meteoswiss_csv_implementation():
     }
 
     assert polars_csv_calls == set()
-    assert {"read_dataset_csv", "scan_dataset_csv", "read_metadata_csv", "read_normals_txt"} <= shared_imports
+    assert shared_imports == {"read_metadata_csv", "read_normals_txt"}

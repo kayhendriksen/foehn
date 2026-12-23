@@ -762,21 +762,3 @@ def scan_dataset_csv(
     if dataset_kind in (DatasetKind.STANDARD_CSV, DatasetKind.FORECAST_CSV):
         return derive_timestamp(scan_standard_csv(path, schema_overrides=metadata_types), dataset)
     raise ValueError(f"Dataset {dataset!r} does not contain CSV data.")
-
-
-def read_dataset_csv(
-    path: Path,
-    dataset: str,
-    *,
-    metadata_types: dict[str, type[pl.DataType]] | None = None,
-) -> pl.DataFrame:
-    """Eager fallback matching :func:`scan_dataset_csv`'s normalized frame."""
-    dataset_kind = kind(dataset)
-    if dataset_kind is DatasetKind.PREAMBLE_CSV:
-        return parse_climate_scenarios_csv(path.read_bytes(), path.name)
-    if dataset_kind is DatasetKind.ARCHIVE_CSV:
-        return parse_indoor_csv(path.read_bytes(), path.name)
-    if dataset_kind in (DatasetKind.STANDARD_CSV, DatasetKind.FORECAST_CSV):
-        frame = parse_csv_bytes(utf8_meteoswiss_csv(path.read_bytes()), metadata_types)
-        return derive_timestamp(frame, dataset)
-    raise ValueError(f"Dataset {dataset!r} does not contain CSV data.")

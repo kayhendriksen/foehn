@@ -20,8 +20,6 @@ from scripts.ingest_delta import (
     _ingest_collection,
     _ingest_metadata,
     _ingest_radar,
-    _scan_and_collect,
-    _table_suffix,
     _validate_identifier,
     _write_to_delta,
     main,
@@ -81,15 +79,6 @@ def test_validate_identifier_rejects_injection():
         _validate_identifier("main; DROP TABLE", "catalog")
 
 
-# ── _table_suffix ────────────────────────────────────────────────────────────
-
-
-def test_table_suffix():
-    assert _table_suffix(("d", "recent")) == "_d_recent"
-    assert _table_suffix(("d",)) == "_d"
-    assert _table_suffix(()) == ""
-
-
 def test_delta_reconciles_only_retired_rolling_tables(tmp_path, mock_spark):
     from datetime import UTC, datetime
     from types import SimpleNamespace
@@ -124,113 +113,6 @@ def test_delta_keeps_a_table_through_one_incomplete_listing(tmp_path, mock_spark
 def test_delta_does_not_reconcile_without_authoritative_listing(tmp_path, mock_spark):
     _ingest_collection(mock_spark, "smn", tmp_path, "`main`", "`weather`")
     assert not any(args[0].startswith("DELETE") for args, _ in mock_spark.sql.call_args_list)
-
-
-# ── _scan_and_collect ────────────────────────────────────────────────────────
-
-
-def test_scan_and_collect(smn_bronze_dir):
-    from foehn.meteocsv import load_metadata_types
-
-    csv_dir = smn_bronze_dir / "smn"
-    files = sorted(csv_dir.glob("ogd-smn_*_d_recent.csv"))
-    metadata_types = load_metadata_types(csv_dir)
-
-    df = _scan_and_collect("smn", files, metadata_types)
-
-    assert isinstance(df, pl.DataFrame)
-    assert len(df) == 6  # 2 files × 3 rows
-    assert "station_abbr" in df.columns
-    assert "reference_timestamp" in df.columns
-    assert df["tre200d0"].dtype == pl.Float64
-
-
-def test_scan_and_collect_parses_timestamps(smn_bronze_dir):
-    from foehn.meteocsv import load_metadata_types
-
-    csv_dir = smn_bronze_dir / "smn"
-    files = sorted(csv_dir.glob("ogd-smn_*_d_recent.csv"))
-    metadata_types = load_metadata_types(csv_dir)
-
-    df = _scan_and_collect("smn", files, metadata_types)
-    assert df["reference_timestamp"].dtype == pl.Datetime
-
-
-def test_scan_and_collect_single_file(smn_bronze_dir):
-    from foehn.meteocsv import load_metadata_types
-
-    csv_dir = smn_bronze_dir / "smn"
-    files = [min(csv_dir.glob("ogd-smn_*_d_recent.csv"))]
-    metadata_types = load_metadata_types(csv_dir)
-
-    df = _scan_and_collect("smn", files, metadata_types)
-    assert len(df) == 3
-
-
-def test_scan_and_collect_normalizes_preamble_csv(tmp_path):
-    from conftest import CLIMATE_SCENARIOS_CSV
-
-    path = tmp_path / "ogd-climate-scenarios-ch2025_abe_pr_gwl1.5.csv"
-    path.write_text(CLIMATE_SCENARIOS_CSV)
-
-    df = _scan_and_collect("climate_scenarios", [path], {})
-
-    assert df.columns[:4] == ["station_abbr", "variable", "gwl", "date"]
-
-
-def test_scan_and_collect_normalizes_forecast_csv(tmp_path):
-    path = tmp_path / "vnut12.lssw.202605210000.dkl010h0.csv"
-    path.write_text("point_id;point_type_id;Date;dkl010h0\n1;1;202605202100;282\n")
-
-    df = _scan_and_collect("forecast_local", [path], {})
-
-    assert df["reference_timestamp"].dtype == pl.Datetime
-
-
-def _forecast_run_files(tmp_path):
-    tre = tmp_path / "vnut12.lssw.202605210000.tre200h0.csv"
-    tre.write_text("point_id;point_type_id;Date;tre200h0\n1;1;202605210000;10.5\n1;2;202605210000;3.5\n")
-    rre = tmp_path / "vnut12.lssw.202605210000.rre150h0.csv"
-    rre.write_text("point_id;point_type_id;Date;rre150h0\n1;1;202605210000;0.2\n1;2;202605210000;1.4\n")
-    return [rre, tre]
-
-
-def test_scan_and_collect_joins_forecast_files_per_point_and_time(tmp_path):
-    """One row per point and time, every parameter a column — not stacked."""
-    df = _scan_and_collect("forecast_local", _forecast_run_files(tmp_path), {})
-
-    assert df.height == 2
-    assert df.filter(pl.col("point_type_id") == 2).select("tre200h0", "rre150h0").row(0) == (3.5, 1.4)
-    assert "reference_timestamp_right" not in df.columns
-    assert df["reference_timestamp"].null_count() == 0
-
-
-def test_scan_and_collect_eager_fallback_also_joins_forecast_files(tmp_path, monkeypatch):
-    collect = pl.LazyFrame.collect
-
-    # Only the streaming collect fails: eager DataFrame methods run through
-    # LazyFrame.collect on newer Polars, so failing every call broke the fallback too.
-    def boom(self, *args, **kwargs):
-        if kwargs.get("engine") == "streaming":
-            raise pl.exceptions.ComputeError("streaming collect failed")
-        return collect(self, *args, **kwargs)
-
-    monkeypatch.setattr(pl.LazyFrame, "collect", boom)
-
-    df = _scan_and_collect("forecast_local", _forecast_run_files(tmp_path), {})
-
-    assert df.height == 2
-    assert df.select("tre200h0", "rre150h0").null_count().row(0) == (0, 0)
-
-
-def test_scan_and_collect_normalizes_archive_csv(tmp_path):
-    path = tmp_path / "ABE_2035_RCP85_DRY.csv"
-    path.write_text("time.yy,time.mm,time.dd,time.hh,tre200h0\n2035,1,1,0,0.3\n")
-
-    df = _scan_and_collect("climate_scenarios_indoor", [path], {})
-
-    assert df["station_abbr"].to_list() == ["ABE"]
-    assert df["reference_timestamp"].dtype == pl.Datetime
 
 
 # ── _write_to_delta ──────────────────────────────────────────────────────────
@@ -450,6 +332,10 @@ class _Frame:
         self.store.tables[name] = pl.concat([existing, self.frame]) if appending else self.frame
 
 
+def _chunked(store, csv_dir) -> Tally:
+    return _ingest_collection(store, "smn", csv_dir, "`main`", "`meteoswiss`", chunked=True, chunk_size=1)
+
+
 def test_overlapping_chunked_ingests_each_publish_a_complete_table(smn_bronze_dir):
     """Two runs shared one staging table, and each overwrote, appended to and dropped the other's chunks.
 
@@ -457,29 +343,51 @@ def test_overlapping_chunked_ingests_each_publish_a_complete_table(smn_bronze_di
     is the interleaving that published a table made of one chunk.
     """
     pytest.importorskip("pyarrow")  # tables reach Spark through Polars' to_arrow()
+    csv_dir = smn_bronze_dir / "smn"
     store = _TableStore()
-    state = {"scans": 0, "inner": False}
+    appends = []
 
-    def scan(key, files, metadata_types):
-        state["scans"] += 1
-        if state["scans"] == 2:  # the outer run's second chunk: run a whole other ingest first
-            state["inner"] = True
-            inner = _ingest_collection(
-                store, "smn", smn_bronze_dir / "smn", "`main`", "`meteoswiss`", chunked=True, chunk_size=1
-            )
-            state["inner"] = False
-            assert tuple(inner)[2] == 0
-        return pl.DataFrame({"run": ["inner" if state["inner"] else "outer"], "chunk": [state["scans"]]})
+    def write(spark, frame, table, mode="overwrite"):
+        if mode == "append":
+            appends.append(table)
+            if len(appends) == 1:  # the outer run's second chunk: run a whole other ingest first
+                assert _chunked(store, csv_dir).failed == 0
+        _write_to_delta(spark, frame, table, mode)
 
-    with patch("scripts.ingest_delta._scan_and_collect", side_effect=scan):
-        outer = _ingest_collection(
-            store, "smn", smn_bronze_dir / "smn", "`main`", "`meteoswiss`", chunked=True, chunk_size=1
-        )
+    with patch("scripts.ingest_delta._write_to_delta", side_effect=write):
+        assert _chunked(store, csv_dir).failed == 0
 
-    assert tuple(outer)[2] == 0
+    assert len(set(appends)) == 2  # a staging table each
     published = store.tables["`main`.`meteoswiss`.`smn_d_recent`"]
-    assert published["run"].to_list() == ["outer", "outer"]
+    assert published.height == 6  # three rows from each of two station files
     assert not [name for name in store.tables if "__foehn_staging" in name]
+
+
+def test_a_column_widened_in_a_later_chunk_restarts_the_staging_table(tmp_path):
+    """The first chunk's whole numbers are not left behind, neither narrower nor twice."""
+    pytest.importorskip("pyarrow")  # tables reach Spark through Polars' to_arrow()
+    (tmp_path / "ogd-smn_meta_parameters.csv").write_text("parameter_shortname;parameter_datatype\ndkl010z0;Integer\n")
+    for station, direction in (("abo", "120"), ("gen", "283.4514")):
+        (tmp_path / f"ogd-smn_{station}_t_recent.csv").write_text(
+            f"station_abbr;reference_timestamp;dkl010z0\n{station};23.11.2009 14:50;{direction}\n"
+        )
+    store = _TableStore()
+
+    assert _chunked(store, tmp_path).failed == 0
+
+    published = store.tables["`main`.`meteoswiss`.`smn_t_recent`"]
+    assert published.select("station_abbr", "dkl010z0").rows() == [("abo", 120.0), ("gen", 283.4514)]
+
+
+def test_an_unreadable_file_keeps_the_published_table(smn_bronze_dir, mock_spark, capsys):
+    pytest.importorskip("pyarrow")  # tables reach Spark through Polars' to_arrow()
+    (smn_bronze_dir / "smn" / "ogd-smn_zur_d_recent.csv").write_bytes(b"")
+
+    tally = _ingest_collection(mock_spark, "smn", smn_bronze_dir / "smn", "`main`", "`meteoswiss`")
+
+    assert (tally.written, tally.failed) == (1, 1)  # the metadata table was still written
+    assert "ogd-smn_zur_d_recent.csv" in capsys.readouterr().out
+    assert "`main`.`meteoswiss`.`smn_d_recent`" not in _written_tables(mock_spark)
 
 
 def _written_tables(spark):
@@ -875,7 +783,7 @@ def test_main_exits_non_zero_when_a_table_fails(smn_bronze_dir, capsys):
 
 
 def test_a_polars_panic_fails_the_table_not_the_job(smn_bronze_dir, mock_spark):
-    with patch("scripts.ingest_delta._scan_and_collect", side_effect=pl.exceptions.PanicException("boom")):
+    with patch("scripts.ingest_delta._write_group", side_effect=pl.exceptions.PanicException("boom")):
         _, _, failed = _ingest_collection(mock_spark, "smn", smn_bronze_dir / "smn", "`main`", "`meteoswiss`")
 
     assert failed == 1

@@ -140,6 +140,29 @@ def test_a_chunked_group_is_published_whole_and_its_staging_table_dropped(spark,
     assert not [name for name in tables if "foehn_staging" in name]
 
 
+def test_decimals_survive_a_chunk_after_one_of_whole_numbers(spark, tmp_path):
+    """Appended to a whole-number column, 283.4514 was stored as 283 without an error.
+
+    MeteoSwiss declares the 10-minute wind direction Integer, and one Geneva file
+    of 2009 holds decimals.
+    """
+    csv_dir = tmp_path / "smn"
+    csv_dir.mkdir()
+    (csv_dir / "ogd-smn_meta_parameters.csv").write_text("parameter_shortname;parameter_datatype\ndkl010z0;Integer\n")
+    for station, direction in (("abo", "120"), ("gen", "283.4514")):
+        (csv_dir / f"ogd-smn_{station}_t_historical_2000-2009.csv").write_text(
+            f"station_abbr;reference_timestamp;dkl010z0\n{station.upper()};23.11.2009 14:50;{direction}\n"
+        )
+
+    tally = _ingest_collection(spark, "smn", csv_dir, CATALOG, SCHEMA, historical=True, chunked=True, chunk_size=1)
+
+    assert tally.failed == 0
+    stored = {row["station_abbr"]: row["dkl010z0"] for row in spark.table(_table("smn_t_historical")).collect()}
+    assert stored == {"ABO": 120.0, "GEN": 283.4514}
+    tables = [row["tableName"] for row in spark.sql(f"SHOW TABLES IN {SCHEMA}").collect()]
+    assert not [name for name in tables if "foehn_staging" in name]
+
+
 def test_retired_rolling_group_is_emptied_without_losing_schema_or_historical_data(spark, tmp_path):
     csv_dir = _smn_bronze(tmp_path, "recent")
     for name in ("ogd-smn_ber_h_recent.csv", "ogd-smn_ber_d_historical.csv"):
