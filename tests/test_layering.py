@@ -257,6 +257,16 @@ def test_one_module_reads_and_writes_zarr_stores():
         assert not _calls(module) & {"open_zarr", "open_group", "consolidate_metadata"}, module
 
 
+def test_read_snapshots_know_nothing_of_what_is_read():
+    """About 230 lines of process-wide file state sat among the Grid readers, reached by private name.
+
+    ``mcp_server`` closes the Datasets it opens, so it gives their snapshots back.
+    """
+    graph = _graph()
+    assert graph["snapshots"] == {"_locking", "bronze"}
+    assert {module for module, deps in graph.items() if "snapshots" in deps} == {"grids", "mcp_server"}
+
+
 def test_the_registry_routes_a_zarr_write_without_knowing_the_recipe():
     """Which writer is the registry's; what a Dataset needs on the way is ``zarrstore``'s.
 

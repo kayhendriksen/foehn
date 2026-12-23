@@ -170,6 +170,10 @@ _Avoid_: version
 A **Bronze** file recorded as needing another download before it can be trusted,
 because the last attempt did not finish.
 
+**Read snapshot**:
+The set of files one read uses, which a later **Refresh** cannot change.
+_Avoid_: copy, cache
+
 **Retired**:
 Said of a **Rolling group** whose table foehn has removed or emptied, because
 MeteoSwiss stopped listing all its files at least seven days ago.
