@@ -30,8 +30,9 @@ from typing import TextIO
 
 import polars as pl
 
-from foehn import __version__, atomicwrite, coherence, registry
+from foehn import __version__, atomicwrite, registry
 from foehn.api import METADATA_TABLES, list_datasets, metadata
+from foehn.bronze import hold
 from foehn.collections import CATEGORIES, CATEGORY_LABELS, COLLECTIONS, DEFAULT_TIME_SLICE, suggest_dataset
 from foehn.fetch import DEFAULT_WORKERS, FetchError, default_fetcher
 from foehn.state import advance_cursor, load_cursor, run_watermark
@@ -385,7 +386,7 @@ def cmd_download(args: argparse.Namespace) -> None:
         console.status(f"  {ds}: {f'changes since {since}' if since else 'full listing'}")
         try:
             # Convert exactly the Bronze generation this download completed.
-            with coherence.refresh_lock(workspace.bronze(ds)):
+            with hold(workspace.bronze(ds)):
                 result = registry.download(
                     ds,
                     workspace,

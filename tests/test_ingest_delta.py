@@ -14,6 +14,7 @@ from foehn.collections import RADAR_SUFFIXES
 from scripts.ingest_delta import (
     INGESTED_DATASETS,
     RADAR_PRODUCT_PATTERN,
+    Tally,
     _apply_column_comments,
     _ingest_climate_normals,
     _ingest_collection,
@@ -129,7 +130,7 @@ def test_delta_does_not_reconcile_without_authoritative_listing(tmp_path, mock_s
 
 
 def test_scan_and_collect(smn_bronze_dir):
-    from foehn.convert import load_metadata_types
+    from foehn.meteocsv import load_metadata_types
 
     csv_dir = smn_bronze_dir / "smn"
     files = sorted(csv_dir.glob("ogd-smn_*_d_recent.csv"))
@@ -145,7 +146,7 @@ def test_scan_and_collect(smn_bronze_dir):
 
 
 def test_scan_and_collect_parses_timestamps(smn_bronze_dir):
-    from foehn.convert import load_metadata_types
+    from foehn.meteocsv import load_metadata_types
 
     csv_dir = smn_bronze_dir / "smn"
     files = sorted(csv_dir.glob("ogd-smn_*_d_recent.csv"))
@@ -156,7 +157,7 @@ def test_scan_and_collect_parses_timestamps(smn_bronze_dir):
 
 
 def test_scan_and_collect_single_file(smn_bronze_dir):
-    from foehn.convert import load_metadata_types
+    from foehn.meteocsv import load_metadata_types
 
     csv_dir = smn_bronze_dir / "smn"
     files = [min(csv_dir.glob("ogd-smn_*_d_recent.csv"))]
@@ -643,8 +644,8 @@ def test_climate_normals_only_rebuild_touches_no_other_dataset(climate_normals_b
 
 @pytest.mark.parametrize("arguments", [[], ["--climate-normals-only"]], ids=["daily", "normals-only"])
 def test_normals_ingestion_holds_the_refresh_lock_while_reading(climate_normals_bronze_dir, arguments):
-    from foehn import coherence
     from foehn._locking import is_held
+    from foehn.bronze import _lock_path
     from foehn.meteocsv import read_normals_txt
     from foehn.workspace import Workspace
 
@@ -657,7 +658,7 @@ def test_normals_ingestion_holds_the_refresh_lock_while_reading(climate_normals_
     held = []
 
     def read(path, *, with_identity):
-        held.append(is_held(coherence._lock_path(target)))
+        held.append(is_held(_lock_path(target)))
         return read_normals_txt(path, with_identity=with_identity)
 
     with (
@@ -671,6 +672,32 @@ def test_normals_ingestion_holds_the_refresh_lock_while_reading(climate_normals_
 
     assert held == [True]
     write.assert_called_once()
+
+
+def test_ingestion_reads_a_zip_dataset_left_by_a_killed_download(tmp_path):
+    """Its complete files are in the backup, which only the lock puts back."""
+    from foehn.workspace import Workspace
+
+    workspace = Workspace(tmp_path)
+    target = workspace.bronze("climate_scenarios_indoor")
+    backup = target.with_name(".foehn-previous-climate_scenarios_indoor")
+    backup.mkdir(parents=True)
+    (backup / "data.csv").write_text("x")
+    seen = {}
+
+    def ingest(_spark, key, csv_dir, *_args, **_kwargs):
+        seen[key] = [path.name for path in csv_dir.iterdir()]
+        return Tally(written=1)
+
+    with (
+        patch.dict("sys.modules", {"pyspark.sql": MagicMock()}),
+        patch("scripts.ingest_delta.Workspace", return_value=workspace),
+        patch("scripts.ingest_delta._ingest_collection", side_effect=ingest),
+        patch("sys.argv", ["ingest_delta.py"]),
+    ):
+        main()
+
+    assert seen == {"climate_scenarios_indoor": ["data.csv"]}
 
 
 def test_climate_normals_only_rebuild_refuses_missing_input(tmp_path):

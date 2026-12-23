@@ -39,6 +39,28 @@ Delta once they have stayed unlisted for seven days, so one incomplete listing
 cannot retire an output. Nor can missing local files alone; historical and
 unsliced groups are kept.
 
+The `bronze` module is for code that only reads, converts or removes these files.
+Its `hold` is the lock a refresh and a reader share, and it puts back a ZIP
+**Dataset** whose publication was killed half-way. It imports no transfer code.
+
+The `refresh` module is for code that replaces them, and sits above **Transfer**. It
+owns the order that keeps a **Refresh** safe: lock, list, read what is pending,
+decide what to skip, record what is about to be replaced, transfer, release what
+succeeded, prune. `downloads` only says which files of a listing each **Dataset
+kind** wants. The file type decides how a file is known to be current: the ETag for a
+CSV, the listing's `updated` for anything else. The metadata files are part of the
+same refresh. A grid read goes through the same order (`refresh_to_read`), but needs
+its whole set, so its first failure ends it. When MeteoSwiss cannot be reached it has
+one rule, whichever request failed: complete local files are used with a warning, and
+**Pending files** never are. The ICON coordinates file follows it too. A ZIP
+**Dataset** (`refresh_archive`) replaces its whole directory at once, so only a forced
+refresh of one leaves anything pending.
+
+Only these two modules touch the record of **Pending files**: `refresh` writes it, and
+`bronze` reads it to leave an unfinished **Forecast run** out of a conversion. The
+marker, `.foehn-incoherent.json`, and the lock beside each directory keep the names
+and format of 0.5.x, which may share a **Workspace**.
+
 ### Fetcher
 
 The module that owns every HTTP call foehn makes to MeteoSwiss. Retry policy,
@@ -57,6 +79,20 @@ semicolon separator, the dtypes named in a **Collection**'s `_meta_parameters.cs
 `KEY;VALUE` preamble, and the filename rules that carry station, **Granularity**,
 **Time slice** and **Forecast run**. The module sits below every pipeline that
 reads them — the load path, the convert stage and the Databricks ingest script alike.
+
+### Table groups
+
+`tablegroups` turns a **Table group**'s files into its table: it reads and combines
+them, and gives each column one type in the whole group, the declared one or Float64
+where any file holds decimals. The caller passes the function that writes the table,
+because polars finds such a decimal only while the rows are being written. The module
+then calls that function again from the start with the wider type, so a write has to
+replace what an earlier call left. The table comes in one or more parts with the same
+columns and types. A group with unreadable files names all of them and writes nothing.
+
+What a destination needs beyond the table stays with it: for Parquet, the skip rule,
+the footer, **Staging** and removing what is **Retired**. A column that is not declared
+and is blank in a whole file still becomes text.
 
 ### Staging
 
@@ -87,7 +123,16 @@ concurrent upstream item cannot fall into the gap between listing and commit.
 
 Explicitly forced repairs also use the dataset's pending-file marker, so a failed
 replacement cannot be hidden by an older successful cursor. **Pending files**
-bypass freshness checks until they have actually been repaired.
+bypass freshness checks until they have actually been repaired. A CSV's ETag is
+saved before the file is released, so a released file always has one to vouch for it.
+
+A refresh of a grid set records the files it will replace in the same marker, and
+releases each one as it finishes, saved every few seconds for a process that is
+killed. So a refresh that stops costs only the files it had not reached. That needs
+the listing to state when a file was updated, which is how the next run tells a
+finished file from a later **Generation**. Without that date, one failure keeps
+every replaced file pending. A set with a pending file is refused offline, whether
+that file is an old copy or never arrived.
 
 ### Readers
 
@@ -103,6 +148,27 @@ what its kind needs opened and owns the sequence from requirement validation
 through an injected fresh-file acquisition Adapter, single/cube selection and Zarr
 writing. Replacement stores are staged; append stores are updated in place. Where
 the kind has one, it also carries how matched files are stacked into a **Cube**.
+
+### Zarr store
+
+`zarrstore` owns every **Zarr store** on disk: what counts as one, what may join it,
+staging, units and time order. It is written in two ways. `write` takes a whole
+Dataset, and extends a store only with later timesteps. `growing` takes a **Cube** one
+timestep at a time, corrects one the cube already holds, and rewrites the store in time
+order when one came late. A caller sees neither the stage nor the dimension appended
+along, because passing that dimension used to skip every check.
+
+Both share one rule for the same grid: numeric axes within a hundredth of a cell are
+one, and the store keeps its own, so appends cannot make it drift. Time, labels, lead
+times and coordinates that are not axes have to be equal.
+
+A growing cube carries a record for its caller, in the store's `foehn_*` attributes.
+xarray replaces the attributes on every append, so the record goes along with each one,
+and is saved again when the block ends, also on an error or Ctrl-C. What it means is
+the caller's: for radar, which file and **Revision** each timestep came from.
+
+`check_target` refuses a wrong mode or a folder that is not a store, for a caller to
+ask before a download. Both ways of writing ask again.
 
 ### Filters
 
@@ -231,9 +297,14 @@ Each entry gives the problem, then what resolved it.
   rather than in **MeteoSwiss CSV**, because the dtype-drift retry is wrapped
   around them. The last kind whose conventions sat above the module that owns
   them. Resolved: `meteocsv.scan_standard_csv` is the lazy half of
-  `parse_csv_bytes`; the retry stays in the convert stage and passes the widened
-  types back in. What convert still spells out is the **Direct ZIP** kind's
-  tab-separated TXT, whose only reader it is.
+  `parse_csv_bytes`, and the retry passes the widened types back in. What convert
+  still spells out is the **Direct ZIP** kind's tab-separated TXT, whose only reader
+  it is.
+- That retry stayed in the convert stage at first, because it has to wrap the write.
+  Delta needs one too and grew another: it read every file again with a shorter look
+  ahead, so one decimal could turn a different column into text. Resolved:
+  `tablegroups` owns the retry and takes the write as a function. Parquet goes
+  through it; the Databricks ingest script does not yet.
 - The **Archive CSV** kind's member files were read in two places — `readers`
   for the load path, `convert` for the Parquet stage — each spelling out
   upstream's separator and schema window and then calling the two `meteocsv`
@@ -274,12 +345,16 @@ Each entry gives the problem, then what resolved it.
   `grids.write_zarr`. So the routing table knew the recipe, three names existed
   in `grids`' interface only so it could sequence them, and `cube_grib2` stated
   half the same recipe a second time inside `grids` on its own way out.
-  Resolved: `grids.write_zarr` takes `rechunk=` and owns every step; `sanitize`
+  Resolved: the writer takes `rechunk=` and owns every step; `sanitize`
   and the dask check are private to it, and the registry picks the method.
 - The registry selected a **Grid reader** but still sequenced its acquisition,
   cube decision and Zarr recipe. Resolved: the registry only routes and injects
   acquisition; the Grid reader owns the orchestration, stages replacement stores
   once and performs O(delta) appends in place.
+- What may join a store was decided twice in `grids`, once for whole Datasets and once
+  for radar cubes, and passing `append_dim=` skipped the first without saying so.
+  Cube builders also had to know that the path they were given might be a stage.
+  Resolved: `zarrstore` owns stores, and `grids` says what it wants written.
 
 ### Workspace, staging and run state
 
@@ -322,6 +397,11 @@ Each entry gives the problem, then what resolved it.
   mixes generations, so it is refused rather than warned about — presence is not
   coherence — and an append's listing is cumulative, so timesteps already in the
   store are skipped instead of written twice.
+- The order that keeps a refresh safe was performed by hand in four places, and they
+  had drifted apart: one failed file cost a whole grid run, a killed repair of the
+  metadata files was forgotten, and a conversion skipped a ZIP **Dataset** whose
+  publication was killed. Resolved: `refresh` owns the order and `bronze` the lock.
+  `coherence`, which held the steps but not their order, is gone.
 - **Run state** loaded once and overwrote once, so concurrent foehn processes
   could lose each other's ETags, and the last-run cursor used completion time,
   leaving a listing-to-commit gap. Resolved: locked short transitions merge each

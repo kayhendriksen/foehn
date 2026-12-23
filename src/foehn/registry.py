@@ -19,7 +19,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
-from foehn import coherence
+from foehn.bronze import group_csv_files, hold, is_present
 from foehn.collections import (
     COLLECTION_META,
     COLLECTIONS,
@@ -31,18 +31,13 @@ from foehn.collections import (
     DatasetKind,
     kind,
 )
-from foehn.convert import (
-    convert_indoor_to_parquet,
-    convert_normals_to_parquet,
-    convert_preamble_to_parquet,
-    convert_to_parquet,
-)
+from foehn.convert import convert_normals_to_parquet, convert_to_parquet
 from foehn.downloads import (
     download_indoor_zip,
     download_normals_zip,
-    prune_other_runs,
-    prune_unlisted_rolling,
+    other_runs,
     stac_download,
+    unlisted_rolling,
 )
 from foehn.fetch import DEFAULT_WORKERS, Fetcher
 from foehn.gridfiles import ensure_grid_files, list_forecast
@@ -61,7 +56,7 @@ from foehn.grids import (
 # Re-exported for the front ends, which reach the grid path through this module
 # only: a caller that closes what it opens can give its read snapshots back.
 from foehn.grids import transient_snapshots as transient_snapshots
-from foehn.transfer import DownloadResult, already_current, csv_to_disk
+from foehn.transfer import DownloadResult
 
 if TYPE_CHECKING:
     import polars as pl
@@ -109,33 +104,23 @@ ConvertAdapter = Callable[[str, Workspace], int]
 _download_csv = stac_download(
     suffixes=(".csv",),
     title="Collection",
-    label="CSV",
-    write=csv_to_disk,
-    etags=True,
     time_sliced=True,
     with_metadata=True,
-    prune=prune_unlisted_rolling,
+    prune=unlisted_rolling,
 )
 
 _download_forecast_csv = stac_download(
     suffixes=(".csv",),
     title="Collection",
-    label="CSV",
-    write=csv_to_disk,
-    etags=True,
     # Forecast filenames carry no time slice; the newest run bounds them instead.
     latest_run=True,
     with_metadata=True,
-    prune=prune_other_runs,
+    prune=other_runs,
 )
 
 _download_netcdf = stac_download(
     suffixes=(".nc", ".tif", ".zip"),
     title="NetCDF collection",
-    # Read and explicit download paths share the same freshness rule. If an
-    # upstream asset is restated under its old name, both paths refresh it.
-    skip=already_current,
-    coherent=True,
 )
 
 # MeteoSwiss overwrites the ephemeral collections' files in place (CombiPrecip
@@ -151,21 +136,15 @@ _download_netcdf = stac_download(
 _download_grib2 = stac_download(
     suffixes=(".grib2", ".grib"),
     title="GRIB2 collection",
-    label="binary file",
-    skip=already_current,
     list_items=partial(list_forecast, cache=False),
     excludes="-perturb",
     latest_run=True,
-    coherent=True,
 )
 
 # Radar items are days, ~16 of them, so the full listing is one page.
 _download_radar = stac_download(
     suffixes=RADAR_SUFFIXES,
     title="Radar collection",
-    label="binary file",
-    skip=already_current,
-    coherent=True,
 )
 
 
@@ -218,7 +197,7 @@ KINDS: dict[DatasetKind, KindSpec] = {
     ),
     DatasetKind.PREAMBLE_CSV: KindSpec(
         download=_download_csv,
-        convert=convert_preamble_to_parquet,
+        convert=convert_to_parquet,
         load=Reader(
             read_preamble,
             key_columns=("station_abbr", "variable", "gwl", "date"),
@@ -233,7 +212,7 @@ KINDS: dict[DatasetKind, KindSpec] = {
     ),
     DatasetKind.ARCHIVE_CSV: KindSpec(
         download=download_indoor_zip,
-        convert=convert_indoor_to_parquet,
+        convert=convert_to_parquet,
         load=Reader(
             read_archive,
             key_columns=("station_abbr", "reference_timestamp", "period", "scenario", "variant"),
@@ -491,7 +470,7 @@ def write_zarr(
     to say. NetCDF has none and needs none — a multi-file ``match`` combines on
     read — so it falls through to the single write rather than raising. Which
     method, not how: what a Dataset needs doing to it on the way to a store is
-    ``grids.write_zarr``'s.
+    ``zarrstore``'s.
 
     A link is followed once, here. A cube is read back while it is extended, and
     a link pointed elsewhere meanwhile would mix one store into another.
@@ -519,11 +498,10 @@ def convert(dataset: str, workspace: Workspace) -> int:
     """
     converter = spec(dataset).convert
     bronze = workspace.bronze(dataset)
-    # Nothing downloaded means nothing to convert, and the lock would create
-    # the directory it guards.
-    if converter is None or not bronze.is_dir():
+    # Nothing downloaded means nothing to convert, and the lock would leave a file.
+    if converter is None or not is_present(bronze):
         return 0
-    with coherence.refresh_lock(bronze):
+    with hold(bronze):
         return converter(dataset, workspace)
 
 
@@ -533,7 +511,7 @@ def has_sources(dataset: str, workspace: Workspace) -> bool:
     Parquet on disk does not say so: it outlives the Bronze it was built from.
     """
     bronze = workspace.bronze(dataset)
-    return bool(coherence.group_csv_files(bronze, dataset)) or any(bronze.glob("*.txt"))
+    return bool(group_csv_files(bronze, dataset)) or any(bronze.glob("*.txt"))
 
 
 def tabular_datasets() -> list[str]:

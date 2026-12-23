@@ -123,21 +123,6 @@ def exists(_asset: Asset, filepath: Path) -> bool:
     return filepath.exists()
 
 
-def skip_except(skip: SkipRule | None, forced: set[str]) -> SkipRule:
-    """*skip*, but never for a file whose generation is in question.
-
-    When a Collection omits ``updated``, or states it in a form that will not
-    parse, every local file counts as current. A retry then skipped the files it
-    was there to repair, and clearing their marker on that "success" released
-    the mix untouched.
-    """
-
-    def decide(asset: Asset, path: Path) -> bool:
-        return path.name not in forced and skip is not None and skip(asset, path)
-
-    return decide
-
-
 # How far a file's mtime may sit below the ``updated`` it was dated with and
 # still count as that revision. A filesystem that keeps whole (or even) seconds
 # rounds the date down, and without slack it would read as stale on every run.
@@ -429,7 +414,11 @@ def _record_etag(etags: dict[str, str] | None, asset: Asset, outcome: WriteResul
         etags.pop(asset.href, None)
 
 
-def _record_finished(etags: dict[str, str] | None, transfers: dict[Future[WriteResult], Asset]) -> None:
+def _record_finished(
+    etags: dict[str, str] | None,
+    transfers: dict[Future[WriteResult], Asset],
+    finished: Callable[[str], None] | None,
+) -> None:
     """Record what an interrupted batch still finished.
 
     The pool waits for the transfers already running, so their files are
@@ -438,6 +427,8 @@ def _record_finished(etags: dict[str, str] | None, transfers: dict[Future[WriteR
     for fut, asset in transfers.items():
         if fut.done() and not fut.cancelled() and fut.exception() is None:
             _record_etag(etags, asset, fut.result())
+            if finished is not None:
+                finished(asset.name)
 
 
 def fetch_all(
@@ -450,6 +441,7 @@ def fetch_all(
     skip: SkipRule | None = None,
     etags: dict[str, str] | None = None,
     on_error: OnError = "count",
+    finished: Callable[[str], None] | None = None,
     label: str = "file",
 ) -> DownloadResult:
     """Fetch *assets* into *out_dir*, concurrently, and report what happened.
@@ -472,6 +464,10 @@ def fetch_all(
             timeout can't abort the batch (and discard the ETags collected from
             the others). ``"raise"`` re-raises the first failure, for callers
             that cannot proceed with a partial set — a grid read needs its files.
+        finished: Called on the calling thread with the name of each file as its
+            transfer completes, for a caller that keeps its own record of them.
+            An interrupted batch can name a file twice, and leaves out none that
+            finished.
         label: Noun for the log lines ("CSV", "metadata", "binary", "grid").
 
     Returns:
@@ -525,15 +521,18 @@ def fetch_all(
                             "  [%d/%d] FAILED: %s — %s", i, total, safe_url(asset.href), redact_urls(str(exc))
                         )
                         continue
+                    # The ETag first: a caller may save both when it is told of the file.
+                    _record_etag(etags, asset, outcome)
+                    if finished is not None:
+                        finished(asset.name)
                     if not outcome.downloaded:
                         skipped += 1
                         continue
-                    _record_etag(etags, asset, outcome)
                     downloaded += 1
                     filenames.append(asset.name)
                     logger.info("  [%d/%d] Downloaded: %s", i, total, asset.name)
         except BaseException:
-            _record_finished(etags, future_to_asset)
+            _record_finished(etags, future_to_asset, finished)
             raise
 
     if skipped:
@@ -563,6 +562,5 @@ __all__ = [
     "materialization_current",
     "materialize_archive",
     "refuse_a_shared_directory",
-    "skip_except",
     "stream_to_disk",
 ]

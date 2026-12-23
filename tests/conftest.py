@@ -150,3 +150,18 @@ def write_grib2_members(path, members):
             eccodes.codes_set_values(gid, np.arange(6, dtype=float) + number)
             eccodes.codes_write(gid, stream)
             eccodes.codes_release(gid)
+
+
+def daily_grid(first, days, *, value, name="rain", unit="days since 1961-01-01", **extra):
+    """A daily (time, y, x) grid, encoded the way the NetCDF sources are."""
+    xr = pytest.importorskip("xarray")
+    pytest.importorskip("zarr")
+    import numpy as np
+
+    time = np.datetime64(first, "ns") + np.arange(days) * np.timedelta64(1, "D")
+    ds = xr.Dataset(
+        {name: (("time", "y", "x"), np.full((days, 2, 3), value, dtype="float32"))},
+        coords={"time": time, "y": [0, 1], "x": [0, 1, 2], **extra},
+    )
+    ds["time"].encoding.update({"units": unit, "dtype": "int64"})
+    return ds

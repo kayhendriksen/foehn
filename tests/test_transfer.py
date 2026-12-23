@@ -438,10 +438,20 @@ def test_an_interrupted_batch_records_every_transfer_that_finished(tmp_path):
 
     slow, interrupt = asset("slow.csv"), asset("interrupt.csv")
     etags = {interrupt.href: "old"}
+    finished = []
     with pytest.raises(KeyboardInterrupt):
-        fetch_all([slow, interrupt], tmp_path, fetcher=InMemoryFetcher(), workers=2, write=write, etags=etags)
+        fetch_all(
+            [slow, interrupt],
+            tmp_path,
+            fetcher=InMemoryFetcher(),
+            workers=2,
+            write=write,
+            etags=etags,
+            finished=finished.append,
+        )
 
     assert etags == {slow.href: "fresh", interrupt.href: "old"}
+    assert finished == ["slow.csv"]
 
 
 def test_a_name_near_the_filesystem_limit_can_be_staged_twice(tmp_path):

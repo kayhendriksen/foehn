@@ -77,8 +77,8 @@ ds = foehn.open_dataset("climate_scenarios_grid", match="_pr_", variables="pr")
 > `climate_scenarios_grid` that's roughly 900 MB up front. Array *values* are
 > then read lazily from the local copy. On later calls foehn checks the current
 > STAC asset metadata: an unchanged asset reuses the cache and a newer `updated`
-> timestamp refreshes it. If that metadata check is temporarily offline, an
-> existing complete local file remains usable. There is no byte-range read of
+> timestamp refreshes it. If MeteoSwiss cannot be reached, a complete local file
+> is used and foehn warns that it could not check for a newer one. There is no byte-range read of
 > the remote file. Use `match=` to avoid pulling parameters you don't need.
 >
 > A match that spans several files stays lazy only when
@@ -283,13 +283,18 @@ stays.
 
 - **Later timesteps** extend the `time` axis, for NetCDF grids and for GRIB2 cubes
   (`stack=True`) that have one.
-- **Another variable** on exactly the same coordinates is added beside the others.
+- **Another variable** on the same coordinates is added beside the others.
 - **Anything else is refused** with a `ValueError` before the store is touched:
   timesteps that are already there or older, a different grid, values in another
   unit than the store's, a single GRIB2 or radar field (it has no time axis to
   extend), and times the store's unit cannot represent. MeteoSwiss's monthly
   grids each count `months since` their own month, so they cannot share an axis
   either.
+
+Axes such as `x` and `y` count as the same grid when they are within a hundredth of a
+cell of the store's, 10 m on a 1 km grid. The store then keeps the axes it has. Radar
+cubes written by foehn 0.5.0 are 0.2 m and 3 m off, and stay that way until they are
+rebuilt with `mode="w"`.
 
 The match is not trimmed for you, so narrow it to the new files:
 

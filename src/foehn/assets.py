@@ -47,6 +47,9 @@ class Asset:
     granularity: str | None
     forecast_run: str | None
 
+    item_updated: str = ""
+    """The item's own ``updated``, which can be later than the asset's. "" for a file of the Collection itself."""
+
     @classmethod
     def from_stac(cls, key: str, asset: dict[str, Any], *, item_id: str = "", item_updated: str = "") -> Asset:
         href = asset.get("href", "")
@@ -61,6 +64,7 @@ class Asset:
             time_slice=time_slice_from_filename(name),
             granularity=granularity_from_filename(name),
             forecast_run=forecast_run_from_filename(name),
+            item_updated=item_updated,
         )
 
     @property

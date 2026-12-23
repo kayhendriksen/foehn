@@ -20,10 +20,11 @@ from collections.abc import Generator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from foehn.assets import collection_assets
+from foehn.assets import Asset, collection_assets
+from foehn.bronze import hold
 from foehn.collections import COLLECTIONS
-from foehn.fetch import Fetcher, FetchError
-from foehn.transfer import already_current, fetch_all
+from foehn.fetch import Fetcher
+from foehn.refresh import refresh_to_read
 from foehn.workspace import Workspace
 
 if TYPE_CHECKING:
@@ -39,45 +40,27 @@ if TYPE_CHECKING:
 _COORDS_CACHE: dict[tuple[str, str], tuple[tuple[str, int, int], tuple[np.ndarray, np.ndarray]]] = {}
 
 
+def _is_constants(name: str) -> bool:
+    return name.startswith("horizontal_constants") and name.endswith(".grib2")
+
+
 def constants_file(dataset: str, workspace: Workspace, *, fetcher: Fetcher) -> Path | None:
     """Locate (or download) a GRIB2 collection's horizontal-constants file.
 
     Returns the local path, or None if the collection exposes no such asset.
     The constants file is a collection-level STAC asset (not a per-item one).
     """
-    out_dir = workspace.bronze(dataset)
-    cached = sorted(out_dir.glob("horizontal_constants*.grib2"))
-    try:
-        meta = fetcher.collection(COLLECTIONS[dataset])
-    except FetchError:
-        if cached:
-            return cached[0]
-        raise
-    constants = collection_assets(meta, key_contains="horizontal_constants")
-    if not constants:
-        return cached[0] if cached else None
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    asset = constants[0]
-    path = out_dir / asset.name
-    try:
-        fetch_all(
-            [asset],
-            out_dir,
-            fetcher=fetcher,
-            skip=already_current,
-            on_error="raise",
-            label="ICON constants",
-        )
-    except FetchError as exc:
-        if cached:
-            warnings.warn(
-                f"Could not refresh ICON constants for {dataset!r} ({type(exc).__name__}); using the local cache.",
-                stacklevel=2,
-            )
-            return cached[0]
-        raise
-    return path
+    def listing() -> list[Asset]:
+        return collection_assets(fetcher.collection(COLLECTIONS[dataset]), key_contains="horizontal_constants")[:1]
+
+    found = refresh_to_read(
+        dataset, workspace, listing, cached=_is_constants, label="ICON constants file", fetcher=fetcher
+    )
+    if not found:
+        # No longer listed. The grid it describes is still the one on disk.
+        found = sorted(path for path in workspace.bronze(dataset).glob("*") if _is_constants(path.name))
+    return found[0] if found else None
 
 
 class _DropUnstructuredNotice(logging.Filter):
@@ -128,6 +111,14 @@ def unstructured_lonlat(
     attached the first coordinates it ever parsed to every later field, however
     the collection had restated them since.
     """
+    # Held until the file is read: a refresh could replace it once it is found.
+    with hold(workspace.bronze(dataset)):
+        return _read_lonlat(dataset, workspace, fetcher=fetcher)
+
+
+def _read_lonlat(
+    dataset: str, workspace: Workspace, *, fetcher: Fetcher
+) -> tuple[np.ndarray | None, np.ndarray | None]:
     path = constants_file(dataset, workspace, fetcher=fetcher)
     if path is None:
         # With no constants there is nothing for cfgrib to do, and the grid is

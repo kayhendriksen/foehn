@@ -15,7 +15,7 @@ import pytest
 
 from foehn import registry
 from foehn.collections import COLLECTIONS, KIND_OF, DatasetKind
-from foehn.convert import convert_indoor_to_parquet, convert_preamble_to_parquet, convert_to_parquet
+from foehn.convert import convert_normals_to_parquet, convert_to_parquet
 from foehn.workspace import Workspace
 from tests.fakes import InMemoryFetcher, stac_collection, stac_item
 
@@ -306,8 +306,9 @@ def test_no_download_stops_at_the_first_page(tmp_path, dataset, href):
     [
         ("smn", convert_to_parquet),
         ("forecast_local", convert_to_parquet),
-        ("climate_scenarios", convert_preamble_to_parquet),
-        ("climate_scenarios_indoor", convert_indoor_to_parquet),
+        ("climate_scenarios", convert_to_parquet),
+        ("climate_scenarios_indoor", convert_to_parquet),
+        ("climate_normals", convert_normals_to_parquet),
     ],
 )
 def test_convert_reaches_the_right_converter(dataset, converter):

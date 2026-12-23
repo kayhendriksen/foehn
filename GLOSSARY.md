@@ -107,9 +107,15 @@ MeteoSwiss's word, and foehn's. The public parameter is spelled `frequency` for
 backwards compatibility; prefer granularity everywhere else.
 _Avoid_: resolution, interval
 
+**Table group**:
+All the **Bronze** files of a tabular **Dataset** that become one table: those of
+one **Granularity** and **Time slice**, the newest complete **Forecast run**, or,
+for a **Dataset** with neither, every data file. Each column has one type across the
+whole group.
+_Avoid_: conversion group, batch, chunk (a chunk is a part of one)
+
 **Rolling group**:
-All of a **Dataset**'s `recent` or `now` files of one **Granularity**, which foehn
-converts into one table.
+A **Table group** of `recent` or `now` files.
 
 **Forecast run**:
 The `YYYYMMDDHHMM` issue time embedded in a forecast **Asset**'s filename — when
@@ -145,9 +151,14 @@ The local cache of raw downloaded files, one directory per **Dataset**. What
 `download()` writes and what the grid readers read from.
 _Avoid_: raw, landing (the Databricks ingest script's word for the same place)
 
+**Refresh**:
+Bringing a **Dataset**'s **Bronze** files up to MeteoSwiss's current listing. It
+either finishes or leaves **Pending files**.
+_Avoid_: sync, update
+
 **Pruner**:
-The rule by which a clean download removes superseded files from a CSV **Dataset
-kind**'s **Bronze**. Grid kinds have none.
+The rule that says which files in a CSV **Dataset kind**'s **Bronze** are superseded.
+A clean **Refresh** removes those. Grid kinds have none.
 
 **Generation**:
 The state one finished refresh leaves a set of **Bronze** files in. A set at one
@@ -212,9 +223,14 @@ a **Reader** or a **Grid reader**, never both.
 _Avoid_: engine, backend (those are xarray's, and one grid reader uses no xarray
 engine at all), format reader
 
+**Zarr store**:
+One Zarr directory foehn writes, holding a **Cube** or a single Dataset. It is
+replaced whole, or extended in place.
+_Avoid_: store (unqualified — the **Run state** keeps an ETag store), output
+
 **Cube**:
 Radar or GRIB2 files stacked along the axes they differ in — time, lead time or
-member — and written as one Zarr store. A radar cube holds one **Radar product**,
+member — and written as one **Zarr store**. A radar cube holds one **Radar product**,
 and can start with one timestep and grow. NetCDF files combine when they are read,
 so they never form a **Cube**.
 _Avoid_: stack (that is the verb: files are stacked into a **Cube**), cubing, data

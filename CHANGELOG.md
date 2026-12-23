@@ -120,6 +120,12 @@ changes**. The same notes are published with each
 - **A radar cube refuses a file on another grid.** An append moved every earlier
   timestep onto the new file's coordinates, and a revision stored the new values
   at the old ones.
+- **An append no longer fails over, or changes, a grid that differs by rounding.**
+  `mode="a"` refused NetCDF data whose axes were not exactly the store's,
+  and a radar append replaced the cube's axes with the new file's. Axes within a
+  hundredth of a cell now count as the same grid everywhere, and the store keeps its
+  own. Radar cubes written by foehn 0.5.0 are 0.2 m and 3 m off the grid; they can
+  still be extended, and keep that offset until you rebuild them with `mode="w"`.
 - A radar cube refuses to mix products or accumulation periods, and an append no
   longer replaces a CombiPrecip timestep with one of lower quality. Both are
   recorded in the store. In a cube written before this, a timestep is protected
@@ -156,6 +162,31 @@ changes**. The same notes are published with each
   changes it needs.
 - Ctrl-C during a CSV download keeps the progress made: the next run skips the
   files that finished instead of downloading them all again.
+- A first download of `climate_normals` or `climate_scenarios_indoor` that fails no
+  longer leaves an empty folder behind.
+- **A local forecast file is used when only the second listing fails.** To find one
+  forecast field, foehn may ask MeteoSwiss twice. If the first answer was empty and
+  the second request failed, reading raised an error although the file was there.
+- Reading an ICON field warns when the coordinates file cannot be checked and the
+  local copy is used.
+- **A `--full-refresh` that was killed no longer leaves damaged metadata files in
+  place.** The next run took a damaged stations, parameters or inventory file for
+  current. It now downloads the file again.
+- A killed CSV download also keeps its progress, as one stopped by Ctrl-C does.
+- The metadata files are no longer downloaded when the dataset's listing fails. The
+  next run gets them.
+- `foehn.download(workers=0)` is refused before anything is recorded. A grid
+  dataset's files were left marked as unfinished, and the next run downloaded them
+  all again.
+- **`foehn to-parquet` and the Delta ingest no longer skip a ZIP dataset whose
+  download was killed at the last moment.** The complete files were set aside at
+  that point, so nothing was converted and no error was shown. They are now put
+  back first.
+- **A grid download that stops part-way continues where it stopped.** After one
+  failed file, a Ctrl-C or a killed job, the next run fetched every file again,
+  about 3,500 files and 8 GB for an ICON-CH1 run. It now fetches only what had not
+  arrived, and so does the next `open_dataset` or `to_zarr`. Until then, reading an
+  incomplete set offline is still refused.
 - A date bound written without dashes (`date_to="20250831"`) covers the whole
   day, as `"2025-08-31"` does. It used to stop at that day's midnight.
 - `to_zarr` reports an invalid `mode=` or a missing dask, and
@@ -201,6 +232,10 @@ changes**. The same notes are published with each
 - **`load()`'s `limit` documentation no longer says `year` and
   `date_from`/`date_to` reduce what is downloaded.** They trim rows afterwards;
   `station`, `frequency` and `time_slice` decide the download.
+- **A Parquet table with several unreadable source files names all of them.** Only
+  `climate_scenarios` did; the others stopped at the first. Such a table is now one
+  conversion failure for every dataset, where `climate_scenarios` counted one per
+  file. As before, the previous Parquet file is kept.
 
 ## 0.5.1 (2026-11-08)
 

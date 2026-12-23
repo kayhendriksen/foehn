@@ -24,7 +24,7 @@ from foehn.gridfiles import (
     list_forecast,
 )
 from foehn.workspace import Workspace
-from tests.fakes import InMemoryFetcher, stac_asset, stac_item
+from tests.fakes import InMemoryFetcher, mark_pending, stac_asset, stac_item
 
 
 def _items_for(*filenames):
@@ -372,6 +372,63 @@ def test_ensure_netcdf_files_offline_falls_back_to_cache(tmp_path):
     with pytest.warns(UserWarning, match="without checking the collection"):
         result = ensure_grid_files("surface_derived_grid", Workspace(tmp_path), fetcher=fake)
     assert [p.name for p in result] == ["a.nc"]
+
+
+@pytest.mark.parametrize("pending", [False, True], ids=["complete", "pending"])
+def test_a_local_forecast_file_is_used_when_only_the_second_listing_fails(tmp_path, pending):
+    """The narrowed listing came back empty and the full one failed: the local file was ignored."""
+    out_dir = tmp_path / "bronze" / "forecast_icon_ch1"
+    out_dir.mkdir(parents=True)
+    path = out_dir / "icon-ch1-eps-202605231500-0-t_2m-ctrl.grib2"
+    path.write_bytes(b"x")
+    if pending:
+        mark_pending(out_dir, path.name)
+
+    class _SecondListingFails(InMemoryFetcher):
+        def items(self, collection_id, *, cache=False, datetime_filter=None):
+            super().items(collection_id, cache=cache, datetime_filter=datetime_filter)
+            if datetime_filter:
+                return []
+            raise FetchError("offline")
+
+    fake = _SecondListingFails()
+    fake.any_items = []
+
+    def read():
+        return ensure_grid_files(
+            "forecast_icon_ch1",
+            Workspace(tmp_path),
+            suffixes=(".grib2",),
+            match="202605231500-0-t_2m-ctrl",
+            max_files=1,
+            run_datetime=True,
+            fetcher=fake,
+        )
+
+    if pending:
+        with pytest.raises(FetchError, match="not safe to read"):
+            read()
+    else:
+        with pytest.warns(UserWarning, match=f"using {path.name} without checking the collection"):
+            assert read() == [path]
+    assert len(fake.listings) == 2
+
+
+def test_the_file_cap_holds_for_local_files_used_offline(tmp_path):
+    out_dir = tmp_path / "bronze" / "radar_precip"
+    out_dir.mkdir(parents=True)
+    for name in ("cpc1.h5", "cpc2.h5"):
+        (out_dir / name).write_bytes(b"x")
+    fake = _fake()
+    fake.fail(COLLECTIONS["radar_precip"], FetchError("offline"))
+
+    with (
+        pytest.warns(UserWarning, match="2 locally cached files"),
+        pytest.raises(ValueError, match="one file at a time"),
+    ):
+        ensure_grid_files(
+            "radar_precip", Workspace(tmp_path), suffixes=(".h5",), match="cpc", max_files=1, fetcher=fake
+        )
 
 
 def test_ensure_netcdf_files_offline_no_cache_reraises(tmp_path):
@@ -749,6 +806,16 @@ def test_a_failed_refresh_with_a_file_missing_raises_the_original(tmp_path):
 
     with pytest.raises(FetchError):
         ensure_grid_files("surface_derived_grid", Workspace(tmp_path), match="rhiresd", fetcher=fake)
+
+
+def test_a_single_file_that_never_arrived_raises_the_original_error(tmp_path):
+    """There is no set to be mixed, and nothing local to use instead."""
+    href = "https://data.geo.admin.ch/x/cpc2613000000.h5"
+    fake = _fake([{"assets": {"d": {"href": href}}}])
+    fake.fail(href, FetchError("boom"))
+
+    with pytest.raises(FetchError, match=r"^boom$"):
+        ensure_grid_files("radar_precip", Workspace(tmp_path), suffixes=(".h5",), match="cpc", fetcher=fake)
 
 
 def _windowed(extent, by_window):

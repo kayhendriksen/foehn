@@ -1,9 +1,8 @@
 """Bronze → Parquet: one output per group, written atomically, skipped when current.
 
-The convert stage of the pipeline, and nothing else. How a MeteoSwiss CSV is
-decoded, typed and grouped is :mod:`foehn.meteocsv`, which this module imports
-and the load path imports separately — the two stages share upstream conventions
-without either owning the other.
+The convert stage of the pipeline, and nothing else. How a group's CSVs become one
+table is :mod:`foehn.tablegroups`, and how MeteoSwiss writes a normals TXT is
+:mod:`foehn.meteocsv`.
 """
 
 from __future__ import annotations
@@ -18,18 +17,9 @@ from typing import Literal
 import polars as pl
 
 from foehn.atomicwrite import staged
-from foehn.coherence import group_csv_files
-from foehn.meteocsv import (
-    column_from_dtype_error,
-    combine_frames,
-    derive_timestamp,
-    load_metadata_types,
-    read_normals_txt,
-    scan_climate_scenarios_csv,
-    scan_indoor_csv,
-    scan_standard_csv,
-)
+from foehn.meteocsv import read_normals_txt
 from foehn.retention import retired_groups
+from foehn.tablegroups import TableGroup, table_groups
 from foehn.workspace import Workspace
 
 logger = logging.getLogger(__name__)
@@ -87,7 +77,7 @@ def _write_parquet_atomic(
             frame.write_parquet(tmp, compression=compression, metadata=metadata)
 
 
-ConvertOne = Callable[[ConversionGroup], int]
+ConvertOne = Callable[[ConversionGroup], None]
 
 
 def _built_from(group: ConversionGroup) -> bool:
@@ -124,15 +114,14 @@ def _is_up_to_date(group: ConversionGroup) -> bool:
 def run_conversions(groups: Iterable[ConversionGroup], convert_one: ConvertOne, *, label: str) -> int:
     """Run each group's conversion, skipping outputs that are already current.
 
-    Shared by the four converters below: the mtime up-to-date check, the
+    Shared by the two converters below: the mtime up-to-date check, the
     converted/skipped/failed counters, the per-group try/except and the summary
-    line. What differs between them is how a frame is built — which is
-    ``convert_one``, and stays with each kind.
+    line. What differs between them is how a table is built — which is
+    ``convert_one``.
 
     Returns:
-        Total failures: groups that raised, plus the source-level failures the
-        conversions themselves reported. Zero means everything succeeded, which
-        is what gates ``_last_run.json``.
+        How many groups raised. Zero means everything succeeded, which is what
+        gates ``_last_run.json``.
     """
     groups = list(groups)
     if not groups:
@@ -146,7 +135,7 @@ def run_conversions(groups: Iterable[ConversionGroup], convert_one: ConvertOne, 
             continue
         group.out_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            failures = convert_one(group)
+            convert_one(group)
         # PanicException too: a malformed source can make Polars panic while the
         # lazy scan streams, and a panic is a BaseException that would otherwise
         # end the whole run here instead of failing this one group.
@@ -154,18 +143,10 @@ def run_conversions(groups: Iterable[ConversionGroup], convert_one: ConvertOne, 
             failed += 1
             logger.warning("  %s (%d files)... FAIL: %s", group.out_path.name, len(group.sources), e)
             continue
-        failed += failures
-        # A conversion that failed can leave the previous output standing.
-        if not failures and group.out_path.exists():
-            converted += 1
+        converted += 1
 
     logger.info("  Done: %d converted, %d skipped (up-to-date), %d failed", converted, skipped, failed)
     return failed
-
-
-def _group_out_name(collection_key: str, group_key: tuple[str, ...]) -> str:
-    """Output name for one group: smn_d_recent.parquet, smn_d.parquet, or smn.parquet."""
-    return f"{collection_key}_{'_'.join(group_key)}.parquet" if group_key else f"{collection_key}.parquet"
 
 
 def _retire_parquet(dataset: str, workspace: Workspace) -> int:
@@ -197,141 +178,44 @@ def _retire_parquet(dataset: str, workspace: Workspace) -> int:
     return failed
 
 
-def _convert_standard_group(collection_key: str, metadata_types: dict[str, type[pl.DataType]]) -> ConvertOne:
-    """Build the per-group converter for standard CSV collections.
-
-    Stays streaming the whole way: on dtype-drift errors (Int inferred from the
-    first N rows but a later row carries a decimal), parse the column name out of
-    the polars error, force it to Float64, and retry. RSS stays bounded — the
-    alternative of materialising every CSV blew up the driver on historical
-    groups. The retry has to wrap the write, not just the scan: ``scan_csv`` is
-    lazy, so the schema error only surfaces when ``sink_parquet`` pulls the rows.
-    """
-
-    def convert_one(group: ConversionGroup) -> int:
-        overrides: dict[str, type[pl.DataType]] = dict(metadata_types or {})
-        recovered: list[str] = []
-        while True:
-            try:
-                lazy_frames = [scan_standard_csv(f, schema_overrides=overrides) for f in group.sources]
-                combined = combine_frames(lazy_frames, collection_key, [f.name for f in group.sources])
-                combined = derive_timestamp(combined, collection_key)
-                _write_parquet_atomic(combined, group)
-                break
-            except (pl.exceptions.ComputeError, pl.exceptions.SchemaError) as e:
-                col = column_from_dtype_error(str(e))
-                if col is None:
-                    raise
-                # If we already forced this column to Float64 and it still
-                # fails, we can't recover by widening dtype further.
-                if overrides.get(col) == pl.Float64:
-                    raise
-                overrides[col] = pl.Float64
-                recovered.append(col)
-        if recovered:
-            fixed = ", ".join(f"{c}→float" for c in recovered)
-            logger.info("  %s (%d files)... OK (%s)", group.out_path.name, len(group.sources), fixed)
-        else:
-            logger.info("  %s (%d files)... OK", group.out_path.name, len(group.sources))
-        return 0
-
-    return convert_one
+def _type_record(group: TableGroup) -> str | None:
+    """The declared types as the footer records them."""
+    if group.declared_types is None:
+        return None
+    return json.dumps({name: dtype.__name__ for name, dtype in group.declared_types.items()}, sort_keys=True)
 
 
 def convert_to_parquet(dataset: str, workspace: Workspace) -> int:
-    """Convert all CSVs in a collection's bronze folder to combined Parquet files.
+    """Convert the CSVs in a Dataset's Bronze directory, one Parquet file per Table group.
 
-    Per-station CSVs are grouped by frequency and time slice, then
-    concatenated into a single Parquet file per group.  For example,
-    all ``ogd-smn_*_d_recent.csv`` files become ``smn_d_recent.parquet``.
-    forecast_local's per-parameter files are joined instead: its newest run
-    becomes one row per point and time, every parameter a column.
+    For example, all ``ogd-smn_*_d_recent.csv`` files become ``smn_d_recent.parquet``.
+    Stays streaming the whole way: materialising every CSV blew up the driver on
+    historical groups.
 
     Args:
-        dataset: Key from COLLECTIONS (e.g. "smn").
+        dataset: Key of a CSV Dataset (e.g. "smn").
         workspace: Where the CSVs are read from and the Parquet is written.
 
     Returns:
         Number of groups that failed to convert. Zero means everything succeeded;
         non-zero lets callers gate downstream state writes (e.g. ``_last_run.json``).
     """
-    csv_dir = workspace.bronze(dataset)
-    out_dir = workspace.parquet(dataset)
     failed = _retire_parquet(dataset, workspace)
+    tables = {
+        workspace.parquet(dataset) / f"{group.name}.parquet": group
+        for group in table_groups(workspace.bronze(dataset), dataset)
+    }
 
-    files_by_group = group_csv_files(csv_dir, dataset)
-    if not files_by_group:
-        return failed
+    def convert_one(output: ConversionGroup) -> None:
+        def sink(parts: Iterable[pl.LazyFrame]) -> None:
+            (table,) = parts
+            _write_parquet_atomic(table, output)
 
-    metadata_types = load_metadata_types(csv_dir)
-    parameter_types = json.dumps({name: dtype.__name__ for name, dtype in metadata_types.items()}, sort_keys=True)
-    groups = [
-        ConversionGroup(out_dir / _group_out_name(dataset, group_key), files, parameter_types)
-        for group_key, files in files_by_group.items()
-    ]
-    return failed + run_conversions(groups, _convert_standard_group(dataset, metadata_types), label=dataset)
+        tables[output.out_path].write(sink)
+        logger.info("  %s (%d files)... OK", output.out_path.name, len(output.sources))
 
-
-def convert_indoor_to_parquet(dataset: str, workspace: Workspace) -> int:
-    """Convert extracted indoor climate scenario CSVs to a single Parquet file.
-
-    Each CSV is per-station/per-scenario hourly data: comma-separated, with the
-    timestamp split across time.yy/mm/dd/hh. The filename encodes
-    {station}_{period}_{scenario}_{variant}, which become columns alongside a
-    synthesised reference_timestamp. All files are concatenated into one Parquet.
-    """
-    # The metadata CSV the archive ships alongside the data is not in the group.
-    csv_files = group_csv_files(workspace.bronze(dataset), dataset).get((), [])
-    if not csv_files:
-        return 0
-
-    def convert_one(group: ConversionGroup) -> int:
-        frames = [scan_indoor_csv(path) for path in group.sources]
-        _write_parquet_atomic(pl.concat(frames, how="diagonal_relaxed"), group)
-        logger.info("  Done: wrote %s (%d files)", group.out_path.name, len(frames))
-        return 0
-
-    out_path = workspace.parquet(dataset) / f"{dataset}.parquet"
-    return run_conversions([ConversionGroup(out_path, csv_files)], convert_one, label=dataset)
-
-
-def convert_preamble_to_parquet(dataset: str, workspace: Workspace) -> int:
-    """Convert CH2025 climate-scenario CSVs (with metadata preamble) to one Parquet."""
-    csv_files = group_csv_files(workspace.bronze(dataset), dataset).get((), [])
-    if not csv_files:
-        return 0
-
-    def convert_one(group: ConversionGroup) -> int:
-        frames: list[pl.LazyFrame] = []
-        failed = 0
-        for f in group.sources:
-            try:
-                frames.append(scan_climate_scenarios_csv(f))
-            except Exception as e:  # noqa: BLE001 - every unreadable source is counted and named
-                # Every unreadable file is reported, not just the first, so one
-                # run names all of them.
-                failed += 1
-                logger.warning("  FAIL %s: %s", f.name, e)
-        if failed:
-            # All or nothing. Publishing the files that parsed replaced a
-            # complete output with a partial one that was then newer than every
-            # source, so the next run skipped it as up to date and reported
-            # success with the unreadable stations still missing. Leaving the
-            # last complete output in place keeps the sources newer than it, so
-            # the next run tries again.
-            logger.warning(
-                "  %s not written: %d of %d source(s) unreadable; the previous output is kept",
-                group.out_path.name,
-                failed,
-                len(group.sources),
-            )
-            return failed
-        _write_parquet_atomic(pl.concat(frames, how="diagonal_relaxed"), group)
-        logger.info("  Done: wrote %s (%d files)", group.out_path.name, len(frames))
-        return failed
-
-    out_path = workspace.parquet(dataset) / f"{dataset}.parquet"
-    return run_conversions([ConversionGroup(out_path, csv_files)], convert_one, label=dataset)
+    outputs = [ConversionGroup(path, group.files, _type_record(group)) for path, group in tables.items()]
+    return failed + run_conversions(outputs, convert_one, label=dataset)
 
 
 def convert_normals_to_parquet(dataset: str, workspace: Workspace) -> int:
@@ -344,12 +228,11 @@ def convert_normals_to_parquet(dataset: str, workspace: Workspace) -> int:
     if not txt_files:
         return 0
 
-    def convert_one(group: ConversionGroup) -> int:
+    def convert_one(group: ConversionGroup) -> None:
         source = group.sources[0]
         df = read_normals_txt(source)
         _write_parquet_atomic(df, group, compression="snappy")
         logger.info("  %s... Converted", source.name)
-        return 0
 
     out_dir = workspace.parquet(dataset)
     groups = [ConversionGroup(out_dir / txt.with_suffix(".parquet").name, [txt]) for txt in txt_files]

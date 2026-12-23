@@ -162,6 +162,37 @@ def test_the_grid_reader_owns_file_acquisition_without_absorbing_transfer():
     assert "gridfiles" not in deps
 
 
+def test_reading_bronze_does_not_depend_on_replacing_it():
+    """What converts, ingests or opens local files needs the lock, not the transfer code."""
+    assert _imports("bronze") == {"_locking", "atomicwrite", "collections", "meteocsv"}
+
+
+def _names_used(path: pathlib.Path) -> set[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) for alias in node.names}
+    return imported | {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+
+
+def test_only_two_modules_touch_the_record_of_pending_files():
+    """``bronze`` reads it and ``refresh`` writes it: anyone else would have to know the order it is kept in."""
+    sources = [*SRC.glob("*.py"), *(SRC.parents[1] / "scripts").rglob("*.py")]
+    users = {path.stem for path in sources if _names_used(path) & {"MARKER", "read_pending"}}
+    assert users == {"refresh"}
+    assert _calls("bronze") & {"write_text", "write_bytes", "unlink"} == set()
+
+
+def test_what_fetches_files_leaves_replacing_them_to_refresh():
+    """Downloads and grid reads say which files they want; how they are replaced is ``refresh``'s."""
+    importers = {module for module, deps in _graph().items() if "refresh" in deps}
+    assert importers == {"downloads", "gridfiles", "icon"}
+    # Of the transfer code, they need what a download reports and an Asset's date, not how a file is written.
+    engine = {"fetch_all", "materialize_archive", "stream_to_disk", "csv_to_disk"}
+    assert {path.stem for path in SRC.glob("*.py") if _names_used(path) & engine} == {"refresh"}
+    assert (
+        _imports("refresh") & {"registry", "downloads", "gridfiles", "grids", "icon", "convert", "retention"} == set()
+    )
+
+
 def test_the_run_state_does_not_depend_on_the_download_engine():
     """``state`` imported ``transfer`` for one filesystem primitive, which is ``atomicwrite`` now.
 
@@ -177,7 +208,7 @@ def test_every_write_to_the_workspace_stages():
     Guards the rule itself rather than the imports: a fifth writer that hand-rolls
     ``.replace`` is exactly the regression this split was for.
     """
-    writers = ("transfer", "convert", "fetch", "state", "downloads", "gridfiles")
+    writers = ("transfer", "convert", "fetch", "state", "downloads", "gridfiles", "refresh")
     hand_rolled = {module for module in writers if _renames_a_path(module)}
     assert hand_rolled == set()
     # And the rule has somewhere to live: the leaf that owns it does the move.
@@ -215,8 +246,19 @@ def test_upstreams_grid_conventions_have_one_consumer_each():
         assert {m for m, deps in graph.items() if module in deps} == {"grids"}
 
 
+def test_one_module_reads_and_writes_zarr_stores():
+    """What may join a store was decided twice in ``grids``, and one way of writing skipped both."""
+    graph = _graph()
+    assert {module for module, deps in graph.items() if "zarrstore" in deps} == {"grids"}
+    assert graph["zarrstore"] == {"atomicwrite"}
+    # ``to_zarr`` is also the name of foehn's own public function, which the CLI calls.
+    assert "to_zarr" not in _calls("grids")
+    for module in graph.keys() - {"zarrstore"}:
+        assert not _calls(module) & {"open_zarr", "open_group", "consolidate_metadata"}, module
+
+
 def test_the_registry_routes_a_zarr_write_without_knowing_the_recipe():
-    """Which writer is the registry's; what a Dataset needs on the way is ``grids``'.
+    """Which writer is the registry's; what a Dataset needs on the way is ``zarrstore``'s.
 
     ``sanitize_noncf_time_units`` and ``require_dask`` were exported only so the
     routing table could sequence them around the write — and ``cube_grib2``
@@ -246,6 +288,14 @@ def test_the_load_path_reads_no_csv_itself():
 def test_the_convert_stage_states_no_upstream_csv_conventions():
     """Standard, preamble, archive and normals parsing all belong to ``meteocsv``."""
     assert _keyword_values("convert", "separator") == set()
+
+
+def test_one_module_turns_a_table_groups_files_into_its_table():
+    """The convert stage says where a table goes, not how its CSVs are read, combined or typed."""
+    assert _imports("tablegroups") == {"bronze", "collections", "meteocsv"}
+    assert {module for module, deps in _graph().items() if "tablegroups" in deps} == {"convert"}
+    steps = {"scan_dataset_csv", "combine_frames", "column_from_dtype_error", "load_metadata_types"}
+    assert not _names_used(SRC / "convert.py") & steps
 
 
 def test_delta_ingest_uses_the_shared_meteoswiss_csv_implementation():

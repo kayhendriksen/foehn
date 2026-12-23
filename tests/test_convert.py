@@ -1,8 +1,7 @@
 """Tests for the Bronze → Parquet convert stage.
 
-How a MeteoSwiss CSV is decoded, typed and grouped is tested in test_meteocsv;
-what is here is grouping into outputs, the up-to-date skip, the atomic write and
-the per-kind converters.
+How a group's CSVs become one table is tested in test_tablegroups; what is here is
+grouping into outputs, the up-to-date skip, the atomic write and each kind's Parquet.
 """
 
 import json
@@ -19,9 +18,7 @@ import foehn
 from foehn.collections import COLLECTIONS
 from foehn.convert import (
     ConversionGroup,
-    convert_indoor_to_parquet,
     convert_normals_to_parquet,
-    convert_preamble_to_parquet,
     convert_to_parquet,
     run_conversions,
 )
@@ -120,16 +117,14 @@ def test_a_source_removed_from_bronze_is_removed_from_its_table(tmp_path):
 
 
 def test_last_rolling_source_retired_by_a_listing_removes_its_output(tmp_path):
-    from foehn.assets import assets_of
-    from foehn.downloads import prune_unlisted_rolling
-
     workspace = _two_station_bronze(tmp_path)
     assert convert_to_parquet("smn", workspace) == 0
     bronze = workspace.bronze("smn")
     retained = bronze / "ogd-smn_aaa_h_recent.csv"
     shutil.copy(bronze / "ogd-smn_aaa_d_recent.csv", retained)
-    listed = assets_of([{"id": "aaa", "assets": {"hourly": {"href": f"https://data.geo.admin.ch/{retained.name}"}}}])
-    prune_unlisted_rolling(bronze, listed)
+    for source in bronze.glob("*_d_recent.csv"):
+        source.unlink()
+    record_listing(bronze, [retained.name])
 
     assert convert_to_parquet("smn", workspace) == 0
     assert (workspace.parquet("smn") / "smn_d_recent.parquet").exists()  # one listing proves nothing
@@ -298,14 +293,15 @@ def test_convert_to_parquet_no_csv_is_noop(tmp_path):
 
 def test_conversion_holds_the_lock_downloads_publish_under(smn_workspace, monkeypatch):
     """A CSV replaced while its old bytes were being read left Parquet newer than it, skipped for good."""
-    from foehn import coherence, convert, registry
+    from foehn import convert, registry
     from foehn._locking import is_held
+    from foehn.bronze import _lock_path
 
     held = []
     write = convert._write_parquet_atomic
 
     def recording(frame, group, compression="zstd"):
-        held.append(is_held(coherence._lock_path(smn_workspace.bronze("smn"))))
+        held.append(is_held(_lock_path(smn_workspace.bronze("smn"))))
         write(frame, group, compression)
 
     monkeypatch.setattr(convert, "_write_parquet_atomic", recording)
@@ -313,6 +309,48 @@ def test_conversion_holds_the_lock_downloads_publish_under(smn_workspace, monkey
     assert registry.convert("smn", smn_workspace) == 0
     assert held
     assert all(held)  # every attempt, including the retry after a column is widened
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["directory", "link"])
+@pytest.mark.parametrize("dataset", ["climate_normals", "climate_scenarios_indoor"])
+def test_a_zip_dataset_left_by_a_killed_download_is_converted(tmp_path, dataset, linked):
+    """Killed between its two renames, a publication leaves the complete files in the backup.
+
+    The directory was looked for before the lock restored it, so nothing was
+    converted and nothing was said.
+    """
+    from foehn import registry
+
+    workspace = Workspace(tmp_path / "workspace")
+    target = workspace.bronze(dataset)
+    target.parent.mkdir(parents=True)
+    if linked:
+        real = tmp_path / "disk" / dataset
+        real.parent.mkdir()
+        target.symlink_to(real, target_is_directory=True)
+        target = real
+    backup = target.with_name(f".foehn-previous-{dataset}")
+    backup.mkdir()
+    if dataset == "climate_normals":
+        shutil.copy(FIXTURES_DIR / "climate_normals_sample.txt", backup / "sample.txt")
+    else:
+        (backup / "ABE_2020_RCP26_a.csv").write_text("time.yy,time.mm,time.dd,time.hh,top\n2020,1,1,0,21.5\n")
+
+    assert registry.convert(dataset, workspace) == 0
+
+    assert list(workspace.parquet(dataset).glob("*.parquet"))
+    assert target.is_dir()
+    assert not backup.exists()
+
+
+def test_converting_a_dataset_never_downloaded_leaves_no_lock_beside_the_others(tmp_path):
+    from foehn import registry
+
+    workspace = Workspace(tmp_path)
+    workspace.bronze().mkdir()
+
+    assert registry.convert("smn", workspace) == 0
+    assert list(workspace.bronze().iterdir()) == []
 
 
 def test_converting_a_dataset_never_downloaded_creates_nothing(tmp_path):
@@ -429,7 +467,7 @@ def test_convert_indoor_scenarios_parses_filename_and_timestamp(tmp_path):
     (indoor_dir / "AIG_2060_RCP26_DRY.csv").write_text(_INDOOR_CSV)
 
     parquet_dir = workspace.parquet()
-    failed = convert_indoor_to_parquet("climate_scenarios_indoor", workspace)
+    failed = convert_to_parquet("climate_scenarios_indoor", workspace)
     assert failed == 0
 
     out = parquet_dir / "climate_scenarios_indoor" / "climate_scenarios_indoor.parquet"
@@ -448,7 +486,7 @@ def test_convert_indoor_scenarios_parses_filename_and_timestamp(tmp_path):
 
 
 def test_convert_indoor_scenarios_no_files_returns_zero(tmp_path):
-    assert convert_indoor_to_parquet("climate_scenarios_indoor", Workspace(tmp_path)) == 0
+    assert convert_to_parquet("climate_scenarios_indoor", Workspace(tmp_path)) == 0
 
 
 def test_convert_indoor_scenarios_skips_metadata_file(tmp_path):
@@ -461,7 +499,7 @@ def test_convert_indoor_scenarios_skips_metadata_file(tmp_path):
     (indoor_dir / "Klimaszenarien-Raumklima_Metadata.csv").write_text("foo,bar\n1,2\n")
 
     parquet_dir = workspace.parquet()
-    failed = convert_indoor_to_parquet("climate_scenarios_indoor", workspace)
+    failed = convert_to_parquet("climate_scenarios_indoor", workspace)
     assert failed == 0
 
     df = pl.read_parquet(parquet_dir / "climate_scenarios_indoor" / "climate_scenarios_indoor.parquet")
@@ -480,7 +518,7 @@ def test_convert_preamble_to_parquet(tmp_path):
     (cs_dir / "ogd-climate-scenarios-ch2025_ber_tas_gwl2.0.csv").write_text(CLIMATE_SCENARIOS_CSV)
 
     parquet_dir = workspace.parquet()
-    failed = convert_preamble_to_parquet("climate_scenarios", workspace)
+    failed = convert_to_parquet("climate_scenarios", workspace)
     assert failed == 0
 
     df = pl.read_parquet(parquet_dir / "climate_scenarios" / "climate_scenarios.parquet")
@@ -490,18 +528,21 @@ def test_convert_preamble_to_parquet(tmp_path):
     assert len(df) == 4
 
 
-def test_convert_preamble_to_parquet_counts_bad_file(tmp_path):
+def test_a_table_with_unreadable_files_is_one_failure_that_names_them_all(tmp_path, caplog):
     workspace = Workspace(tmp_path)
-    bronze_dir = workspace.bronze()
-    cs_dir = bronze_dir / "climate_scenarios"
-    cs_dir.mkdir(parents=True)
-    (cs_dir / "ogd-climate-scenarios-ch2025_abe_pr_gwl1.5.csv").write_text(CLIMATE_SCENARIOS_CSV)
-    # No 'DATE;' header — counted, and nothing partial is published in its place.
-    (cs_dir / "ogd-climate-scenarios-ch2025_ber_tas_gwl2.0.csv").write_text("TITLE;nope\n")
+    bronze = workspace.bronze("climate_scenarios")
+    bronze.mkdir(parents=True)
+    (bronze / "ogd-climate-scenarios-ch2025_abe_pr_gwl1.5.csv").write_text(CLIMATE_SCENARIOS_CSV)
+    # No 'DATE;' header: named, and nothing partial is published in its place.
+    bad = [f"ogd-climate-scenarios-ch2025_{station}_tas_gwl2.0.csv" for station in ("ber", "zur")]
+    for name in bad:
+        (bronze / name).write_text("TITLE;nope\n")
 
-    parquet_dir = workspace.parquet()
-    assert convert_preamble_to_parquet("climate_scenarios", workspace) == 1
-    assert not (parquet_dir / "climate_scenarios" / "climate_scenarios.parquet").exists()
+    with caplog.at_level("WARNING", logger="foehn"):
+        assert convert_to_parquet("climate_scenarios", workspace) == 1
+
+    assert all(name in caplog.text for name in bad)
+    assert not (workspace.parquet("climate_scenarios") / "climate_scenarios.parquet").exists()
 
 
 # --- Nothing to convert ---
@@ -511,8 +552,8 @@ def test_convert_preamble_to_parquet_counts_bad_file(tmp_path):
     ("convert", "dataset"),
     [
         (convert_to_parquet, "smn"),
-        (convert_indoor_to_parquet, "climate_scenarios_indoor"),
-        (convert_preamble_to_parquet, "climate_scenarios"),
+        (convert_to_parquet, "climate_scenarios_indoor"),
+        (convert_to_parquet, "climate_scenarios"),
         (convert_normals_to_parquet, "climate_normals"),
     ],
 )
@@ -527,7 +568,7 @@ def test_an_empty_bronze_directory_is_not_a_failure(convert, dataset, tmp_path):
 
 def test_run_conversions_reports_nothing_for_an_empty_group_list():
     calls = []
-    assert run_conversions([], lambda g: calls.append(g) or 0, label="smn") == 0
+    assert run_conversions([], calls.append, label="smn") == 0
     assert calls == []
 
 
@@ -539,7 +580,7 @@ def test_the_indoor_metadata_csv_is_skipped_without_failing(tmp_path):
     (bronze / "metadata.csv").write_text("not,data\n1,2\n")
     (bronze / "ABE_2020_RCP26_a.csv").write_text("time.yy,time.mm,time.dd,time.hh,top\n2020,1,1,0,21.5\n")
 
-    assert convert_indoor_to_parquet("climate_scenarios_indoor", workspace) == 0
+    assert convert_to_parquet("climate_scenarios_indoor", workspace) == 0
 
     out = pl.read_parquet(workspace.parquet("climate_scenarios_indoor") / "climate_scenarios_indoor.parquet")
     assert out["station_abbr"].unique().to_list() == ["ABE"]
@@ -551,7 +592,7 @@ def test_an_archive_of_only_non_data_files_writes_nothing_and_fails_nothing(tmp_
     bronze.mkdir(parents=True)
     (bronze / "metadata.csv").write_text("not,data\n1,2\n")
 
-    assert convert_indoor_to_parquet("climate_scenarios_indoor", workspace) == 0
+    assert convert_to_parquet("climate_scenarios_indoor", workspace) == 0
     assert not (workspace.parquet("climate_scenarios_indoor") / "climate_scenarios_indoor.parquet").exists()
 
 
@@ -570,7 +611,7 @@ def test_a_failed_refresh_keeps_the_last_complete_output_and_retries(tmp_path):
     ber = bronze / "ogd-climate-scenarios-ch2025_BER_pr_GWL1.5.csv"
     abe.write_text(CLIMATE_SCENARIOS_CSV)
     ber.write_text(CLIMATE_SCENARIOS_CSV)
-    assert convert_preamble_to_parquet("climate_scenarios", workspace) == 0
+    assert convert_to_parquet("climate_scenarios", workspace) == 0
     out = workspace.parquet("climate_scenarios") / "climate_scenarios.parquet"
     complete = pl.read_parquet(out)
 
@@ -578,7 +619,7 @@ def test_a_failed_refresh_keeps_the_last_complete_output_and_retries(tmp_path):
     os.utime(out, (0, 0))  # the restated source is newer than the output
 
     for _attempt in range(2):
-        assert convert_preamble_to_parquet("climate_scenarios", workspace) == 1
+        assert convert_to_parquet("climate_scenarios", workspace) == 1
         assert pl.read_parquet(out).equals(complete)
 
 
@@ -588,7 +629,7 @@ def test_a_collection_where_every_file_fails_writes_nothing(tmp_path):
     bronze.mkdir(parents=True)
     (bronze / "ogd-climate-scenarios-ch2025_ABE_pr_GWL1.5.csv").write_text("no data header here\n")
 
-    assert convert_preamble_to_parquet("climate_scenarios", workspace) == 1
+    assert convert_to_parquet("climate_scenarios", workspace) == 1
     assert not (workspace.parquet("climate_scenarios") / "climate_scenarios.parquet").exists()
 
 
@@ -782,8 +823,11 @@ def test_a_group_that_failed_is_not_counted_as_converted(tmp_path, caplog):
     out = tmp_path / "out.parquet"
     out.write_bytes(b"previous")
 
+    def fail(_group):
+        raise OSError("disk full")
+
     with caplog.at_level("INFO", logger="foehn"):
-        assert run_conversions([ConversionGroup(out, [source])], lambda _group: 1, label="smn") == 1
+        assert run_conversions([ConversionGroup(out, [source])], fail, label="smn") == 1
 
     assert "0 converted" in caplog.text
 

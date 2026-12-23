@@ -8,8 +8,10 @@ fixture), and assert on outcomes rather than on which HTTP calls were made.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+from foehn.bronze import MARKER
 from foehn.fetch import Fetched, FetchError
 
 
@@ -119,6 +121,11 @@ class InMemoryFetcher:
         if payload is None:
             raise FetchError(f"no collection registered for {collection_id}")
         return payload
+
+
+def mark_pending(bronze: Path, *names: str) -> None:
+    """Record *names* as pending, as a refresh that was stopped leaves them."""
+    (bronze / MARKER).write_text(json.dumps({"pending": sorted(names)}), encoding="utf-8")
 
 
 # --- STAC shape builders ------------------------------------------------

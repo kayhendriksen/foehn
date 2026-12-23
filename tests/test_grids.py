@@ -8,10 +8,10 @@ import warnings
 from unittest.mock import patch
 
 import pytest
-from conftest import write_grib2_members, write_odim_composite
+from conftest import daily_grid, write_grib2_members, write_odim_composite
 
 import foehn
-from foehn import grids
+from foehn import grids, zarrstore
 from foehn.api import open_dataset, to_zarr
 from foehn.collections import COLLECTIONS
 from foehn.workspace import Workspace
@@ -616,69 +616,6 @@ def test_to_zarr_rechunk_without_dask_raises(fetcher, tmp_path):
         to_zarr("surface_derived_grid", data_dir=tmp_path, rechunk={"x": 1})
 
 
-@requires("xarray", "zarr")
-def test_a_written_store_carries_no_noncf_time_units(tmp_path):
-    """'years since ...' throws on every later ``open_zarr``, calendar included.
-
-    Asserted through ``write_zarr`` rather than the renaming step: moving the
-    units aside is something a store *has done to it*, not a call a caller makes.
-    """
-    import numpy as np
-    import xarray as xr
-
-    from foehn.grids import write_zarr
-
-    ds = xr.Dataset(
-        {"v": (("time",), np.array([1.0]))},
-        coords={"time": ("time", np.array([0.0]), {"units": "years since 1991-01-01", "calendar": "standard"})},
-    )
-    store = tmp_path / "noncf.zarr"
-    write_zarr(ds, store)
-
-    written = xr.open_zarr(store)
-    assert "units" not in written["time"].attrs
-    assert "calendar" not in written["time"].attrs
-    assert written["time"].attrs["units_noncf"] == "years since 1991-01-01"
-    assert written["time"].attrs["calendar_noncf"] == "standard"
-
-
-@requires("xarray", "zarr")
-def test_a_written_store_keeps_valid_cf_time_units(tmp_path):
-    """Well-formed CF units must survive, decoded, rather than being moved aside too."""
-    import numpy as np
-    import xarray as xr
-
-    from foehn.grids import write_zarr
-
-    ds = xr.Dataset(
-        {"v": (("time",), np.array([1.0]))},
-        coords={"time": ("time", np.array([0.0]), {"units": "days since 2000-01-01"})},
-    )
-    store = tmp_path / "cf.zarr"
-    write_zarr(ds, store)
-
-    written = xr.open_zarr(store)
-    assert "units_noncf" not in written["time"].attrs
-    assert written["time"].values[0] == np.datetime64("2000-01-01")
-
-
-def test_append_writes_in_place_without_copying_the_existing_store(tmp_path):
-    from foehn import grids
-
-    store = tmp_path / "existing.zarr"
-    store.mkdir()
-    (store / "existing").write_text("keep")
-    dataset = object()
-
-    with (
-        patch.object(grids, "_write_zarr") as implementation,
-        patch("foehn.atomicwrite.shutil.copytree", side_effect=AssertionError("copied whole store")),
-    ):
-        grids.write_zarr(dataset, store, mode="a")
-
-    implementation.assert_called_once_with(dataset, store, "a", rechunk=None, append_dim=None)
-
-
 @requires("xarray")
 def test_grid_reader_append_targets_the_existing_store(fetcher, tmp_path):
     import xarray as xr
@@ -694,8 +631,7 @@ def test_grid_reader_append_targets_the_existing_store(fetcher, tmp_path):
 
     with (
         patch.object(grids.GridReader, "open_dataset", return_value=dataset),
-        patch.object(grids, "_write_zarr") as implementation,
-        patch("foehn.atomicwrite.shutil.copytree", side_effect=AssertionError("copied whole store")),
+        patch.object(zarrstore, "write") as implementation,
     ):
         reader.write_store(
             "surface_derived_grid",
@@ -709,7 +645,7 @@ def test_grid_reader_append_targets_the_existing_store(fetcher, tmp_path):
             fetcher=fetcher,
         )
 
-    implementation.assert_called_once_with(dataset, store, "a", rechunk=None, append_dim=None)
+    implementation.assert_called_once_with(dataset, store, "a", rechunk=None)
 
 
 @requires("xarray", "zarr")
@@ -1066,13 +1002,9 @@ def test_unchanged_composites_still_validate_variables_against_the_source(tmp_pa
 
 @requires("xarray", "h5py", "pyproj", "zarr")
 def test_source_fingerprints_survive_in_the_store(tmp_path):
-
-    from foehn.grids import _CubeHistory
-
     store, _ = _radar_cube(tmp_path)
 
-    assert len(_CubeHistory.read(store).sources) == 2
-    assert _CubeHistory.read(tmp_path / "missing.zarr").sources == {}
+    assert len(_recorded(store)["foehn_sources"]) == 2
 
 
 @requires("xarray")
@@ -1101,6 +1033,13 @@ def _hourly_cube(tmp_path):
     store = tmp_path / "cube.zarr"
     grids.cube_radar(good, store)
     return store, _composite(tmp_path, "cpc2613000001_00060.001.h5", "000000", 1.0)
+
+
+def _recorded(store):
+    """What a cube says about itself, in its attributes."""
+    import zarr
+
+    return dict(zarr.open_group(str(store), mode="r").attrs)
 
 
 def _cube_values(store):
@@ -1243,7 +1182,7 @@ def test_the_fingerprint_always_describes_the_values_that_were_decoded(tmp_path)
     import xarray as xr
 
     from foehn import odim
-    from foehn.grids import _CubeHistory, cube_radar
+    from foehn.grids import cube_radar
 
     source = tmp_path / "cpc2613000000.h5"
     write_odim_composite(source, time="000000", values=[[0.0, 1.5, 9.0], [9.0, 2.0, 3.0]])
@@ -1263,7 +1202,7 @@ def test_the_fingerprint_always_describes_the_values_that_were_decoded(tmp_path)
 
     # The fingerprint names the revision the values actually came from, not
     # whatever happens to be at the path now.
-    assert list(_CubeHistory.read(store).sources.values()) == [
+    assert list(_recorded(store)["foehn_sources"].values()) == [
         hashlib.blake2b(original_bytes, digest_size=16).hexdigest()
     ]
     with xr.open_zarr(store) as ds:
@@ -1280,20 +1219,20 @@ def test_an_append_keeps_the_fingerprints_of_timesteps_it_did_not_touch(tmp_path
     that had not changed.
     """
 
-    from foehn.grids import _CubeHistory, cube_radar
+    from foehn.grids import cube_radar
 
     store = tmp_path / "cube.zarr"
     first = tmp_path / "cpc2613000000.h5"
     write_odim_composite(first, time="000000")
     cube_radar([first], store, mode="w")
-    assert len(_CubeHistory.read(store).sources) == 1
+    assert len(_recorded(store)["foehn_sources"]) == 1
 
     second = tmp_path / "cpc2613000500.h5"
     write_odim_composite(second, time="000500")
     cube_radar([first, second], store, mode="a")
 
     # Both timesteps are still accounted for, so neither is rewritten next time.
-    assert len(_CubeHistory.read(store).sources) == 2
+    assert len(_recorded(store)["foehn_sources"]) == 2
 
 
 @requires("xarray", "h5netcdf")
@@ -1313,7 +1252,7 @@ def test_a_refresh_cannot_land_between_validating_the_files_and_opening_them(fet
     import numpy as np
     import xarray as xr
 
-    from foehn import coherence
+    from foehn.bronze import hold
 
     base = tmp_path / "bronze" / "surface_derived_grid"
     base.mkdir(parents=True)
@@ -1339,7 +1278,7 @@ def test_a_refresh_cannot_land_between_validating_the_files_and_opening_them(fet
     def partial_refresh():
         """A concurrent refresh, paused with one file replaced and one not."""
         window_open.wait(timeout=5)
-        with coherence.refresh_lock(base):
+        with hold(base):
             write_grid("a_rhiresd.nc", 101.0, 0)
             half_refreshed.set()
             reader_finished.wait(timeout=5)
@@ -1642,19 +1581,6 @@ def test_a_snapshot_that_cannot_be_built_leaves_nothing_behind(tmp_path):
     assert not list(tmp_path.glob(f"{_SNAPSHOT_PREFIX}*"))
 
 
-@requires("xarray")
-def test_rechunking_needs_dask(tmp_path):
-    """dask is not part of the 'grids' extra, and the message says so."""
-    import numpy as np
-    import xarray as xr
-
-    from foehn.grids import _write_zarr
-
-    ds = xr.Dataset({"v": ("x", np.arange(4.0))}, coords={"x": [0, 1, 2, 3]})
-    with patch("foehn.grids._require_dask", side_effect=ImportError("no dask")), pytest.raises(ImportError):
-        _write_zarr(ds, tmp_path / "s.zarr", "w", rechunk={"x": 2})
-
-
 def test_a_file_that_vanishes_before_snapshotting_does_not_break_reuse(tmp_path):
     """The reuse key is the inodes; without them the read simply does not share."""
     from foehn.grids import _inode_key
@@ -1670,19 +1596,6 @@ def test_the_source_fingerprint_is_the_file_contents():
 
     assert _source_fingerprint(b"generation one") == hashlib.blake2b(b"generation one", digest_size=16).hexdigest()
     assert _source_fingerprint(b"generation one") != _source_fingerprint(b"generation two")
-
-
-@requires("xarray", "h5py", "pyproj", "zarr")
-def test_the_time_axis_of_a_store_without_one_is_empty(tmp_path):
-    """Nothing to skip, nothing to revise."""
-    import numpy as np
-    import xarray as xr
-
-    timeless = tmp_path / "timeless.zarr"
-    xr.Dataset({"v": ("x", np.arange(3.0))}, coords={"x": [0, 1, 2]}).to_zarr(timeless, consolidated=False)
-
-    assert grids._held(xr, timeless)[0] == {}
-    assert grids._held(xr, tmp_path / "absent.zarr") == ({}, None)
 
 
 @requires("xarray", "h5py", "pyproj", "zarr")
@@ -1745,14 +1658,14 @@ def test_a_cube_is_not_mixed_with_another_when_its_link_moves(fetcher, tmp_path)
         to_zarr("radar_precip", store=store, data_dir=tmp_path, match="cpc26130", stack=True)
     link.symlink_to(mine, target_is_directory=True)
     fetcher.any_items = _items_for(*names)
-    staged_directory = grids.atomicwrite.staged_directory
+    staged_directory = zarrstore.atomicwrite.staged_directory
 
     def meanwhile(*args, **kwargs):
         link.unlink()
         link.symlink_to(other, target_is_directory=True)
         return staged_directory(*args, **kwargs)
 
-    with patch.object(grids.atomicwrite, "staged_directory", meanwhile):
+    with patch.object(zarrstore.atomicwrite, "staged_directory", meanwhile):
         written = to_zarr("radar_precip", store=link, data_dir=tmp_path, match="cpc26130", stack=True, mode="a")
 
     assert written == link
@@ -1952,7 +1865,7 @@ def test_conversion_releases_every_source_revision(fetcher, tmp_path, monkeypatc
         def fail_write(*_args, **_kwargs):
             raise OSError("disk full")
 
-        monkeypatch.setattr(grids, "_write_zarr", fail_write)
+        monkeypatch.setattr(zarrstore, "write", fail_write)
     elif outcome == "rechunk_failure":
         # Fails in the rechunk itself, with dask or without. A missing dask is
         # refused before anything is opened.
@@ -2068,55 +1981,7 @@ def test_selectors_that_keep_their_own_names_combine():
     assert set(selected.variables) == {"pr", "hour", "a.hour", "year", "time"}
 
 
-# --- Joining an existing store: only ever adding to it ---
-
-
-def _daily(first, days, *, value, name="rain", unit="days since 1961-01-01", **extra):
-    """A daily (time, y, x) grid, encoded the way the NetCDF sources are."""
-    xr = pytest.importorskip("xarray")
-    pytest.importorskip("zarr")
-    import numpy as np
-
-    time = np.datetime64(first, "ns") + np.arange(days) * np.timedelta64(1, "D")
-    ds = xr.Dataset(
-        {name: (("time", "y", "x"), np.full((days, 2, 3), value, dtype="float32"))},
-        coords={"time": time, "y": [0, 1], "x": [0, 1, 2], **extra},
-    )
-    ds["time"].encoding.update({"units": unit, "dtype": "int64"})
-    return ds
-
-
-@pytest.fixture
-def december(tmp_path):
-    """A store holding December 2025, and what it must still hold after a refused append."""
-    xr = pytest.importorskip("xarray")
-    store = tmp_path / "rain.zarr"
-    grids.write_zarr(_daily("2025-12-01", 31, value=1.0), store)
-
-    def intact():
-        with xr.open_zarr(store) as ds:
-            return ds.sizes["time"] == 31 and str(ds.time.values[0])[:10] == "2025-12-01" and bool((ds.rain == 1).all())
-
-    assert intact()
-    return store, intact
-
-
-@pytest.mark.parametrize("mode", ["a", "a-"])
-@pytest.mark.parametrize("days", [31, 28], ids=["same-length", "other-length"])
-def test_appending_later_timesteps_keeps_the_earlier_ones(december, mode, days):
-    """January, as long as December, replaced it without a word; February raised."""
-    import numpy as np
-    import xarray as xr
-
-    store, _ = december
-
-    grids.write_zarr(_daily("2026-01-01", days, value=2.0), store, mode=mode)
-
-    with xr.open_zarr(store) as ds:
-        expected = np.datetime64("2025-12-01") + np.arange(31 + days) * np.timedelta64(1, "D")
-        assert (ds.time.values == expected).all()
-        assert (ds.rain.values[:31] == 1.0).all()
-        assert (ds.rain.values[31:] == 2.0).all()
+# --- Appending through the public call ---
 
 
 @requires("h5netcdf")
@@ -2126,8 +1991,8 @@ def test_to_zarr_appends_a_later_netcdf_file(fetcher, tmp_path):
 
     base = tmp_path / "bronze" / "surface_derived_grid"
     base.mkdir(parents=True)
-    _daily("2025-12-01", 31, value=1.0).to_netcdf(base / "rain_202512.nc", engine="h5netcdf")
-    _daily("2026-01-01", 31, value=2.0).to_netcdf(base / "rain_202601.nc", engine="h5netcdf")
+    daily_grid("2025-12-01", 31, value=1.0).to_netcdf(base / "rain_202512.nc", engine="h5netcdf")
+    daily_grid("2026-01-01", 31, value=2.0).to_netcdf(base / "rain_202601.nc", engine="h5netcdf")
     fetcher.any_items = _items_for("rain_202512.nc", "rain_202601.nc")
     store = tmp_path / "rain.zarr"
 
@@ -2137,186 +2002,6 @@ def test_to_zarr_appends_a_later_netcdf_file(fetcher, tmp_path):
     with xr.open_zarr(store) as ds:
         assert ds.sizes["time"] == 62
         assert ds.rain.values[[0, -1], 0, 0].tolist() == [1.0, 2.0]
-
-
-@pytest.mark.parametrize(
-    ("first", "days", "complaint"),
-    [
-        ("2025-12-01", 31, "31 are already in it"),
-        ("2025-12-20", 31, "12 are already in it"),
-        ("2025-11-01", 30, "0 are already in it"),
-    ],
-    ids=["same", "overlapping", "older"],
-)
-def test_an_append_that_is_not_later_is_refused_and_changes_nothing(december, first, days, complaint):
-    store, intact = december
-
-    with pytest.raises(ValueError, match=complaint):
-        grids.write_zarr(_daily(first, days, value=2.0), store, mode="a")
-
-    assert intact()
-
-
-def test_an_append_that_would_change_the_grid_is_refused(december):
-    """The coordinates belong to every timestep, so new ones would move the old data."""
-    store, intact = december
-
-    with pytest.raises(ValueError, match=r"would overwrite \['x'\]"):
-        grids.write_zarr(_daily("2026-01-01", 31, value=2.0).assign_coords(x=[5, 6, 7]), store, mode="a")
-
-    assert intact()
-
-
-def test_an_append_missing_a_variable_is_refused(december):
-    """``rain`` would end in January and ``temp`` begin in December, on one time axis."""
-    store, intact = december
-
-    with pytest.raises(ValueError, match="different lengths"):
-        grids.write_zarr(_daily("2026-01-01", 31, value=2.0, name="temp"), store, mode="a")
-
-    assert intact()
-
-
-def test_append_adds_a_variable_on_the_same_axes(december):
-    import xarray as xr
-
-    store, intact = december
-
-    grids.write_zarr(_daily("2025-12-01", 31, value=9.0, name="temp"), store, mode="a")
-
-    assert intact()
-    with xr.open_zarr(store) as ds:
-        assert (ds.temp == 9).all()
-
-
-@pytest.mark.parametrize(
-    ("dims", "shape"),
-    [(("y", "x"), (2, 4)), (("time",), (30,)), (("time", "y", "x"), (31, 3, 3))],
-    ids=["static", "time", "field"],
-)
-@pytest.mark.parametrize("labelled", [True, False], ids=["coordinates", "bare"])
-def test_a_variable_of_another_size_is_refused(tmp_path, labelled, dims, shape):
-    """Without coordinates there was nothing to compare, and the store never opened again."""
-    xr = pytest.importorskip("xarray")
-    pytest.importorskip("zarr")
-    import numpy as np
-
-    store = tmp_path / "rain.zarr"
-    held = _daily("2025-12-01", 31, value=1.0)
-    grids.write_zarr(held if labelled else held.drop_vars(["time", "y", "x"]), store)
-
-    with pytest.raises(ValueError, match=r"another grid|different lengths"):
-        grids.write_zarr(xr.Dataset({"temp": (dims, np.ones(shape))}), store, mode="a")
-
-    with xr.open_zarr(store) as ds:
-        assert set(ds.data_vars) == {"rain"}
-        assert (ds.rain == 1).all()
-
-
-def _measured_in(ds, unit, name="rain"):
-    ds[name].attrs = {} if unit is None else {"units": unit}
-    return ds
-
-
-@pytest.mark.parametrize("unit", ["cm", None], ids=["other", "unstated"])
-@pytest.mark.parametrize(("mode", "first"), [("a", "2026-01-01"), ("r+", "2025-12-01")])
-def test_values_in_another_unit_are_refused(tmp_path, mode, first, unit):
-    """The store kept its own unit, so 2 cm read back as 2 mm."""
-    xr = pytest.importorskip("xarray")
-    store = tmp_path / "rain.zarr"
-    grids.write_zarr(_measured_in(_daily("2025-12-01", 31, value=1.0), "mm"), store)
-
-    with pytest.raises(ValueError, match="holds 'rain' in 'mm'"):
-        grids.write_zarr(_measured_in(_daily(first, 31, value=2.0), unit), store, mode=mode)
-
-    with xr.open_zarr(store) as ds:
-        assert ds.sizes["time"] == 31
-        assert (ds.rain == 1).all()
-
-
-@pytest.mark.parametrize(
-    ("held", "added"),
-    [("mm", "mm"), (1.0, "1"), (None, "mm")],
-    ids=["same", "dimensionless-respelled", "store-states-none"],
-)
-def test_units_that_do_not_contradict_the_store_are_appended(tmp_path, held, added):
-    """MeteoSwiss's satellite series changed how they write "no dimension" along the way."""
-    xr = pytest.importorskip("xarray")
-    store = tmp_path / "rain.zarr"
-    grids.write_zarr(_measured_in(_daily("2025-12-01", 31, value=1.0), held), store)
-
-    grids.write_zarr(_measured_in(_daily("2026-01-01", 31, value=2.0), added), store, mode="a")
-
-    with xr.open_zarr(store) as ds:
-        assert ds.sizes["time"] == 62
-
-
-@pytest.mark.parametrize("mode", ["a", "r+"])
-def test_times_the_stores_unit_cannot_hold_are_refused(december, mode):
-    """xarray wrote 06:00 as "6" beside "days since", so it read back as six days later."""
-    store, intact = december
-    first = "2026-01-01T06:00" if mode == "a" else "2025-12-01T06:00"
-
-    with pytest.raises(ValueError, match="cannot hold the times"):
-        grids.write_zarr(_daily(first, 31, value=2.0), store, mode=mode)
-
-    assert intact()
-
-
-def test_r_plus_still_overwrites_values_in_place(december):
-    """That is what the mode is for."""
-    import xarray as xr
-
-    store, _ = december
-
-    grids.write_zarr(_daily("2025-12-01", 31, value=5.0), store, mode="r+")
-
-    with xr.open_zarr(store) as ds:
-        assert ds.sizes["time"] == 31
-        assert (ds.rain == 5).all()
-
-
-def _monthly(origin, *, name="rain", value=1.0):
-    """One month of a MeteoSwiss monthly grid, whose time is 0 "months since" that month."""
-    xr = pytest.importorskip("xarray")
-    pytest.importorskip("zarr")
-    import numpy as np
-
-    return xr.Dataset(
-        {name: (("time", "x"), np.full((1, 3), value))},
-        coords={"time": ("time", np.array([0.0]), {"units": f"months since {origin}"}), "x": [0, 1, 2]},
-    )
-
-
-@requires("xarray", "zarr")
-@pytest.mark.parametrize("mode", ["a", "r+"])
-@pytest.mark.parametrize("name", ["rain", "temp"], ids=["same", "other"])
-def test_months_counted_from_different_origins_do_not_share_an_axis(tmp_path, name, mode):
-    """Both read 0, so October passed for September: over it, or beside it as another variable."""
-    import xarray as xr
-
-    store = tmp_path / "monthly.zarr"
-    grids.write_zarr(_monthly("2026-09-01"), store)
-
-    with pytest.raises(ValueError, match=r"holds 'time' in 'months since 2026-09-01'.*'months since 2026-10-01'"):
-        grids.write_zarr(_monthly("2026-10-01", name=name, value=2.0), store, mode=mode)
-
-    with xr.open_zarr(store) as ds:
-        assert set(ds.data_vars) == {"rain"}
-        assert (ds.rain == 1).all()
-
-
-@requires("xarray", "zarr")
-def test_a_month_can_be_corrected_in_place(tmp_path):
-    import xarray as xr
-
-    store = tmp_path / "monthly.zarr"
-    grids.write_zarr(_monthly("2026-09-01"), store)
-
-    grids.write_zarr(_monthly("2026-09-01", value=2.0), store, mode="r+")
-
-    with xr.open_zarr(store) as ds:
-        assert (ds.rain == 2).all()
 
 
 @requires("xarray", "h5py", "pyproj", "zarr")
@@ -2369,13 +2054,11 @@ def _stamped(tmp_path, stamp, value):
     return path
 
 
-@pytest.mark.parametrize("block", [2, 16])
 @requires("xarray", "h5py", "pyproj", "zarr")
-def test_a_timestep_older_than_the_cube_is_put_in_its_place(tmp_path, monkeypatch, block):
+def test_a_timestep_older_than_the_cube_is_put_in_its_place(tmp_path):
     """Left at the end, it made selecting a time range raise a KeyError."""
     import xarray as xr
 
-    monkeypatch.setattr(grids, "_REORDER_BLOCK", block)
     late = [_stamped(tmp_path, stamp, 1.0) for stamp in ("000000", "000500")]
     early = [_stamped(tmp_path, stamp, 2.0) for stamp in ("001000", "001500", "002000")]
     store = tmp_path / "cube.zarr"
@@ -2388,27 +2071,8 @@ def test_a_timestep_older_than_the_cube_is_put_in_its_place(tmp_path, monkeypatc
         assert cube["acrr"].values[:, 0, 0].tolist() == [1.0, 1.0, 2.0, 2.0, 2.0]
         assert cube.sel(time=slice("2026-05-10T00:03", "2026-05-10T00:12")).sizes["time"] == 2
     # Each timestep's source moved with it, so nothing is decoded or written again.
-    with patch.object(grids, "_write_zarr", side_effect=AssertionError("rewrote an unchanged cube")):
+    with patch.object(xr.Dataset, "to_zarr", side_effect=AssertionError("rewrote an unchanged cube")):
         grids.cube_radar([*late, *early], store, mode="a")
-
-
-@requires("xarray", "h5py", "pyproj", "zarr")
-def test_a_cube_an_earlier_version_left_out_of_order_is_repaired(tmp_path, monkeypatch):
-    import xarray as xr
-
-    first, second = (_stamped(tmp_path, stamp, 1.0) for stamp in ("000000", "000500"))
-    store = tmp_path / "cube.zarr"
-    grids.cube_radar([second], store, mode="w")
-    with monkeypatch.context() as before:
-        before.setattr(grids, "_restore_time_order", lambda *_: None)
-        grids.cube_radar([first], store, mode="a")
-    with xr.open_zarr(store) as cube:
-        assert not cube.indexes["time"].is_monotonic_increasing
-
-    grids.cube_radar([first, second], store, mode="a")
-
-    with xr.open_zarr(store) as cube:
-        assert cube.indexes["time"].is_monotonic_increasing
 
 
 def _older_cube(tmp_path):
@@ -2434,7 +2098,7 @@ def test_an_older_cube_learns_its_product_from_a_file_it_already_holds(tmp_path)
 
     grids.cube_radar([held], store, mode="a")
 
-    assert grids._CubeHistory.read(store).series == "aqc"
+    assert _recorded(store)["foehn_series"] == "aqc"
     with pytest.raises(ValueError, match="mix aqc, rzc"):
         grids.cube_radar([composite("rzc261300600vl.801.h5", 6)], store, mode="a")
 
@@ -2445,10 +2109,10 @@ def test_a_refused_file_does_not_name_the_cubes_product(tmp_path):
 
     with pytest.raises(ValueError, match="holds 'rate' in 'mm'"):
         grids.cube_radar([composite("rzc261300600vl.801.h5", 6, unit="cm")], store, mode="a")
-    assert grids._CubeHistory.read(store).series is None
+    assert _recorded(store).get("foehn_series") is None
 
     grids.cube_radar([held, composite("aqc261300700vl.801.h5", 7)], store, mode="a")
-    assert grids._CubeHistory.read(store).series == "aqc"
+    assert _recorded(store)["foehn_series"] == "aqc"
 
 
 def _on_a_grid(tmp_path, hour, value=1.0, shape=(2, 3), **where):
@@ -2489,6 +2153,7 @@ def test_a_cube_refuses_a_file_on_another_grid(tmp_path, write, other):
 @requires("xarray", "h5py", "pyproj", "zarr")
 def test_a_cube_from_before_corners_were_snapped_is_still_extended(tmp_path, hour):
     """foehn 0.5.0 left them 0.2 m and 3 m off the lattice."""
+    import xarray as xr
     import zarr
 
     store = tmp_path / "cube.zarr"
@@ -2500,28 +2165,9 @@ def test_a_cube_from_before_corners_were_snapped_is_still_extended(tmp_path, hou
     grids.cube_radar([_on_a_grid(tmp_path, hour, 9.0)], store, mode="a")
 
     assert _cube_values(store) == ([9.0] if hour == 5 else [1.0, 9.0])
-
-
-@requires("xarray", "zarr")
-def test_overwriting_one_field_does_not_move_another(tmp_path):
-    """Written in place on another grid, the field took the shared axis along, and the other with it."""
-    import xarray as xr
-
-    def on(x, **fields):
-        return xr.Dataset({name: ("x", values) for name, values in fields.items()}, {"x": x})
-
-    store = tmp_path / "x.zarr"
-    grids.write_zarr(on([1.0, 2.0], rain=[1.0, 2.0], snow=[3.0, 4.0]), store)
-
-    with pytest.raises(ValueError, match=r"\['x'\] of the data .* would move \['snow'\]"):
-        grids.write_zarr(on([100.0, 200.0], rain=[8.0, 9.0]), store, "r+")
-    grids.write_zarr(on([1.0, 2.0], rain=[8.0, 9.0]), store, "r+")
-    with xr.open_zarr(store) as ds:
-        assert ds.identical(on([1.0, 2.0], rain=[8.0, 9.0], snow=[3.0, 4.0]))
-
-    grids.write_zarr(on([100.0, 200.0], rain=[5.0, 6.0], snow=[7.0, 8.0]), store, "r+")
-    with xr.open_zarr(store) as ds:
-        assert ds.identical(on([100.0, 200.0], rain=[5.0, 6.0], snow=[7.0, 8.0]))
+    # Where its earlier timesteps were put, whichever file came last.
+    with xr.open_zarr(store) as cube:
+        assert (cube.x.values[0], cube.y.values[0]) == (2255500.2, 1479503.0)
 
 
 @requires("xarray", "h5py", "pyproj", "zarr")
@@ -2560,7 +2206,7 @@ def test_a_backfill_keeps_what_else_the_store_holds(tmp_path):
         assert stats["mean"].values.tolist() == [7.0, 8.0]
     # Through the root as well, which lists its members.
     assert zarr.open_group(str(store), mode="r")["stats/daily/mean"][:].tolist() == [7.0, 8.0]
-    assert len(grids._CubeHistory.read(store).sources) == 2
+    assert len(_recorded(store)["foehn_sources"]) == 2
 
 
 @pytest.mark.parametrize("zarr_format", [2, 3])
@@ -2588,7 +2234,7 @@ def test_a_backfill_keeps_the_format_of_the_store(tmp_path, zarr_format):
 
     assert _cube_values(store) == [2.0, 5.0, 6.0]
     assert stored() == before
-    assert len(grids._CubeHistory.read(store).sources) == 3
+    assert len(_recorded(store)["foehn_sources"]) == 3
     with xr.open_zarr(store, group="stats") as stats:
         assert stats["mean"].values.tolist() == [7.0, 8.0]
 
@@ -2675,29 +2321,6 @@ def test_metadata_zarr_cannot_read_does_not_make_a_store(tmp_path, name, content
     assert (target / "thesis.txt").read_text() == "years of work"
 
 
-@requires("zarr")
-def test_a_store_with_a_damaged_summary_of_its_members_can_still_be_replaced(tmp_path):
-    content = {"zarr_format": 3, "node_type": "group", "consolidated_metadata": 5}
-    (tmp_path / "zarr.json").write_text(json.dumps(content))
-
-    assert grids._is_zarr_store(tmp_path)
-
-
-@requires("zarr")
-@pytest.mark.parametrize("zarr_format", [2, 3])
-@pytest.mark.parametrize("root", ["group", "array"])
-def test_a_real_store_of_either_format_is_recognised(tmp_path, zarr_format, root):
-    import zarr
-
-    store = tmp_path / "x.zarr"
-    if root == "group":
-        zarr.open_group(str(store), mode="w", zarr_format=zarr_format)
-    else:
-        zarr.create_array(str(store), shape=(2,), dtype="f4", zarr_format=zarr_format)
-
-    assert grids._is_zarr_store(store)
-
-
 @pytest.mark.parametrize("mode", ["w", "a"])
 @pytest.mark.parametrize("stack", [False, True])
 @pytest.mark.parametrize("inside", [".", "bronze", "bronze/radar_precip"])
@@ -2722,17 +2345,19 @@ def test_a_store_never_takes_the_place_of_its_own_downloads(tmp_path, inside, st
 @pytest.mark.parametrize("stack", [False, True])
 @requires("xarray", "h5py", "pyproj", "zarr")
 def test_files_that_arrive_while_a_store_is_built_are_kept(fetcher, tmp_path, stack):
+    import xarray as xr
+
     write_odim_composite(tmp_path / "bronze" / "radar_precip" / "cpc26130000000.h5")
     fetcher.any_items = _items_for("cpc26130000000.h5")
     target = tmp_path / "out"
-    write = grids._write_zarr
+    write = xr.Dataset.to_zarr
 
     def filling(*args, **kwargs):
         write(*args, **kwargs)
         target.mkdir()
         (target / "thesis.txt").write_text("years of work")
 
-    with patch.object(grids, "_write_zarr", filling), pytest.raises(ValueError, match="not a Zarr store"):
+    with patch.object(xr.Dataset, "to_zarr", filling), pytest.raises(ValueError, match="not a Zarr store"):
         to_zarr("radar_precip", data_dir=tmp_path, match="cpc26130", store=target, stack=stack)
 
     assert (target / "thesis.txt").read_text() == "years of work"
@@ -2757,7 +2382,7 @@ def test_an_empty_directory_or_a_store_is_still_replaced(fetcher, tmp_path, exis
     fetcher.any_items = _items_for("cpc26130000000.h5")
     target = tmp_path / "cube.zarr"
     if existing == "store":
-        grids.write_zarr(_daily("2025-12-01", 2, value=1.0), target)
+        zarrstore.write(daily_grid("2025-12-01", 2, value=1.0), target)
     else:
         target.mkdir()
 
@@ -2824,7 +2449,7 @@ def test_a_better_quality_code_counts_even_when_the_values_are_the_same(tmp_path
     for source in (best, poorer, first):
         grids.cube_radar([source], store, mode="a", variables=variables)
 
-    assert list(grids._CubeHistory.read(store).qualities.values()) == [9]
+    assert list(_recorded(store)["foehn_qualities"].values()) == [9]
     with xr.open_zarr(store) as cube:
         assert cube["acrr"].values.ravel().tolist() == [42.0] * 6
 
@@ -2885,18 +2510,20 @@ def test_a_cube_written_before_its_history_was_recorded_is_still_extended(tmp_pa
 
     with xr.open_zarr(store) as cube:
         assert cube["acrr"].values[:, 0, 0].tolist() == [1.0, 2.0]
-    assert grids._CubeHistory.read(store).series == "cpc_00060"
+    assert _recorded(store)["foehn_series"] == "cpc_00060"
 
 
 @requires("xarray", "h5py", "pyproj", "zarr")
 def test_a_call_reads_the_time_axis_once_however_many_timesteps_it_revises(tmp_path):
+    import xarray as xr
+
     names = [f"cpc26130000{minute}0_00060.001.h5" for minute in range(4)]
     stamps = [f"000{minute}00" for minute in range(4)]
     store = tmp_path / "cube.zarr"
     grids.cube_radar([_composite(tmp_path, *each, 1.0) for each in zip(names, stamps, strict=True)], store)
     revised = [_composite(tmp_path, *each, 2.0) for each in zip(names, stamps, strict=True)]
 
-    with patch.object(grids, "_opened_store", wraps=grids._opened_store) as opened:
+    with patch.object(xr, "open_zarr", wraps=xr.open_zarr) as opened:
         grids.cube_radar(revised, store, mode="a")
 
     assert opened.call_count == 1
