@@ -23,7 +23,6 @@ from foehn.assets import Asset, assets_of, other_extensions
 from foehn.collections import COLLECTIONS
 from foehn.fetch import Fetcher, FetchError, worker_pool
 from foehn.refresh import refresh_to_read
-from foehn.transfer import upstream_revision
 from foehn.workspace import Workspace
 
 logger = logging.getLogger(__name__)
@@ -216,7 +215,7 @@ def _grid_assets(
     # copy from before it would pass for current.
     newest: dict[str, tuple[datetime, Asset]] = {}
     for asset in assets_of(items, suffixes=suffixes, contains=match):
-        revision = upstream_revision(asset) or datetime.min.replace(tzinfo=UTC)
+        revision = asset.updated_at or datetime.min.replace(tzinfo=UTC)
         if asset.href not in newest or revision > newest[asset.href][0]:
             newest[asset.href] = (revision, asset)
     matched = [asset for _, asset in newest.values()]

@@ -5,6 +5,8 @@ of them in both, which is why the two could disagree about which forecast run
 you got. They belong to one module now, and so do their tests.
 """
 
+from datetime import UTC, datetime
+
 import pytest
 
 from foehn.assets import (
@@ -93,6 +95,23 @@ def test_item_updated_is_the_fallback():
     (asset,) = assets_of([_item("f", "f.grib2", updated="2026-01-01T00:00:00Z")])
 
     assert asset.updated == "2026-01-01T00:00:00Z"
+
+
+@pytest.mark.parametrize(
+    ("stated", "moment"),
+    [
+        ("2026-10-25T11:00:00+01:00", datetime(2026, 10, 25, 10, tzinfo=UTC)),
+        ("2026-10-25T10:00:00", datetime(2026, 10, 25, 10, tzinfo=UTC)),
+        ("not-a-date", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_a_file_and_its_item_state_when_they_changed_by_one_rule(stated, moment):
+    (asset,) = assets_of([_item("f", "f.grib2", updated=stated)])
+
+    assert asset.updated_at == moment
+    assert asset.item_updated_at == moment
 
 
 # --- narrowing by name ---------------------------------------------------

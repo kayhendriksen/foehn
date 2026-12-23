@@ -114,32 +114,10 @@ SkipRule = Callable[[Asset, Path], bool]
 """``(asset, destination) -> skip it?``. Runs on the main thread, before anything is queued."""
 
 
-def exists(_asset: Asset, filepath: Path) -> bool:
-    """A :data:`SkipRule` for static assets: fetch each one once.
-
-    Lives here rather than with either caller: the download paths and the
-    gridded read path share the rule.
-    """
-    return filepath.exists()
-
-
 # How far a file's mtime may sit below the ``updated`` it was dated with and
 # still count as that revision. A filesystem that keeps whole (or even) seconds
 # rounds the date down, and without slack it would read as stale on every run.
 _MTIME_SLACK = timedelta(seconds=2)
-
-
-def upstream_revision(asset: Asset) -> datetime | None:
-    """When MeteoSwiss last restated *asset*, or None if the listing does not say."""
-    if not asset.updated:
-        return None
-    try:
-        moment = datetime.fromisoformat(asset.updated)
-    except ValueError:
-        return None
-    # STAC timestamps are UTC. One written without its offset raised a
-    # TypeError comparing naive with aware, which ended the whole download.
-    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
 
 
 def already_current(asset: Asset, filepath: Path) -> bool:
@@ -147,7 +125,7 @@ def already_current(asset: Asset, filepath: Path) -> bool:
 
     Handles MeteoSwiss's in-place overwrites — e.g. CombiPrecip reanalysis
     (CPCH) replaces the original CPC hourly file with the same filename
-    ~8 days later. A plain :func:`exists` check would leave the stale version
+    ~8 days later. Asking only whether the file exists would leave the stale version
     on disk; comparing the STAC "updated" timestamp against local mtime
     picks up those server-side updates. :func:`stream_to_disk` dates each file
     by the revision it holds, so the mtime answers "which revision", not "when
@@ -155,7 +133,7 @@ def already_current(asset: Asset, filepath: Path) -> bool:
     """
     if not filepath.exists():
         return False
-    remote_dt = upstream_revision(asset)
+    remote_dt = asset.updated_at
     if remote_dt is None:
         return True
     try:
@@ -175,7 +153,7 @@ def _date_by_revision(path: Path, asset: Asset) -> None:
     Best effort: where the filesystem refuses, the file keeps its completion
     time.
     """
-    revision = upstream_revision(asset)
+    revision = asset.updated_at
     if revision is None:
         return
     with contextlib.suppress(OSError):
@@ -336,12 +314,12 @@ def materialize_archive(
     out_dir: Path,
     *,
     fetcher: Fetcher,
-    force: bool = False,
     timeout: int = 120,
 ) -> DownloadResult:
-    """Fetch and extract one Archive Asset as a staged, complete Bronze directory."""
-    if not force and materialization_current(asset, out_dir):
-        return DownloadResult(total_assets=1, skipped=1)
+    """Fetch and extract one Archive Asset as a staged, complete Bronze directory.
+
+    Whatever is there already: whether it has to be is ``refresh_archive``'s to decide.
+    """
     refuse_a_shared_directory(asset, out_dir)
 
     def write(fetcher: Fetcher, asset: Asset, path: Path, _etag: str | None) -> WriteResult:
@@ -557,7 +535,6 @@ __all__ = [
     "Writer",
     "already_current",
     "csv_to_disk",
-    "exists",
     "fetch_all",
     "materialization_current",
     "materialize_archive",

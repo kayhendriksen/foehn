@@ -320,7 +320,12 @@ def test_csv_download_since_filter(tmp_path):
         ("2026-10-25T10:30:00Z", True),
         ("2026-10-25T09:59:59.5Z", False),
         ("2026-10-25T10:00:00.250+00:00", True),
+        # Without an offset it is UTC, as it is when a grid file's date is compared.
+        ("2026-10-25T10:30:00", True),
+        ("2026-10-25T09:30:00", False),
         ("", True),  # unreadable: a redundant fetch beats a silent skip
+        ("not-a-date", True),
+        (None, True),
     ],
 )
 def test_since_compares_instants_not_strings(tmp_path, updated, fetched):
