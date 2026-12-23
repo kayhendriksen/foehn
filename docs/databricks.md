@@ -98,9 +98,14 @@ writes them. Where a name holds a character Delta
 refuses — the climate normals' `Altitude [m asl]`, for one — the table is written
 with Delta column mapping (`delta.columnMapping.mode = name`) so the name is kept;
 such a table needs a Delta reader that supports column mapping, which Databricks
-does. Overwrite passes replace the stored
-schema and chunked append passes merge compatible additions, so a normalized
-schema change can migrate an existing table.
+does. Overwrite passes replace the stored schema, so a normalized schema change can
+migrate an existing table.
+
+Each column has one type in the whole table: the one MeteoSwiss declares, or a
+floating-point one if any file holds decimals. Decimals in a column declared Integer
+only show up while the files are read, and the table is then started again with the
+wider type. The log names the column. For a large historical table that repeats the
+chunks already done, once per such column.
 
 The `climate_normals` Delta table combines only the English TXT variants from
 the archive, so translations do not duplicate measurements. It retains the

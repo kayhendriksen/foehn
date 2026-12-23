@@ -1,9 +1,9 @@
 """Ingest MeteoSwiss CSVs directly into Delta tables via Polars + Spark.
 
-Reads bronze CSV files from a Unity Catalog Volume, lazily scans them with
-Polars (scan_csv → LazyFrame), concatenates per group, and collects with
-engine="streaming" to keep peak memory low — even for collections that
-exceed RAM (e.g. SMN historical ~20 GB of 10-minute data).
+Reads bronze CSV files from a Unity Catalog Volume. foehn.tablegroups turns each
+group into one lazy table, which is collected with engine="streaming" to keep peak
+memory low — even for collections that exceed RAM (e.g. SMN historical ~20 GB of
+10-minute data).
 
 The resulting DataFrame is converted to a Spark DataFrame via Arrow
 (zero-copy) and written to a Delta table.  The historical time slice is
@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import logging
 import os
 import re
 import uuid
@@ -41,17 +42,11 @@ import polars as pl
 import polars.selectors as cs
 
 from foehn import registry
-from foehn.bronze import group_csv_files, hold, is_present
+from foehn.bronze import hold, is_present
 from foehn.collections import GRANULARITY_LABELS, RADAR_SUFFIXES, ROLLING_TIME_SLICES, DatasetKind, kind
-from foehn.meteocsv import (
-    combine_frames,
-    load_metadata_types,
-    read_dataset_csv,
-    read_metadata_csv,
-    read_normals_txt,
-    scan_dataset_csv,
-)
+from foehn.meteocsv import read_metadata_csv, read_normals_txt
 from foehn.retention import retired_groups
+from foehn.tablegroups import TableGroup, table_groups
 from foehn.workspace import Workspace
 
 if TYPE_CHECKING:
@@ -97,31 +92,6 @@ def _validate_identifier(value: str, label: str) -> str:
     if not _IDENTIFIER_RE.match(value):
         raise ValueError(f"Invalid {label} {value!r} — only alphanumerics, underscores, and hyphens are allowed")
     return f"`{value}`"
-
-
-def _table_suffix(group_key: tuple[str, ...]) -> str:
-    if group_key:
-        return f"_{'_'.join(group_key)}"
-    return ""
-
-
-def _scan_and_collect(dataset: str, files: list[Path], metadata_types: dict[str, type[pl.DataType]]) -> pl.DataFrame:
-    """Normalize a Dataset's CSV files and collect with the streaming engine.
-
-    Files are combined the way the Parquet converter combines them: stacked, or
-    for forecast_local joined into one row per point and time.
-
-    Falls back to eager parse_csv_bytes (with retry logic) if streaming
-    collect fails — e.g. when a column has mixed types that only the
-    fallback's per-column Float64 override can handle.
-    """
-    names = [path.name for path in files]
-    lazy_frames = [scan_dataset_csv(path, dataset, metadata_types=metadata_types) for path in files]
-    try:
-        return combine_frames(lazy_frames, dataset, names).collect(engine="streaming")
-    except (pl.exceptions.ComputeError, pl.exceptions.SchemaError):
-        frames = [read_dataset_csv(path, dataset, metadata_types=metadata_types) for path in files]
-        return combine_frames(frames, dataset, names)
 
 
 # What a Delta column name may not contain unless the table maps its columns by name.
@@ -177,6 +147,42 @@ def _publish_staged(spark: SparkSession, staging: str, table: str) -> None:
         writer = writer.option("delta.columnMapping.mode", "name")
     writer.saveAsTable(table)
     spark.sql(f"DROP TABLE IF EXISTS {staging}")
+
+
+def _write_group(spark: SparkSession, group: TableGroup, table: str, *, chunk_size: int | None) -> None:
+    """Replace *table* with *group*'s, built in a staging table when it takes several chunks.
+
+    Overwriting the published table with the first chunk and appending the rest left
+    only the chunks done so far behind whenever a later one failed, with the previous
+    complete table already gone.
+    """
+    if chunk_size is None or len(group.files) <= chunk_size:
+
+        def replace(parts: Iterable[pl.LazyFrame]) -> None:
+            (whole,) = parts
+            _write_to_delta(spark, whole.collect(engine="streaming"), table)
+
+        group.write(replace)
+        return
+
+    staging = _staging_table(table)
+    total = (len(group.files) + chunk_size - 1) // chunk_size
+
+    def stage(parts: Iterable[pl.LazyFrame]) -> None:
+        # The first chunk overwrites, which also clears an attempt that had to start again.
+        for number, part in enumerate(parts, 1):
+            _write_to_delta(
+                spark, part.collect(engine="streaming"), staging, mode="overwrite" if number == 1 else "append"
+            )
+            print(f"  ... {group.name:25s}   chunk {number}/{total} (staged)", flush=True)
+
+    try:
+        group.write(stage, files_per_part=chunk_size)
+        _publish_staged(spark, staging, table)
+    except Exception:
+        with contextlib.suppress(Exception):
+            spark.sql(f"DROP TABLE IF EXISTS {staging}")
+        raise
 
 
 def _apply_column_comments(spark: SparkSession, table: str, csv_dir: Path) -> None:
@@ -268,7 +274,7 @@ def _retire_delta(spark: SparkSession, key: str, csv_dir: Path, catalog: str, sc
             row.tableName for row in spark.sql(f"SHOW TABLES IN {catalog}.{schema}").collect() if not row.isTemporary
         }
         for group in sorted(retired):
-            name = f"{key}{_table_suffix(group)}"
+            name = "_".join((key, *group))
             if name in names:
                 # catalog/schema are validated identifiers; key and group come from the registry vocabularies.
                 spark.sql(f"DELETE FROM {catalog}.{schema}.`{name}`")  # noqa: S608  # nosec B608
@@ -298,8 +304,7 @@ def _ingest_collection(
 
     Returns how many tables were written, skipped, and failed.
     """
-    metadata_types = load_metadata_types(csv_dir)
-    groups = group_csv_files(csv_dir, key)
+    groups = table_groups(csv_dir, key)
 
     tally = _ingest_metadata(spark, key, csv_dir, catalog, schema)
     tally += _retire_delta(spark, key, csv_dir, catalog, schema)
@@ -308,54 +313,26 @@ def _ingest_collection(
         print(f"  --  {key:25s}   skipped (no CSVs)", flush=True)
         return tally + Tally(skipped=1)
 
-    for group_key, files in sorted(groups.items()):
-        tbl_name = f"{key}{_table_suffix(group_key)}"
-        table = f"{catalog}.{schema}.`{tbl_name}`"
+    for group in groups:
+        table = f"{catalog}.{schema}.`{group.name}`"
 
-        if "historical" in group_key and not historical:
+        if "historical" in group.key and not historical:
             # A backfill leaves these in Bronze, and the daily pass must not
             # rebuild them every day — SMN's alone is ~20 GB of 10-minute
             # values, read in one piece because only --historical chunks it.
-            print(f"  --  {tbl_name:25s}   skipped (historical; ingested by --historical)", flush=True)
+            print(f"  --  {group.name:25s}   skipped (historical; ingested by --historical)", flush=True)
             tally.skipped += 1
             continue
 
         try:
-            if chunked and key in LARGE_COLLECTIONS and len(files) > chunk_size:
-                # Large historical: chunk station files to keep Arrow transfer manageable.
-                # Polars streaming handles CSV parsing; chunking bounds the Spark write.
-                # The chunks go to a staging table: overwriting the published table
-                # with the first chunk and appending the rest left only the chunks
-                # done so far behind whenever a later one failed, with the previous
-                # complete table already gone.
-                staging = _staging_table(table)
-                total_chunks = (len(files) + chunk_size - 1) // chunk_size
-                try:
-                    for i in range(0, len(files), chunk_size):
-                        chunk = files[i : i + chunk_size]
-                        polars_df = _scan_and_collect(key, chunk, metadata_types)
-                        mode = "overwrite" if i == 0 else "append"
-                        _write_to_delta(spark, polars_df, staging, mode=mode)
-                        chunk_num = i // chunk_size + 1
-                        print(
-                            f"  ... {tbl_name:25s}   chunk {chunk_num}/{total_chunks} ({len(chunk)} files, staged)",
-                            flush=True,
-                        )
-                    _publish_staged(spark, staging, table)
-                except Exception:
-                    with contextlib.suppress(Exception):
-                        spark.sql(f"DROP TABLE IF EXISTS {staging}")
-                    raise
-            else:
-                polars_df = _scan_and_collect(key, files, metadata_types)
-                _write_to_delta(spark, polars_df, table)
-
-            print(f"  OK  {tbl_name:25s} → {table} ({len(files)} files)", flush=True)
+            # Polars streaming handles CSV parsing; chunking bounds the Arrow transfer to Spark.
+            _write_group(spark, group, table, chunk_size=chunk_size if chunked and key in LARGE_COLLECTIONS else None)
+            print(f"  OK  {group.name:25s} → {table} ({len(group.files)} files)", flush=True)
             tally.written += 1
             _apply_column_comments(spark, table, csv_dir)
 
         except Exception as e:  # noqa: BLE001 - any failure fails this table and is reported, never the run
-            _report_failure(tbl_name, e)
+            _report_failure(group.name, e)
             tally.failed += 1
 
     return tally
@@ -524,6 +501,10 @@ def main() -> None:
     cat = _validate_identifier(args.catalog, "catalog")
     sch = _validate_identifier(args.schema, "schema")
     vol = _validate_identifier(args.volume, "volume")
+
+    # foehn says through its log when a table has to be started again.
+    logging.basicConfig(format="%(message)s")
+    logging.getLogger("foehn").setLevel(logging.INFO)
 
     # Imported once the arguments are known to be good, so a bad one is
     # refused without pyspark being importable at all.
