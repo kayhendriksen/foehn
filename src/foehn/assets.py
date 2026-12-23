@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from foehn._urls import asset_filename, is_plain_filename
@@ -23,6 +24,20 @@ from foehn.collections import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _stated_instant(updated: str | None) -> datetime | None:
+    """The moment a listing states, or None if it states none that can be read.
+
+    STAC times are UTC, so one written without its offset is taken as that.
+    """
+    if not updated:
+        return None
+    try:
+        moment = datetime.fromisoformat(updated)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
 
 
 @dataclass(frozen=True)
@@ -66,6 +81,16 @@ class Asset:
             forecast_run=forecast_run_from_filename(name),
             item_updated=item_updated,
         )
+
+    @property
+    def updated_at(self) -> datetime | None:
+        """When MeteoSwiss last restated this file, or None if the listing does not say."""
+        return _stated_instant(self.updated)
+
+    @property
+    def item_updated_at(self) -> datetime | None:
+        """When MeteoSwiss last restated the file's item, or None if the listing does not say."""
+        return _stated_instant(self.item_updated)
 
     @property
     def extension(self) -> str:
