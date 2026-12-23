@@ -135,6 +135,23 @@ through an injected fresh-file acquisition Adapter, single/cube selection and Za
 writing. Replacement stores are staged; append stores are updated in place. Where
 the kind has one, it also carries how matched files are stacked into a **Cube**.
 
+### Zarr store
+
+`zarrstore` owns every **Zarr store** on disk: what counts as one, what may join it,
+staging, units and time order. It is written in two ways. `write` takes a whole
+Dataset, and extends a store only with later timesteps. `growing` takes a **Cube** one
+timestep at a time, corrects one the cube already holds, and rewrites the store in time
+order when one came late. A caller sees neither the stage nor the dimension appended
+along, because passing that dimension used to skip every check.
+
+A growing cube carries a record for its caller, in the store's `foehn_*` attributes.
+xarray replaces the attributes on every append, so the record goes along with each one,
+and is saved again when the block ends, also on an error or Ctrl-C. What it means is
+the caller's: for radar, which file and **Revision** each timestep came from.
+
+`check_target` refuses a wrong mode or a folder that is not a store, for a caller to
+ask before a download. Both ways of writing ask again.
+
 ### Filters
 
 The public `load()` keywords are packed into one of these at the seam, so nothing
@@ -305,12 +322,16 @@ Each entry gives the problem, then what resolved it.
   `grids.write_zarr`. So the routing table knew the recipe, three names existed
   in `grids`' interface only so it could sequence them, and `cube_grib2` stated
   half the same recipe a second time inside `grids` on its own way out.
-  Resolved: `grids.write_zarr` takes `rechunk=` and owns every step; `sanitize`
+  Resolved: the writer takes `rechunk=` and owns every step; `sanitize`
   and the dask check are private to it, and the registry picks the method.
 - The registry selected a **Grid reader** but still sequenced its acquisition,
   cube decision and Zarr recipe. Resolved: the registry only routes and injects
   acquisition; the Grid reader owns the orchestration, stages replacement stores
   once and performs O(delta) appends in place.
+- What may join a store was decided twice in `grids`, once for whole Datasets and once
+  for radar cubes, and passing `append_dim=` skipped the first without saying so.
+  Cube builders also had to know that the path they were given might be a stage.
+  Resolved: `zarrstore` owns stores, and `grids` says what it wants written.
 
 ### Workspace, staging and run state
 

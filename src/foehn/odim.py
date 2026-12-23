@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import h5py
-    import numpy as np
     import xarray as xr
 
 
@@ -59,19 +58,6 @@ def _snap(origin: float, step: float) -> float:
     """
     snapped = round(origin / step) * step
     return snapped if abs(snapped - origin) <= _SNAP_TOLERANCE * step else origin
-
-
-def same_axis(ours: np.ndarray, theirs: np.ndarray) -> bool:
-    """Whether two axes of cell centres belong to one grid.
-
-    As closely as :func:`_snap` takes a corner for one on the lattice, not
-    exactly: foehn 0.5.0 left it the few metres off, and its cubes are still
-    extended.
-    """
-    if ours.shape != theirs.shape:
-        return False
-    cell = abs(theirs[1] - theirs[0]) if theirs.size > 1 else 0.0
-    return bool((abs(ours - theirs) <= _SNAP_TOLERANCE * cell).all())
 
 
 def open_composite(xr: ModuleType, path: Path, *, data: bytes | None = None) -> xr.Dataset:
@@ -153,4 +139,4 @@ def open_composite(xr: ModuleType, path: Path, *, data: bytes | None = None) -> 
     return ds
 
 
-__all__ = ["composite_variable", "open_composite", "same_axis"]
+__all__ = ["composite_variable", "open_composite"]

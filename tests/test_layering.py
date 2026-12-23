@@ -246,8 +246,19 @@ def test_upstreams_grid_conventions_have_one_consumer_each():
         assert {m for m, deps in graph.items() if module in deps} == {"grids"}
 
 
+def test_one_module_reads_and_writes_zarr_stores():
+    """What may join a store was decided twice in ``grids``, and one way of writing skipped both."""
+    graph = _graph()
+    assert {module for module, deps in graph.items() if "zarrstore" in deps} == {"grids"}
+    assert graph["zarrstore"] == {"atomicwrite"}
+    # ``to_zarr`` is also the name of foehn's own public function, which the CLI calls.
+    assert "to_zarr" not in _calls("grids")
+    for module in graph.keys() - {"zarrstore"}:
+        assert not _calls(module) & {"open_zarr", "open_group", "consolidate_metadata"}, module
+
+
 def test_the_registry_routes_a_zarr_write_without_knowing_the_recipe():
-    """Which writer is the registry's; what a Dataset needs on the way is ``grids``'.
+    """Which writer is the registry's; what a Dataset needs on the way is ``zarrstore``'s.
 
     ``sanitize_noncf_time_units`` and ``require_dask`` were exported only so the
     routing table could sequence them around the write — and ``cube_grib2``

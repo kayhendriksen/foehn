@@ -217,9 +217,14 @@ a **Reader** or a **Grid reader**, never both.
 _Avoid_: engine, backend (those are xarray's, and one grid reader uses no xarray
 engine at all), format reader
 
+**Zarr store**:
+One Zarr directory foehn writes, holding a **Cube** or a single Dataset. It is
+replaced whole, or extended in place.
+_Avoid_: store (unqualified — the **Run state** keeps an ETag store), output
+
 **Cube**:
 Radar or GRIB2 files stacked along the axes they differ in — time, lead time or
-member — and written as one Zarr store. A radar cube holds one **Radar product**,
+member — and written as one **Zarr store**. A radar cube holds one **Radar product**,
 and can start with one timestep and grow. NetCDF files combine when they are read,
 so they never form a **Cube**.
 _Avoid_: stack (that is the verb: files are stacked into a **Cube**), cubing, data
