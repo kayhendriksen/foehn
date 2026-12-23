@@ -120,9 +120,8 @@ STAC_API_BASE = "https://data.geo.admin.ch/api/stac/v1"
 # granularity to filter on. Derived from the kind rather than listed separately.
 NO_GRANULARITY_KINDS = frozenset({DatasetKind.PREAMBLE_CSV, DatasetKind.ARCHIVE_CSV, DatasetKind.FORECAST_CSV})
 
-# Kinds whose files carry no ``reference_timestamp`` column and derive one from
-# something else in the row. Stated here because both the load path and the
-# convert stage need it and neither can ask the registry — it sits above them.
+# Kinds whose files have no ``reference_timestamp`` column and derive it from the row. Here,
+# since the code that needs it is below the registry.
 DERIVED_TIMESTAMP_KINDS = frozenset({DatasetKind.FORECAST_CSV})
 
 
@@ -144,8 +143,7 @@ def collection_id(dataset: str) -> str:
 def suggest_dataset(name: object) -> str | None:
     """The known **Dataset** closest to a mistyped *name*, or None if nothing is close.
 
-    Shared by every front end, so ``foehn.load("smm")``, ``foehn load smm`` and
-    the MCP tools all answer a typo with the same suggestion.
+    Shared by the Python API, the command line and the MCP tools.
     """
     if not isinstance(name, str):
         return None
@@ -159,10 +157,7 @@ def kind(dataset: str) -> DatasetKind:
     return KIND_OF[dataset]
 
 
-# Whether a dataset is read as a grid is not listed here: it is whether its kind
-# has a grid reader, which is ``registry.spec(dataset).is_grid``. A set naming
-# the grid kinds beside the table that gives them their readers could only ever
-# agree with it or drift from it.
+# Whether a dataset is a grid is ``registry.spec(dataset).is_grid``, not a list here.
 
 
 # C6 climate normals — separate ZIP from opendata.swiss (not on STAC API).
@@ -173,9 +168,7 @@ CLIMATE_NORMALS_ZIP_URL = "https://data.geo.admin.ch/ch.meteoschweiz.klima/normw
 
 # Time-slice tokens that appear as the trailing filename segment of standard
 # CSV assets (ogd-{key}_{station}_{granularity}_{timeslice}.csv), each with what
-# it covers. The MCP guide renders these rather than restating them: a token
-# added here has to reach the LLM-facing documentation, and prose cannot be
-# checked against a set.
+# it covers. The MCP guide is rendered from these.
 TIME_SLICE_LABELS: dict[str, str] = {
     "now": "last ~24 hours, updated every 10 minutes — t and h only",
     "recent": "this calendar year through yesterday, updated daily",
@@ -184,18 +177,15 @@ TIME_SLICE_LABELS: dict[str, str] = {
 
 TIME_SLICES = frozenset(TIME_SLICE_LABELS)
 
-# The slices upstream rebuilds in place, whose file is a window rather than a
-# record: once MeteoSwiss stops listing one, the copy left in Bronze is not data
-# anyone should still read. "historical" is a record and is kept.
+# The slices upstream rebuilds in place. One that is no longer listed is outdated, and is
+# removed from Bronze. "historical" is a record and is kept.
 ROLLING_TIME_SLICES = frozenset({"now", "recent"})
 
 DEFAULT_TIME_SLICE = "recent"
 """What a caller who names no time slice gets."""
 
-# The granularity segment's vocabulary — the ``_t``/``_h``/``_d``/``_m``/``_y``
-# documented at the top of this module. Which of them a given dataset actually
-# has is ``COLLECTION_META[...]["frequencies"]``; this is the whole alphabet, and
-# the single source for it.
+# Every granularity: the ``_t``/``_h``/``_d``/``_m``/``_y`` described at the top of this module.
+# Which of them a dataset has is ``COLLECTION_META[...]["frequencies"]``.
 GRANULARITY_LABELS: dict[str, str] = {
     "t": "10-minute, near real-time",
     "h": "hourly",
@@ -206,11 +196,8 @@ GRANULARITY_LABELS: dict[str, str] = {
 
 GRANULARITIES = frozenset(GRANULARITY_LABELS)
 
-# MeteoSwiss's own A–E classification, and what each letter is called. foehn
-# reports a category and filters on one but never routes on it — which is why
-# this is a label table and not a :class:`DatasetKind`. Category B exists
-# upstream but is unreleased, so it has no row: a letter here is a letter
-# ``foehn list --category`` and the MCP catalogue will offer.
+# MeteoSwiss's own A–E classification. foehn reports and filters on it, but never routes on it.
+# Category B is not released yet, so it has no row.
 CATEGORY_LABELS: dict[str, str] = {
     "A": "Ground-based measurements",
     "C": "Climate data",
@@ -224,38 +211,27 @@ CATEGORIES = frozenset(CATEGORY_LABELS)
 def options(labels: dict[str, str]) -> str:
     """One of the label tables as inline prose: ``"t" (10-minute, near real-time), …``.
 
-    What a docstring's Args block wants, where the MCP guide wants bullets. Both
-    are rendered from the table; neither is retyped beside it, which is the only
-    way prose and a set can be checked against each other.
+    For a docstring's Args block. The MCP guide renders the same tables as bullets.
     """
     return ", ".join(f'"{token}" ({label})' for token, label in labels.items())
 
 
-# What a radar composite's filename may end in, for the download, the reader and
-# the Delta index alike: one that accepts fewer reports "no data" over files that
-# are there.
+# What a radar composite's filename may end in. Shared by the download, the reader and the
+# Delta index, which have to accept the same files.
 RADAR_SUFFIXES = (".h5", ".hdf5")
 
-# MeteoSwiss chunks the high-frequency historical series by decade, so the slice
-# is not always the trailing segment: ``ogd-smn_ber_t_historical_2000-2009.csv``.
-# Only a bare decade range is accepted as that trailing segment, which keeps the
-# "match the end, not anywhere" guard below intact.
+# MeteoSwiss splits the high-frequency historical series by decade:
+# ``ogd-smn_ber_t_historical_2000-2009.csv``. Only a decade range may follow the slice.
 _DECADE_RANGE_RE = re.compile(r"^\d{4}-\d{4}$")
 
 
 def time_slice_from_filename(filename: str) -> str | None:
     """Return the time slice of a standard CSV asset, or None if it has none.
 
-    Detects the time slice from the trailing ``_``-separated filename segment
-    (e.g. ``ogd-smn_ber_d_recent.csv`` → ``"recent"``) rather than matching the
-    token anywhere in the path, so a coincidental substring (notably the bare
-    ``"now"``) elsewhere in the URL can't be misread as a time slice.
-
-    The ``t`` and ``h`` historical series are split per decade, in which case the
-    slice sits one segment further back (``..._historical_2000-2009.csv``). Those
-    are recognised too — without it the file parses as "no slice at all" and gets
-    treated as unsliced data that every query must include, so ``time_slice`` is
-    silently ignored and the full history ships on every call.
+    Read from the last ``_``-separated segment (``ogd-smn_ber_d_recent.csv`` → ``"recent"``),
+    not from anywhere in the name, where ``"now"`` could turn up by chance. The ``t`` and ``h``
+    historical series are split by decade, which puts it one segment further back
+    (``..._historical_2000-2009.csv``).
     """
     stem = filename.rsplit("/", 1)[-1].rsplit(".", 1)[0]
     parts = stem.rsplit("_", 2)
@@ -309,15 +285,10 @@ def forecast_run_from_filename(filename: str) -> str | None:
 def newest_complete_run(runs: Iterable[str | None]) -> str | None:
     """The newest **Forecast run** that is fully published, from one run per file.
 
-    A run is published file by file, so the newest one is often a stub: an hour
-    into publication, ICON-CH1's newest run held 1,800 of its 3,400 control
-    files, and ``max()`` handed that over as the forecast. Runs differ in size on
-    purpose as well — the 03 UTC ICON-CH1 run reaches 45 h where the others stop
-    at 33 h — so complete cannot mean "as large as the largest". It means at
-    least the size most listed runs share, with a tie going to the larger size:
-    one full run beside a partial newer one keeps the full one. If upstream drops
-    a file from every run for good, the smaller runs become typical once they
-    outnumber the older ones in the listing.
+    A run is published file by file, so the newest one is often incomplete. Runs also differ in
+    size on purpose: the 03 UTC ICON-CH1 run reaches 45 h, the others 33 h. So complete means
+    at least the size that most listed runs share, and the larger size on a tie. If upstream
+    drops a file for good, the smaller runs count as complete once they are the majority.
     """
     sizes = Counter(run for run in runs if run is not None)
     if not sizes:

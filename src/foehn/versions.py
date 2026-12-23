@@ -1,11 +1,8 @@
 """What a bug report needs to know about the environment foehn runs in.
 
-``polars.show_versions()``'s idea: one call that prints foehn's version, the
-interpreter, the platform, where the **Workspace** resolves to, and the version
-of every dependency foehn declares — required and optional alike — so a report
-says which of them was missing instead of leaving a maintainer to ask.
-``foehn version`` prints the same report, and ``--output-format json`` the same
-facts as data.
+Like ``polars.show_versions()``: foehn's version, the interpreter, the platform, the
+**Workspace** and every declared dependency, also those that are missing. ``foehn version`` prints
+the same, and ``--output-format json`` gives it as data.
 """
 
 from __future__ import annotations

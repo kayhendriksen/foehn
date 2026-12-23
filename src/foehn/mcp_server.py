@@ -72,31 +72,17 @@ _GRID_INSPECT = ToolAnnotations(
 # open_dataset.
 _INSPECTABLE_GRIDS = sorted(registry.grid_datasets())
 
-# Filtering by category is this layer's own: ``list_datasets`` narrows the
-# catalogue here rather than in foehn, so nothing below validates the value. The
-# *vocabulary* is not — the letters and their labels are ``collections``', and
-# the dataset, frequency, time-slice and sort vocabularies belong to
-# ``foehn.load``'s contract. A second copy of any of them at this seam could only
-# ever agree with it or drift from it.
-#
-# So a tool's docstring — the interface a model actually reads — gets the same
-# treatment as the guide: rendered from the tables, never retyped beside them.
-# Both had already drifted. The guide told callers ``sort`` defaults to "asc";
-# ``load_data`` named twelve loadable datasets when the registry had thirteen.
+# Every list of allowed values belongs to ``collections`` or ``foehn.load``. Tool docstrings, which
+# are what a model reads, and the guide are filled in from those tables and never copy them.
 _CATEGORY_CODES = ", ".join(sorted(CATEGORIES))
 
-# The most data one load_data, describe_data or aggregate_data call may download. This layer's
-# own, like the row cap: the calendar filters trim rows only after each file has
-# been downloaded, so without a ceiling one call — frequency="t" over every
-# station's history, say — fetched gigabytes into the server's memory. Sized to
-# clear a single station's full 10-minute history; a query past it is refused
-# with the filters that would narrow it, rather than run until the host fails.
+# The most data one load_data, describe_data or aggregate_data call may download. The calendar
+# filters only trim rows after a file is downloaded, so without this one call could fetch gigabytes
+# into memory. Enough for a single station's full 10-minute history.
 _LOAD_BUDGET_BYTES = 1_000_000_000
 
-# load_data and the listings that can be long return a page at a time, at most this
-# many rows: it bounds what goes back to a model's context window. The smn inventory is ~19,500 rows
-# (~600k tokens) and the forecast points ~5,800 (~340k tokens); either alone
-# overflowed it before they were paged.
+# The most rows load_data or a long listing returns at once, to fit a model's context: the smn
+# inventory is ~19,500 rows, or ~600k tokens.
 _PAGE_MAX = 500
 # Metadata rows are small, so the listings default to a larger page than
 # load_data's measurement rows.
@@ -114,8 +100,7 @@ _TIME_GROUPS = {
     "date": lambda ts: ts.dt.date(),
     "hour": lambda ts: ts.dt.hour(),
 }
-# Float results are rounded to this many decimals: a mean carries fifteen digits
-# of noise, and every one of them costs the model context.
+# Float results are rounded to this many decimals. The rest is noise that costs tokens.
 _AGGREGATE_DECIMALS = 3
 
 # What every tool docstring below is filled from.
@@ -135,15 +120,11 @@ _VOCABULARY = {
 
 # ── Parameter types ──────────────────────────────────────────────────────────
 #
-# A tool's input schema is the one part of its interface a client validates, so
-# the vocabularies and ranges belong in it, not only in the docstring. Some
-# clients flatten a nullable parameter's anyOf away, types and all; the
-# description each parameter also carries (see _tool) is what survives that.
+# A client validates a tool's input schema, so allowed values and ranges belong there too. Some
+# clients drop the types of a nullable parameter, so each also has a description (see _tool).
 #
-# The vocabularies are *advertised* as enums, not enforced here: foehn.load and
-# list_datasets already reject a bad token with a message naming the valid ones,
-# and a second check at this seam could only drift from theirs. They are
-# rendered from the same tables those checks read.
+# The enums are only for information: foehn.load and list_datasets refuse a wrong value, with a
+# message that names the right ones.
 
 
 def _one_of(tokens: Any) -> WithJsonSchema:  # noqa: ANN401 - any iterable of tokens
@@ -157,8 +138,7 @@ _Category = Annotated[str, _one_of(sorted(CATEGORIES))]
 _Stat = Annotated[str, _one_of(_STATS)]
 _Stats = _Stat | list[_Stat]
 
-# One value or several. Models often pass a lone station as "BER" rather than
-# ["BER"] — especially once a client has dropped the schema saying it is a list.
+# One value or several, since models often pass a lone station as "BER".
 _Names = str | list[str]
 _Month = Annotated[int, Field(ge=1, le=12)]
 _Months = _Month | list[_Month]
@@ -325,11 +305,9 @@ class GridSummary(BaseModel):
 def _grid_data_dir() -> Path | None:
     """Where describe_grid caches what it downloads.
 
-    ``$FOEHN_DATA_DIR`` when it is set — None leaves that to the Workspace, which
-    reads it — and otherwise the user's cache directory. Not the working
-    directory, the library's default: a client starts this server wherever it
-    likes, often ``/``, and the downloads then failed or landed somewhere the
-    user would never look.
+    ``$FOEHN_DATA_DIR`` when it is set (None leaves that to the Workspace), else the user's cache
+    directory. Not the working directory, which is wherever the client started this server, often
+    ``/``.
     """
     return None if os.environ.get(DATA_DIR_ENV) else user_cache_root()
 
@@ -393,10 +371,8 @@ def _arg_docs(doc: str | None) -> dict[str, str]:
 def _described(fn: Callable[..., Any]) -> inspect.Signature:
     """``fn``'s signature with each parameter's docstring description in its schema.
 
-    The SDK publishes the docstring only as the tool's description, so each
-    parameter's schema carried a type and nothing else — and a client that
-    flattens a nullable type is left with ``{"default": null}``. The text is
-    taken from the docstring, not restated beside it.
+    The SDK publishes the docstring only as the tool's description, which leaves a parameter with a
+    type at most.
     """
     signature = inspect.signature(fn, eval_str=True)
     docs = _arg_docs(fn.__doc__)
@@ -411,11 +387,9 @@ def _described(fn: Callable[..., Any]) -> inspect.Signature:
 def _tool(*, title: str, annotations: ToolAnnotations) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
     """Translate anticipated library failures at the MCP protocol boundary.
 
-    Keep the Python functions' exception contract. Only the registered tool
-    translates validation, network and Polars failures — the last names the
-    column or value a query tripped on; unexpected failures retain the
-    SDK's masking. In particular, response-model ValidationError subclasses
-    ValueError but describes an implementation/data problem, not a bad query.
+    Only the registered tool translates validation, network and Polars failures; the Python
+    function still raises them. Anything else is masked by the SDK. That includes a response
+    model's ValidationError: it is a ValueError, but not the caller's mistake.
     """
 
     def register(fn: Callable[_P, _R]) -> Callable[_P, _R]:
@@ -523,11 +497,8 @@ def load_data(
             ``next_offset`` to get the next page. Each page re-downloads the
             files, so narrow the filters rather than paging far.
     """
-    # Unknown dataset, grid datasets, and the frequency/time_slice/sort
-    # vocabularies are all foehn.load's contract — it raises on each of them, so
-    # restating them here could only drift. The page is this layer's: foehn.load
-    # parses every matching row before its own limit would apply, so slicing here
-    # costs nothing more and lets the response say how many rows there are.
+    # foehn.load refuses a wrong dataset or value. It parses every matching row before its own
+    # limit, so paging here costs nothing more and gives the total.
     df = foehn.load(
         dataset,
         station=station,
@@ -779,8 +750,7 @@ def aggregate_data(
     keys = _group_expressions(df, groups)
     result = df.group_by(keys).agg(aggs) if keys else df.select(aggs)
 
-    # group_by returns groups in no particular order, so the keys always break
-    # ties: without them a page boundary could fall differently on every call.
+    # group_by has no fixed order, so the keys break ties, or pages could overlap.
     agg_names = {a.meta.output_name() for a in aggs}
     key_names = [c for c in result.columns if c not in agg_names]
     if order_by is not None:
@@ -839,18 +809,15 @@ def describe_grid(
             collections (e.g. match="rhiresd" for daily precipitation).
         variables: Restrict the summary to these data variable(s).
     """
-    # open_dataset rejects an unknown dataset itself. This one is restated on
-    # purpose: its message names the MCP tools rather than the Python functions,
-    # which is the guidance an LLM caller can act on.
+    # open_dataset refuses it too, but this message names the MCP tools.
     if dataset in COLLECTIONS and dataset not in _INSPECTABLE_GRIDS:
         if not registry.spec(dataset).tabular:
             raise ValueError(registry.unreadable_message(dataset))
         raise ValueError(f"Dataset {dataset!r} is CSV/tabular. Use describe_data() or load_data() instead.")
     # open_dataset enforces the single-file match= requirement for GRIB2/radar.
 
-    # The Dataset is closed before this returns and nothing derived from it
-    # survives, so its read snapshot can go with it. Kept until exit, as an
-    # ordinary read's must be, a server that runs for days would hold one per call.
+    # The Dataset is closed before this returns, so its read snapshot can go too. Otherwise a
+    # long-running server would keep one per call.
     with snapshots.transient():
         ds = foehn.open_dataset(dataset, match=match, variables=variables, data_dir=_grid_data_dir())
         try:
@@ -995,8 +962,7 @@ def usage_guide() -> str:
         f"time slices: {', '.join(DATASETS[ds].time_slices) or 'none'})"
         for ds in _LOADABLE_DATASETS
     )
-    # Rendered rather than restated: these are the tokens ``foehn.load`` enforces,
-    # so a new one cannot leave this guide describing a vocabulary that moved on.
+    # Filled in from the values that ``foehn.load`` accepts.
     frequency_list = "\n".join(f"- `{token}` — {label}" for token, label in GRANULARITY_LABELS.items())
     time_slice_list = "\n".join(f"- `{token}` — {label}" for token, label in TIME_SLICE_LABELS.items())
     grid_list = "\n".join(

@@ -1,18 +1,12 @@
 """The ``foehn`` command line.
 
-Every subcommand is a thin front end over :mod:`foehn.api`: it parses flags,
-calls the function that does the work, and renders the result. Two conventions
-hold throughout, the ones uv and ruff keep:
+Every subcommand parses flags, calls :mod:`foehn.api` and renders the result.
 
-* **Data on stdout, diagnostics on stderr.** Tables, CSV/JSON output and the
-  version report are what a command produces, so they go to stdout and can be
-  piped or redirected. Progress, warnings, errors and the library's log go to
-  stderr — so ``foehn load ... --output-format csv > out.csv`` never captures a
-  log line, and ``foehn mcp`` never writes one into the JSON-RPC stream that its
-  stdio transport carries on stdout.
-* **Exit status.** 0 on success; 1 when the command failed (bad input, an
-  unreachable API, a partial download); 2 for a usage error argparse rejects;
-  130 when interrupted; 141 when the reader of stdout went away (``| head``).
+* **Data on stdout, diagnostics on stderr.** ``foehn load ... --output-format csv > out.csv`` never
+  captures a log line, and ``foehn mcp`` never writes one into its protocol, which uses stdout.
+* **Exit status.** 0 on success; 1 when the command failed (bad input, an unreachable API, a
+  partial download); 2 for a usage error; 130 when interrupted; 141 when the reader of stdout went
+  away (``| head``).
 """
 
 from __future__ import annotations
@@ -163,13 +157,7 @@ def _save_frame(df: pl.DataFrame, path: Path) -> None:
 def _print_table(df: pl.DataFrame) -> None:
     """Render a metadata table as aligned plain-text columns."""
     headers = df.columns
-    # Render to strings once, in Polars, and measure and print from that same
-    # projection. Measuring in Polars while printing Python's str() looked
-    # equivalent but is not: a Datetime casts to 26 characters here
-    # ("...00:00:00.000000") against str()'s 19, so the column came out padded
-    # wider than anything in it. Doing both from one projection cannot drift —
-    # and it keeps the measurement off the pure-Python path, which took seconds
-    # on a large inventory.
+    # Measured and printed from the same strings: Polars and str() render a Datetime differently.
     rendered = df.select(pl.col(c).cast(pl.Utf8).fill_null("—").alias(c) for c in headers)
     max_lens = rendered.select(pl.col(c).str.len_chars().max().alias(c) for c in headers).row(0)
     widths = [min(max(len(col), n or 0), 40) for col, n in zip(headers, max_lens, strict=True)]
@@ -220,11 +208,9 @@ def _add_up_repeats(args: argparse.Namespace) -> None:
 def _global_options(*, root: bool) -> argparse.ArgumentParser:
     """Flags accepted both before and after the subcommand, as uv's are.
 
-    The copies attached to each subcommand default to ``SUPPRESS``: argparse
-    parses a subcommand into a fresh namespace and copies every attribute it set
-    over the parent's, so a real default there would reset a ``--color`` given
-    before the subcommand. The counted flags are kept apart for the same reason,
-    and added up by :func:`_add_up_repeats`.
+    The subcommands' copies default to ``SUPPRESS``: argparse copies what a subcommand sets over
+    what came before it, so a real default would undo a ``--color`` given first. Counted flags are
+    kept apart for the same reason, and added up by :func:`_add_up_repeats`.
     """
     after = "" if root else _AFTER_SUBCOMMAND
     parser = argparse.ArgumentParser(add_help=False)
@@ -379,9 +365,7 @@ def cmd_download(args: argparse.Namespace) -> None:
     errored = 0
     held_back: list[str] = []
     for ds in datasets:
-        # Each Dataset and Time slice keeps its own cursor. One shared instant let
-        # a run of one Dataset filter the next Dataset's listing, so Items never
-        # downloaded were dropped as "unchanged" — see foehn.state.
+        # One cursor per Dataset and Time slice: see foehn.state.
         since = None if full_refresh else load_cursor(workspace, ds, time_slices)
         console.status(f"  {ds}: {f'changes since {since}' if since else 'full listing'}")
         try:
@@ -399,10 +383,8 @@ def cmd_download(args: argparse.Namespace) -> None:
                 ds_download_failures = result.failed
                 ds_failures = 0 if ds_download_failures or args.no_parquet else registry.convert(ds, workspace)
         except Exception as exc:  # noqa: BLE001 - one Dataset's failure is reported, not allowed to stop the rest
-            # Ending the run here would leave every Dataset after this one
-            # undownloaded, and a scheduled ingest that depends on this command
-            # would skip the day. Its cursor is held back like any other
-            # failure, so the next run tries it again.
+            # The other Datasets still get their turn. This one keeps its cursor, so the next run
+            # tries it again.
             console.error(f"{ds}: {exc}")
             errored += 1
             held_back.append(ds)
@@ -410,9 +392,7 @@ def cmd_download(args: argparse.Namespace) -> None:
         download_failures += ds_download_failures
         failures += ds_failures
         if ds_download_failures or ds_failures:
-            # Don't advance this Dataset's cursor if anything failed — otherwise
-            # the next run filters out the still-broken items as "already seen". A
-            # failed asset within an unchanged item would never be retried.
+            # Only after a clean run, or the next one would skip what failed as unchanged.
             held_back.append(ds)
         elif result.complete:
             advance_cursor(workspace, ds, time_slices, watermark)
@@ -459,9 +439,7 @@ def cmd_to_parquet(args: argparse.Namespace) -> None:
         else:
             empty.append(ds)
 
-    # Not a failure: a workspace holds whichever datasets were downloaded into
-    # it. But a dataset asked for by name is worth a word, and so is a run that
-    # found nothing at all.
+    # Not a failure, but worth a word if it was asked for by name, or if nothing was found.
     for ds in empty if args.datasets else []:
         if registry.spec(ds).is_grid:
             # With --match because most of them refuse to run without it.
@@ -481,8 +459,7 @@ def cmd_to_parquet(args: argparse.Namespace) -> None:
 
 
 def cmd_metadata(args: argparse.Namespace) -> None:
-    # Which tables exist is api.METADATA_TABLES, and so is what argparse accepts
-    # below.
+    # argparse accepts the same tables.
     df = metadata(args.dataset, args.table)
 
     if args.output_format != "table":
@@ -501,8 +478,7 @@ def cmd_load(args: argparse.Namespace) -> None:
     if output is not None:
         _file_format(output)  # refused before the download, not after it
 
-    # argparse leaves every unset option as None, which is what load() already
-    # treats as "no filter" — so the options go straight across.
+    # An unset option is None, which load() takes as "no filter".
     df = load(
         args.dataset,
         station=args.station,
@@ -526,8 +502,7 @@ def cmd_load(args: argparse.Namespace) -> None:
         _write_frame(df, args.output_format)
     else:
         n = _DEFAULT_PREVIEW_ROWS if args.n is None else args.n
-        # Polars shows at most ten rows of any frame unless told otherwise, so
-        # head(n) alone printed five, an ellipsis and five more for every n > 10.
+        # Polars shows at most ten rows unless told otherwise.
         with pl.Config(tbl_rows=n):
             print(df.head(n))
         print(f"\n[{df.shape[0]} rows x {df.shape[1]} columns]")
@@ -588,8 +563,7 @@ def cmd_version(args: argparse.Namespace) -> None:
 class _FoehnCliHandler(logging.StreamHandler[TextIO]):
     """Marker subclass so repeat invocations can find and reuse *our* handler.
 
-    A plain ``StreamHandler`` would be indistinguishable from one an embedding
-    application attached to the ``foehn`` logger itself.
+    An application that embeds foehn can have a ``StreamHandler`` of its own there.
     """
 
 
@@ -618,15 +592,11 @@ def _log_level(*, quiet: int, verbose: int) -> int:
 def _configure_logging(console: Console | None = None, *, verbose: int = 0) -> None:
     """Route the foehn library's logger to stderr for CLI use.
 
-    The library logs through ``logging.getLogger("foehn.*")`` and ships no
-    handler, so it is silent when imported. The CLI attaches a single stderr
-    handler with a bare message format. Never stdout: that is the command's
-    output, and under ``foehn mcp`` it is the protocol channel itself.
+    The library has no handler and is silent when imported. Never stdout, which is the command's
+    output, and the protocol of ``foehn mcp``.
 
-    Idempotent across repeated/embedded invocations: rather than bailing out
-    when *any* handler exists, we look up our own tagged handler and refresh its
-    stream/formatter (the previous one may point at a stale ``sys.stderr``).
-    Level and propagation are always re-asserted.
+    Can be called again: our own handler is found and updated, since it may point at an old
+    ``sys.stderr``.
     """
     console = console or Console()
     foehn_logger = logging.getLogger("foehn")
@@ -638,8 +608,7 @@ def _configure_logging(console: Console | None = None, *, verbose: int = 0) -> N
         handler = _FoehnCliHandler(sys.stderr)
         foehn_logger.addHandler(handler)
     else:
-        # Repoint at the current stderr without setStream(), which would first
-        # flush the old stream — fatal if a prior invocation's stream is closed.
+        # Not with setStream(), which flushes the old stream, and fails if that one is closed.
         handler.stream = sys.stderr
     handler.setFormatter(_LevelFormatter(console))
     foehn_logger.setLevel(_log_level(quiet=console.quiet, verbose=verbose))
@@ -841,9 +810,8 @@ def build_parser() -> argparse.ArgumentParser:
         const="auto",
         choices=["auto", "time"],
         default=None,
-        # The dataset's kind decides how to cube, so the value carries nothing
-        # --stack on its own does not. It is still accepted because v0.4.0
-        # documented `--stack time` and `--stack auto`.
+        # The value means nothing, and is accepted because v0.4.0 documented `--stack time` and
+        # `--stack auto`.
         help="Combine the matched files into one cube. Takes no value; 'auto' and 'time' are accepted "
         "for compatibility with v0.4 and choose nothing the dataset's kind does not already decide",
     )
@@ -881,11 +849,9 @@ def build_parser() -> argparse.ArgumentParser:
 def _encode_stdout() -> None:
     """Make sure stdout can carry what the commands print.
 
-    Python encodes a redirected stdout in the locale's code page, cp1252 on most
-    Windows machines, which has neither the tables' rules nor every name in the
-    data: ``foehn list > out.txt`` died part-way. Files and pipes get UTF-8, as
-    ``--output`` writes. A terminal keeps the encoding it displays, and shows a
-    character that encoding lacks as ``?``.
+    On most Windows machines Python encodes a redirected stdout in cp1252, which lacks characters
+    that foehn prints. Files and pipes get UTF-8. A terminal keeps its encoding, and shows ``?``
+    for what it lacks.
     """
     reconfigure = getattr(sys.stdout, "reconfigure", None)
     if reconfigure is None or codecs.lookup(sys.stdout.encoding).name == "utf-8":
@@ -924,26 +890,20 @@ def main(argv: Sequence[str] | None = None) -> None:
             _configure_logging(console, verbose=args.verbose)
             args.func(args)
         finally:
-            # Here rather than at interpreter exit, where output short enough to
-            # still be buffered met a closed pipe too late for the handlers below
-            # to see. Around the parsing too, which prints --help and --version.
+            # Here and not at interpreter exit, which the handlers below would not see. Around
+            # the parsing too, which prints --help and --version.
             _flush_stdout()
     except CliError as exc:
         console.error(str(exc), hint=exc.hint)
         sys.exit(EXIT_FAILURE)
     except BrokenPipeError:
-        # The reader of stdout went away (``foehn metadata inventory smn | head``).
-        # Not an error worth a traceback: stop quietly, as a C tool killed by
-        # SIGPIPE would, with the status that signal gives. Caught before the
-        # OSError below, which it is a kind of.
+        # The reader of stdout went away (``foehn metadata inventory smn | head``). Stop quietly,
+        # with the status SIGPIPE gives. Before OSError, which it is a kind of.
         _silence_stdout()
         sys.exit(EXIT_BROKEN_PIPE)
     except (ValueError, FetchError, ImportError, OSError, pl.exceptions.PolarsError) as exc:
-        # The messages foehn raises for these name the fix already; a traceback
-        # under them only buries it. An OSError — a data directory that cannot
-        # be written, a full disk — names the path and the reason, which is all
-        # a traceback would have added. A Polars error names the column or the
-        # value it could not handle, which is likewise the whole of the news.
+        # These messages say what is wrong: foehn's name the fix, an OSError the path, and a Polars
+        # error the column. A traceback would only bury them.
         console.error(str(exc))
         sys.exit(EXIT_FAILURE)
     except KeyboardInterrupt:

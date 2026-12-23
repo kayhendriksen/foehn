@@ -1,13 +1,9 @@
 """Every HTTP call foehn makes to MeteoSwiss.
 
-One port, four operations. Retry policy, per-thread sessions, URL validation,
-STAC pagination and atomic streaming to disk all live behind it, so no other
-module builds a ``requests.Session`` or knows what a STAC ``next`` link is.
-
-Two adapters satisfy it: :class:`HttpFetcher` in production, and an in-memory
-one in the test suite. Callers inside foehn take a ``Fetcher`` explicitly; the
-public functions construct the default and thread it down, so ``foehn.load()``
-and friends never mention it.
+Retries, per-thread sessions, URL checks, STAC pagination and atomic streaming to disk are all
+behind one port with four operations, :class:`Fetcher`. :class:`HttpFetcher` is the one used in
+production, and the tests have one in memory. foehn's functions take a ``Fetcher``; the public
+ones use :func:`default_fetcher`.
 """
 
 from __future__ import annotations
@@ -34,32 +30,23 @@ from foehn.collections import STAC_API_BASE
 
 logger = logging.getLogger(__name__)
 
-# Default concurrency for per-asset downloads, and the size of each session's
-# connection pool. Kept modest to stay polite on the MeteoSwiss/CSCS CDNs — they
-# handle bursts fine but we don't need to hammer them.
+# Concurrent downloads by default, and each session's connection pool. Modest, to be polite to
+# MeteoSwiss's servers.
 DEFAULT_WORKERS = 8
 
-# How long a cached listing stays valid, derived from what the walk cost so an
-# entry is never cheaper to re-fetch than to keep: held for ~10x the time it took
-# to build, floored and capped. Cost varies enormously — smn is 2 pages and
-# radar_precip 1, but forecast_icon_ch1 is 571 pages (~170s), because the forecast
-# collections carry one item per file. A fixed TTL got this backwards: at 120s the
-# 171s forecast walk expired before any follow-up call could reuse it, so the one
-# collection that truly needed caching never got it. The floor keeps a cheap walk
-# cached long enough to be worth having; the cap keeps a new forecast run or radar
-# timestep from being hidden for too long.
+# How long a cached listing stays valid: about 10x what it took to fetch, within limits. The
+# cost varies from one page (radar_precip) to 571 pages and ~170 s (forecast_icon_ch1, one item
+# per file), so a short fixed time would expire before the slow one could be reused. The upper limit
+# keeps a new forecast run or radar timestep from being hidden for long.
 _LISTING_TTL_FACTOR = 10.0
 _LISTING_TTL_MIN_SECONDS = 120.0
 _LISTING_TTL_MAX_SECONDS = 1800.0
 
-# How many listings the cache holds at once, oldest dropped first. Expired ones
-# are dropped as soon as anything new is stored; this bounds a burst inside one
-# TTL — the windowed forecast walk alone stores up to ~400 window listings.
+# How many listings the cache holds, oldest dropped first. The windowed forecast walk alone
+# stores up to ~400.
 _LISTING_CACHE_MAX_ENTRIES = 1024
 
-# Sent with every request, so the operators of the STAC API and the CDNs can tell
-# foehn's traffic apart from any other ``python-requests`` client — and know
-# where to report a problem with it — as uv and pip identify themselves.
+# So the operators can recognise foehn and know where to report a problem with it.
 USER_AGENT = f"foehn/{__version__} (+https://github.com/kayhendriksen/foehn) python-requests/{requests.__version__}"
 
 
@@ -67,12 +54,9 @@ USER_AGENT = f"foehn/{__version__} (+https://github.com/kayhendriksen/foehn) pyt
 def worker_pool(max_workers: int) -> Generator[ThreadPoolExecutor]:
     """A thread pool that drops its queued work when the block is left by an exception.
 
-    ``with ThreadPoolExecutor()`` waits for everything submitted, whatever ended
-    the block. So Ctrl-C during a download of a thousand files did nothing until
-    the thousandth had landed, and a read that had already failed still fetched
-    the rest of its set. ``BaseException``, not ``Exception``: a
-    KeyboardInterrupt is the case this is for. Transfers already running are
-    waited for, so nothing is still writing once the caller sees the exception.
+    ``with ThreadPoolExecutor()`` alone would finish the whole queue first, also after a
+    Ctrl-C. Transfers already running are waited for, so nothing is still being written when
+    the caller sees the exception.
     """
     pool = ThreadPoolExecutor(max_workers=max_workers)
     try:
@@ -86,9 +70,7 @@ def worker_pool(max_workers: int) -> Generator[ThreadPoolExecutor]:
 class FetchError(Exception):
     """Any network-level failure crossing the port.
 
-    The port's own error type on purpose: callers that need to react to an
-    unreachable API (the gridded read path falls back to its local cache) should
-    not have to know the adapter is built on ``requests``.
+    The port's own type, so that callers need not know it is built on ``requests``.
     """
 
 
@@ -96,9 +78,7 @@ class FetchError(Exception):
 class Fetched:
     """One fetched body, plus the cache metadata the caller needs to store.
 
-    ``not_modified`` is the 304 case: ``body`` is empty and ``etag`` is None,
-    because the server sent neither. Returning this rather than ``None`` keeps
-    the caller's happy path from having to guard an Optional it will forget.
+    ``not_modified`` means a 304: ``body`` is empty and ``etag`` is None.
     """
 
     body: bytes
@@ -145,10 +125,8 @@ def _as_fetch_error(url: str) -> Generator[None]:
     try:
         yield
     except requests.exceptions.RequestException as exc:
-        # urllib3's nested messages can repeat a relative request target with
-        # its query token. Report only the error class and HTTP status, not that
-        # free text. Suppress chained traceback rendering too; __context__ still
-        # holds the original exception for an attached debugger.
+        # urllib3's messages can contain a token, so only the error class and HTTP status are
+        # reported. No chained traceback either; __context__ still holds the original.
         status = f" (HTTP {exc.response.status_code})" if exc.response is not None else ""
         raise FetchError(f"{type(exc).__name__} fetching {safe_url(url)}{status}") from None
 
@@ -156,10 +134,8 @@ def _as_fetch_error(url: str) -> Generator[None]:
 class _AllowlistedSession(requests.Session):
     """A session that follows a redirect only to somewhere foehn would fetch from directly.
 
-    Every URL foehn asks for is checked against the HTTPS host allowlist, but
-    ``requests`` follows redirects on its own — so only the first hop was ever
-    checked, and a redirect could take a request to any host, or off TLS. The
-    hook is the one ``requests`` consults for every hop it is about to follow.
+    ``requests`` follows redirects on its own, and one could lead to any host, or off HTTPS.
+    It calls this hook before each.
     """
 
     def get_redirect_target(self, resp: requests.Response) -> str | None:
@@ -169,8 +145,7 @@ class _AllowlistedSession(requests.Session):
             try:
                 validate_download_href(location)
             except ValueError as exc:
-                # A requests exception, so the port reports it as a FetchError
-                # like any other failed request.
+                # A requests exception, so that the port reports it as a FetchError.
                 raise requests.exceptions.InvalidURL(
                     f"Refusing redirect from {safe_url(resp.url)} to {safe_url(location)!r}"
                 ) from exc
@@ -180,8 +155,7 @@ class _AllowlistedSession(requests.Session):
 def _names_its_files(item: object) -> bool:
     """Whether *item* says where each of its files is, as STAC requires.
 
-    A file whose address is missing or names no file would pass for one that was
-    withdrawn, and a download deletes those.
+    A file without a usable address would look withdrawn, and a download deletes those.
     """
     assets = item.get("assets") if isinstance(item, dict) else None
     return isinstance(assets, dict) and all(
@@ -192,8 +166,8 @@ def _names_its_files(item: object) -> bool:
 def _next_page(page: dict[str, Any], url: str) -> str | None:
     """Where the listing goes on after *page*, found at *url*, or None if it was the last one.
 
-    A page that announces another without saying where is an error. Taken for the
-    last one, it made every file after it look withdrawn.
+    A page that announces another without saying where is an error: taken for the last one,
+    every file after it would look withdrawn.
     """
     links = page.get("links", [])
     if isinstance(links, list) and all(isinstance(link, dict) for link in links):
@@ -220,12 +194,9 @@ class HttpFetcher:
         self._backoff_factor = backoff_factor
         self._status_forcelist = status_forcelist
         self._pool_maxsize = pool_maxsize
-        # requests.Session is not fully thread-safe (cookie jar, headers), so
-        # every worker thread gets its own. They live as long as this fetcher.
+        # A requests.Session is not fully thread-safe, so every worker thread gets its own.
         self._local = threading.local()
-        # (collection, datetime filter) -> (stored_at, ttl, items). Keyed on the
-        # filter too: a run-narrowed listing is not a substitute for the full one.
-        # Kept in storage order, so the front is always the oldest entry. Locked:
+        # (collection, datetime filter) -> (stored_at, ttl, items), oldest first. Locked, since
         # the windowed forecast walk lists from sixteen threads at once.
         self._listing_cache: dict[tuple[str, str | None], tuple[float, float, list[dict[str, Any]]]] = {}
         self._cache_lock = threading.Lock()
@@ -275,9 +246,7 @@ class HttpFetcher:
     def stream(self, url: str, path: Path, *, timeout: int = 120) -> None:
         """Stream to a sibling ``.part`` file, then ``Path.replace`` onto ``path``.
 
-        A timeout or connection drop mid-stream leaves nothing at ``path``, so
-        the next run's existence/mtime check can't mistake a truncated download
-        for a complete one.
+        A transfer that breaks off leaves nothing at ``path``, where it would pass for complete.
         """
         validate_download_href(url)
         with (
@@ -299,16 +268,10 @@ class HttpFetcher:
     ) -> list[dict[str, Any]]:
         """Paginate through a collection's items.
 
-        ``cache`` is for the gridded read path, which lists a collection on every
-        open — including repeat opens of an already-cached file — because it
-        verifies ``match`` against the collection rather than the local cache. The
-        download paths leave it off: noticing what changed upstream is their whole
-        job, and a cache there would suppress exactly the updates they look for.
-
-        How long an entry stays valid is derived from what the walk cost, so it is
-        never cheaper to re-fetch than to keep (see ``_LISTING_TTL_FACTOR``). Only
-        the fetcher can measure that, which is why callers say whether a stale
-        listing is acceptable and not for how long.
+        ``cache`` is for the grid read path, which lists the collection on every open. The
+        download paths leave it off, since finding what is new is their job. How long an entry
+        stays valid depends on what the walk cost (see ``_LISTING_TTL_FACTOR``), which only the
+        fetcher knows.
         """
         key = (collection_id, datetime_filter)
         if cache:
@@ -335,8 +298,8 @@ class HttpFetcher:
                 data = resp.json()
             features = data.get("features") if isinstance(data, dict) else None
             if not isinstance(features, list):
-                # An error body served with status 200. Read as an empty page, it
-                # ended the walk early and everything after it looked unpublished.
+                # An error served with status 200. As an empty page it would end the walk early,
+                # and everything after it would look unpublished.
                 raise FetchError(f"{safe_url(url)} did not return a page of items.")
             if unusable := [item for item in features if not _names_its_files(item)]:
                 name = unusable[0].get("id") if isinstance(unusable[0], dict) else unusable[0]
@@ -353,16 +316,14 @@ class HttpFetcher:
     def _store_listing(self, key: tuple[str, str | None], now: float, ttl: float, items: list[dict[str, Any]]) -> None:
         """Cache *items*, dropping what has expired and, past the cap, the oldest.
 
-        Every expired entry goes, not only the one being replaced. The windowed
-        forecast walk keys on window bounds that move with the collection, so
-        most keys are never fetched again, and a long-running process — the MCP
-        server — would hold every forecast listing it had ever walked.
+        Every expired entry, not only the one replaced: the windowed forecast walk's keys move
+        with the collection, so a long-running MCP server would keep every listing it made.
         """
         with self._cache_lock:
             cache = self._listing_cache
             for stale in [k for k, (stored, held, _) in cache.items() if now - stored >= held]:
                 del cache[stale]
-            # Re-inserted rather than overwritten, so it moves to the back.
+            # Removed first, so that it moves to the back.
             cache.pop(key, None)
             cache[key] = (now, ttl, items)
             while len(cache) > _LISTING_CACHE_MAX_ENTRIES:
@@ -381,9 +342,8 @@ class HttpFetcher:
             self._listing_cache.clear()
 
 
-# One fetcher for the process. Built lazily so importing foehn opens no sockets,
-# and shared so a long-lived caller (the MCP server makes many small STAC calls)
-# reuses connections instead of building a session per call.
+# One for the process, so that connections are reused. Built on first use, so that importing
+# foehn opens none.
 _default_fetcher: Fetcher | None = None
 _default_lock = threading.Lock()
 

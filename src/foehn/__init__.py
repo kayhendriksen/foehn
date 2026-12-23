@@ -13,10 +13,8 @@ except Exception as exc:
         '  pip install "foehn[databricks]"   # or: pip install "polars[rtcompat]"\n'
     ) from exc
 
-# Imported for its side effect: binding ``foehn.client`` on the package, so the
-# documented v0.4.0 usage, ``import foehn; foehn.client.load_last_run(...)``,
-# resolves. A submodule is not an attribute of its package until something
-# imports it. The shim itself is deprecated; see foehn/client.py.
+# Imported so that ``foehn.client.load_last_run(...)`` works after ``import foehn``, as it
+# did in v0.4.0. The shim is deprecated: see foehn/client.py.
 from foehn import client as client
 from foehn.api import (
     download,

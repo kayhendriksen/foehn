@@ -270,9 +270,8 @@ DATASETS: Mapping[str, DatasetSpec] = MappingProxyType(
 class _ReadOnlyList(list[Any]):
     """A list that refuses mutation but is still a list to ``json`` and ``==``.
 
-    The nested frequency and time-slice values. A tuple would be immutable but
-    would also stop comparing equal to the list literals v0.4.0 callers wrote,
-    which is the whole reason these views exist.
+    For the nested frequencies and time slices. A tuple would not equal the list literals that
+    v0.4.0 callers wrote.
     """
 
     __slots__ = ()
@@ -293,9 +292,7 @@ class _ReadOnlyList(list[Any]):
     sort = _read_only
     reverse = _read_only
 
-    # copy/deepcopy/pickle hand back plain builtins: a caller who copies a view
-    # wants something they can work with, and reconstructing this type would go
-    # through the very methods that are closed off.
+    # A copy is a plain list, which its owner can change.
     def __copy__(self) -> list[Any]:
         return list(self)
 
@@ -311,11 +308,8 @@ class _ReadOnlyList(list[Any]):
 class _ReadOnlyDict(dict[str, Any]):
     """A dict that refuses mutation but is still a dict to ``json`` and ``==``.
 
-    The compatibility views need both halves. ``MappingProxyType`` is immutable,
-    but ``json.dumps`` raises on it. A plain dict is mutable, and one stray
-    ``COLLECTIONS["smn"] = ...`` would silently repoint a dataset for the rest
-    of the process. A dict subclass is both: the C JSON encoder and ``==`` see
-    the dict storage, while every mutating method is closed off.
+    A plain dict could be changed by accident for the whole process, and ``json.dumps``
+    refuses a ``MappingProxyType``.
     """
 
     __slots__ = ()
@@ -328,8 +322,7 @@ class _ReadOnlyDict(dict[str, Any]):
 
     __setitem__ = _read_only
     __delitem__ = _read_only
-    # ``|=`` is a mutation like any other. dict supplies __ior__, so leaving it
-    # alone left a way straight past every other guard here.
+    # ``|=`` changes a dict too.
     __ior__ = _read_only
     update = _read_only
     setdefault = _read_only
@@ -349,10 +342,8 @@ class _ReadOnlyDict(dict[str, Any]):
         return (dict, (dict(self),))
 
 
-# Backwards-compatible names: read-only views derived from DATASETS, which stays
-# the one source. The *values* are the plain dicts and lists v0.4.0 published,
-# because that is the entire point of a compatibility view — a view that is not
-# value-compatible is just a second break.
+# Read-only views derived from DATASETS, for code written against v0.4.0. Their values are the
+# plain dicts and lists it published.
 COLLECTIONS: Mapping[str, str] = _ReadOnlyDict({key: row.collection for key, row in DATASETS.items()})
 KIND_OF: Mapping[str, DatasetKind] = _ReadOnlyDict({key: row.kind for key, row in DATASETS.items()})
 COLLECTION_META: Mapping[str, dict[str, object]] = _ReadOnlyDict(

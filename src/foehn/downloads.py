@@ -45,8 +45,7 @@ def _banner(title: str, out_dir: Path) -> None:
 def unlisted_rolling(listed: list[Asset]) -> Callable[[str], bool]:
     """A Pruner: the rolling-slice CSVs (``recent``, ``now``) the Collection no longer lists.
 
-    Only those: a ``historical`` or unsliced file is still a correct record of
-    what was measured, and nothing upstream will ever serve it again.
+    Not a ``historical`` or unsliced file: it is still correct, and may never be served again.
     """
     names = {asset.name for asset in listed}
 
@@ -59,12 +58,9 @@ def unlisted_rolling(listed: list[Asset]) -> Callable[[str], bool]:
 def other_runs(listed: list[Asset]) -> Callable[[str], bool]:
     """A Pruner: every forecast file but the run a download selects, which is what ``load`` returns.
 
-    That run is the newest complete one in the full listing, and a clean run has
-    just put all of it in Bronze. Conversion and ingestion choose again from what
-    Bronze holds, by size alone, and anything else there can win: a couple of
-    partial runs left by failed downloads, a file of this run renamed or withdrawn
-    since, or a newer run MeteoSwiss took files out of after it was downloaded. One
-    that is selected again later is downloaded again.
+    That run is the newest complete one listed, and a clean run has just put it in Bronze.
+    Conversion and ingestion choose again from what is there, by size alone, so anything else
+    could win: partial runs, or a file of this run that was renamed or withdrawn since.
     """
     selected = latest_run_of(listed)
     names = {asset.name for asset in listed if asset.forecast_run == selected}
@@ -94,18 +90,15 @@ def stac_download(
     These kinds differ only in which files they want of it. How those get to disk is
     :func:`~foehn.refresh.refresh`'s.
 
-    Returns a :class:`~foehn.registry.DownloadAdapter`, so the odd kinds that do
-    not list STAC at all (the ZIP-shipped ones) stay expressible as plain
-    functions of the same shape.
+    Returns a :class:`~foehn.registry.DownloadAdapter`, as the ZIP functions below are.
 
     Args:
         suffixes: Which asset file types this kind downloads.
         title: Heading for the log banner, e.g. "GRIB2 collection".
         list_items: How to list the Collection, for a kind whose plain walk is
             too slow — the GRIB2 forecasts are one item per file. Defaults to
-            :meth:`~foehn.fetch.Fetcher.items`. Stopping that walk early is no
-            shortcut: the API lists oldest first, so it only reaches the oldest
-            run, whose files are already expiring.
+            :meth:`~foehn.fetch.Fetcher.items`. Has to list everything: the API lists the
+            oldest first.
         excludes: Do not want assets whose name contains this, e.g. the ensemble
             members of a forecast run.
         time_sliced: Whether ``time_slice`` narrows this kind's assets. False
@@ -155,8 +148,8 @@ def stac_download(
             result = refresh(
                 dataset, workspace, listing, prune=prune, since=since, workers=workers, force=force, fetcher=fetcher
             )
-            # The evidence conversion and ingestion need to retire a table whose files
-            # are gone. Only a clean run has seen everything there is.
+            # What conversion and ingestion need to retire a table whose files are gone. Only
+            # after a clean run, which has seen everything there is.
             if time_sliced and result.complete:
                 record_listing(out_dir, sorted(set(listed)))
         return result
@@ -172,8 +165,7 @@ def download_normals_zip(
 ) -> DownloadResult:
     """Download the C6 climate normals ZIP and extract it.
 
-    A :class:`~foehn.registry.DownloadAdapter` that never lists STAC: this is the
-    one dataset MeteoSwiss publishes as a fixed-URL ZIP rather than a collection.
+    The one dataset published at a fixed address instead of as a STAC collection.
     """
 
     def listing() -> Asset:
@@ -188,11 +180,8 @@ def download_indoor_zip(
 ) -> DownloadResult:
     """Download and extract the indoor climate scenarios ZIP.
 
-    A :class:`~foehn.registry.DownloadAdapter` that does not go through
-    :func:`stac_download`: the collection ships a single ``.csv.zip`` of
-    per-station CSVs rather than individual CSV assets, and its skip rule is "has
-    all of it been extracted", which is a property of the output directory rather
-    than of one asset.
+    One ``.csv.zip`` with a CSV per station. It is skipped if all of it has been extracted,
+    which only the directory can say.
     """
 
     def listing() -> Asset | None:

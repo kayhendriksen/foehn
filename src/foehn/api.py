@@ -18,8 +18,7 @@ from foehn.collections import (
 from foehn.docstrings import renders
 from foehn.fetch import DEFAULT_WORKERS, default_fetcher
 
-# Re-exported: the tables and their published column names are ``foehn.metadata``'s,
-# but ``METADATA_TABLES`` is a public name and the CLI builds its ``choices`` from it.
+# Re-exported: a public name, which the CLI uses too.
 from foehn.metadata import TABLES as METADATA_TABLES
 from foehn.metadata import fetch_table
 from foehn.readers import Filters
@@ -29,9 +28,7 @@ from foehn.workspace import Workspace
 if TYPE_CHECKING:
     import xarray as xr
 
-# A vocabulary or a default named in a docstring is rendered from the table that
-# defines it, never retyped beside it — the argument ``mcp_server`` already makes
-# for its tool descriptions, and ``help(foehn.load)`` is the same kind of surface.
+# Values and defaults named in a docstring are filled in from the table that defines them.
 _VOCABULARY = {
     "granularities": options(GRANULARITY_LABELS),
     "time_slices": options(TIME_SLICE_LABELS),
@@ -103,11 +100,7 @@ def download(
         partial failures, and ``result.complete`` before moving ``since`` forward:
         it is false after a failure and after a listing that came back empty.
     """
-    # Each kind knows its own download path, including the grid kinds, which have
-    # no Parquet stage but still fetch their raw assets so the Python API mirrors
-    # the CLI's --grids behaviour (and open_dataset/to_zarr). The registry checks
-    # the dataset and time slices first, and the paths below it create the
-    # directories they write to — so a refused call leaves nothing behind.
+    # Checks the dataset and time slices first, so a refused call leaves nothing behind.
     return registry.download(
         dataset,
         Workspace.resolve(data_dir),
@@ -317,9 +310,7 @@ def load(
         workers=workers,
         max_bytes=max_bytes,
     )
-    # Whether this dataset can answer that query — known, tabular, granularity,
-    # calendar filters, vocabulary — is every one of them a fact on its row, so
-    # registry.load checks them rather than restating them here.
+    # registry.load checks whether this dataset can answer the query.
     return registry.load(dataset, filters, fetcher=default_fetcher())
 
 
@@ -431,9 +422,7 @@ def _stack_flag(stack: bool | str | None) -> bool:  # noqa: FBT001 - normalises 
         return False
     if isinstance(stack, bool):
         return stack
-    # isinstance before the membership test: ``stack=["auto"]`` is invalid, and
-    # asking whether an unhashable value is in a set raises TypeError rather
-    # than the ValueError that describes the actual problem.
+    # isinstance first: asking whether a list is in a set raises TypeError, not this message.
     if isinstance(stack, str) and stack in {"auto", "time"}:
         return True
     raise ValueError(
@@ -505,14 +494,9 @@ def to_zarr(
         Path to the written ``.zarr`` store.
     """
     workspace = Workspace.resolve(data_dir)
-    # Where the default store lands, and how the filters are spelled into its
-    # name, are the workspace's layout rather than facts stated here.
     store_path = Path(store).expanduser() if store is not None else workspace.zarr(dataset, match, variables)
 
-    # Which method writes it — cube or single — is the kind's row, not a branch
-    # here. So is whether the dataset has a Zarr path at all, which is what makes
-    # this the unknown-dataset guard too; the store's directory is only created
-    # once something is written to it.
+    # Also refuses an unknown dataset, before any directory is created.
     registry.write_zarr(
         dataset,
         store_path,
