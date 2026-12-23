@@ -290,6 +290,14 @@ def test_the_convert_stage_states_no_upstream_csv_conventions():
     assert _keyword_values("convert", "separator") == set()
 
 
+def test_one_module_turns_a_table_groups_files_into_its_table():
+    """The convert stage says where a table goes, not how its CSVs are read, combined or typed."""
+    assert _imports("tablegroups") == {"bronze", "collections", "meteocsv"}
+    assert {module for module, deps in _graph().items() if "tablegroups" in deps} == {"convert"}
+    steps = {"scan_dataset_csv", "combine_frames", "column_from_dtype_error", "load_metadata_types"}
+    assert not _names_used(SRC / "convert.py") & steps
+
+
 def test_delta_ingest_uses_the_shared_meteoswiss_csv_implementation():
     """The independent Delta entry point must publish the same normalized frames.
 
