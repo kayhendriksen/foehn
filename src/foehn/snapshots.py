@@ -1,12 +1,8 @@
 """Read snapshots: files a reader can keep open while a refresh replaces them.
 
 A **Read snapshot** is a private directory of hard links beside the files it was
-taken from. :func:`take` makes one, or shares the one it made of the same files, and
-:func:`transient` gives back those taken inside a block. The rest is this module's:
-reuse, which process owns what, removing what a killed process left, and cleaning up
-on exit.
-
-Knows about files and nothing else: not what is in them, nor which Dataset they are of.
+taken from. :func:`take` makes or shares one, and :func:`transient` gives back those taken
+inside a block. Knows nothing of what is in the files, or which Dataset they are of.
 """
 
 from __future__ import annotations
@@ -32,12 +28,9 @@ _SNAPSHOT_PREFIX = ".foehn-snapshot-"
 _HOLD_PREFIX = ".foehn-hold-"
 _SNAPSHOT_STALE_AFTER = 24 * 60 * 60
 
-# One id for this process, for its whole life. It names both the hold and the
-# snapshots the hold speaks for, so another process can ask "is the owner of
-# this snapshot still running?" with a single lock file rather than one per
-# snapshot. A hold per snapshot would cost a descriptor per read, and enough
-# reads would exhaust the process's descriptors even with every Dataset closed.
-# A forked child is another process, and gets its own: see _start_afresh.
+# Names this process's lock and its snapshots, so another process can ask whether the owner
+# of a snapshot still runs. One lock per directory, since each costs a file descriptor. A
+# forked child gets its own id: see _start_afresh.
 _HOLD_ID = uuid.uuid4().hex
 
 _holds: dict[Path, IO[bytes]] = {}
@@ -53,7 +46,7 @@ _Stamp = tuple[int, int, int]
 """A file's size, modification time and change time."""
 
 _copied: dict[Path, _Stamp] = {}
-"""What the source of each copied file looked like, for want of a link that would show it."""
+"""What the source of each copied file looked like. A hard link needs no such note."""
 
 _made: list[Path] = []
 """Snapshot directories to remove on the way out."""
@@ -87,10 +80,7 @@ def _take_process_hold(out_dir: Path) -> None:
 def _reap_stale_snapshots(out_dir: Path) -> None:
     """Remove snapshots whose owner is gone.
 
-    Age alone is not abandonment. A process can outlive the lifetime below and
-    still be reading through its snapshot, and deleting one out from under a
-    live Dataset turns a stale directory into a FileNotFoundError mid-read — so
-    the owner's hold is asked first.
+    Old is not enough: a process can still be reading through one it made days ago.
     """
     cutoff = time.time() - _SNAPSHOT_STALE_AFTER
     for candidate in out_dir.glob(f"{_SNAPSHOT_PREFIX}*"):
@@ -103,8 +93,7 @@ def _reap_stale_snapshots(out_dir: Path) -> None:
             shutil.rmtree(candidate, ignore_errors=True)
         except OSError:
             continue
-    # A process that is killed leaves its hold's file behind too. Only the
-    # process that made one ever locks it, so an old one nobody holds is done with.
+    # The lock files of killed processes. Only its owner ever locks one.
     for lock in out_dir.glob(f"{_HOLD_PREFIX}*.lock"):
         with contextlib.suppress(OSError):
             if lock.stat().st_mtime < cutoff and not is_held(lock):
@@ -139,32 +128,18 @@ def _still_holds(link: Path, source: Path) -> bool:
 def take(files: list[Path], directory: Path) -> list[Path]:
     """Give the reader a set of files that cannot change underneath it.
 
-    Holding the refresh lock until the files were open is not enough. xarray
-    keeps a bounded cache of open files and *closes* the ones it evicts, then
-    reopens them **by path** on the next lazy read — so a Dataset opened from a
-    coherent set still returned a later generation once its handle had been
-    evicted and the file replaced underneath.
+    xarray closes files it has not used for a while and reopens them by path, so holding
+    the refresh lock while opening them is not enough. A refresh replaces a file by renaming
+    another over it, which does not touch a hard link to the old one.
 
-    A hard link names the inode, not the path. Publication replaces a file by
-    renaming over it, which leaves the inode this link holds untouched, so a
-    reopen through the snapshot reads the bytes it opened. Nothing is copied.
+    Reads of the same files share one snapshot. Without hard links the files are copied,
+    which is slow and logged.
 
-    Reads of the same inodes share one snapshot: a loop that opens the same
-    unchanged files would otherwise leave a directory per pass, each pinning the
-    generation it linked.
-
-    Where the filesystem has no hard links, the files are *copied* instead:
-    falling back to the originals would silently bring the race back. The copy
-    is announced because it is slow.
-
-    Takes *directory*'s refresh lock itself, since reuse and removal are decided
-    under it. A caller that has to be sure the set is still the one it checked holds
-    that lock from the check on; it nests.
+    Takes *directory*'s refresh lock itself. A caller that has checked the set holds the lock
+    from that check on; it nests.
     """
     with hold(directory):
-        # Resolved before it names anything: two spellings of one directory would
-        # look like two, and the second would try to lock the hold this process
-        # already has, which take_hold refuses.
+        # Two spellings of one directory have to share its lock.
         return _take(files, directory.resolve())
 
 
@@ -210,12 +185,8 @@ def _claim(snapshot: Path) -> None:
 def transient() -> Generator[None]:
     """Remove the read snapshots taken inside this block once it ends.
 
-    For a caller that closes every Dataset it opens before leaving the block —
-    the MCP server's ``describe_grid``. Snapshots are otherwise kept until the
-    process exits (see :func:`_clean_snapshots`), so a long-running server kept
-    one per call, each pinning the generation of the files it linked long after
-    upstream had replaced them. A snapshot also handed to a read outside any
-    scope stays pinned, since that Dataset may still be reading through it.
+    For a caller that closes every Dataset it opened before the block ends. Others are kept
+    until the process exits, as is one that a read outside any block was given too.
     """
     stack = getattr(_scope, "stack", None)
     if stack is None:
@@ -233,8 +204,7 @@ def transient() -> Generator[None]:
 def _release(snapshot: Path) -> None:
     """Give back one scope's use of *snapshot*, removing it when nothing else reads through it.
 
-    Under the directory's refresh lock: a read decides to reuse a snapshot under
-    that lock, so it cannot claim this one in the middle of its removal.
+    Under the refresh lock, so that no read can start to share it while it is removed.
     """
     with hold(snapshot.parent):
         with _registry_lock:
@@ -275,10 +245,8 @@ def _link_or_copy(source: Path, destination: Path) -> Path:
 def _clean_snapshots() -> None:
     """Drop this process's snapshots and release its holds.
 
-    Not tied to a Dataset's lifetime: a Dataset derived from another shares its
-    file handles but not its identity, so collecting the original would pull the
-    files out from under the derived one. Released at exit instead, and reaped
-    later by a process that finds them old and their owner gone.
+    At exit rather than with the Dataset: one derived from it shares its files, and nothing
+    says when the last is done.
     """
     for snapshot in _made:
         shutil.rmtree(snapshot, ignore_errors=True)
@@ -301,8 +269,7 @@ atexit.register(_clean_snapshots)
 def _start_afresh() -> None:
     """Forget, in a forked child, the snapshots its parent made: they are the parent's to remove.
 
-    The child inherits the bookkeeping, and removed every snapshot in it on its own
-    exit or at the end of a transient block, while the parent was reading them.
+    Otherwise the child would remove them on its own exit, while the parent reads them.
     """
     global _HOLD_ID, _registry_lock  # noqa: PLW0603 - a child needs its own of both
     # Another thread of the parent may have held it, and is not here to let go.
