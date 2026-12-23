@@ -232,6 +232,10 @@ changes**. The same notes are published with each
 - **`load()`'s `limit` documentation no longer says `year` and
   `date_from`/`date_to` reduce what is downloaded.** They trim rows afterwards;
   `station`, `frequency` and `time_slice` decide the download.
+- **A Parquet table with several unreadable source files names all of them.** Only
+  `climate_scenarios` did; the others stopped at the first. Such a table is now one
+  conversion failure for every dataset, where `climate_scenarios` counted one per
+  file. As before, the previous Parquet file is kept.
 
 ## 0.5.1 (2026-11-08)
 

@@ -80,6 +80,20 @@ semicolon separator, the dtypes named in a **Collection**'s `_meta_parameters.cs
 **Time slice** and **Forecast run**. The module sits below every pipeline that
 reads them — the load path, the convert stage and the Databricks ingest script alike.
 
+### Table groups
+
+`tablegroups` turns a **Table group**'s files into its table: it reads and combines
+them, and gives each column one type in the whole group, the declared one or Float64
+where any file holds decimals. The caller passes the function that writes the table,
+because polars finds such a decimal only while the rows are being written. The module
+then calls that function again from the start with the wider type, so a write has to
+replace what an earlier call left. The table comes in one or more parts with the same
+columns and types. A group with unreadable files names all of them and writes nothing.
+
+What a destination needs beyond the table stays with it: for Parquet, the skip rule,
+the footer, **Staging** and removing what is **Retired**. A column that is not declared
+and is blank in a whole file still becomes text.
+
 ### Staging
 
 A failed replacement preserves the old complete target rather than leaving a
@@ -283,9 +297,14 @@ Each entry gives the problem, then what resolved it.
   rather than in **MeteoSwiss CSV**, because the dtype-drift retry is wrapped
   around them. The last kind whose conventions sat above the module that owns
   them. Resolved: `meteocsv.scan_standard_csv` is the lazy half of
-  `parse_csv_bytes`; the retry stays in the convert stage and passes the widened
-  types back in. What convert still spells out is the **Direct ZIP** kind's
-  tab-separated TXT, whose only reader it is.
+  `parse_csv_bytes`, and the retry passes the widened types back in. What convert
+  still spells out is the **Direct ZIP** kind's tab-separated TXT, whose only reader
+  it is.
+- That retry stayed in the convert stage at first, because it has to wrap the write.
+  Delta needs one too and grew another: it read every file again with a shorter look
+  ahead, so one decimal could turn a different column into text. Resolved:
+  `tablegroups` owns the retry and takes the write as a function. Parquet goes
+  through it; the Databricks ingest script does not yet.
 - The **Archive CSV** kind's member files were read in two places — `readers`
   for the load path, `convert` for the Parquet stage — each spelling out
   upstream's separator and schema window and then calling the two `meteocsv`

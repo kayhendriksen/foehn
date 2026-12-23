@@ -130,7 +130,7 @@ def test_delta_does_not_reconcile_without_authoritative_listing(tmp_path, mock_s
 
 
 def test_scan_and_collect(smn_bronze_dir):
-    from foehn.convert import load_metadata_types
+    from foehn.meteocsv import load_metadata_types
 
     csv_dir = smn_bronze_dir / "smn"
     files = sorted(csv_dir.glob("ogd-smn_*_d_recent.csv"))
@@ -146,7 +146,7 @@ def test_scan_and_collect(smn_bronze_dir):
 
 
 def test_scan_and_collect_parses_timestamps(smn_bronze_dir):
-    from foehn.convert import load_metadata_types
+    from foehn.meteocsv import load_metadata_types
 
     csv_dir = smn_bronze_dir / "smn"
     files = sorted(csv_dir.glob("ogd-smn_*_d_recent.csv"))
@@ -157,7 +157,7 @@ def test_scan_and_collect_parses_timestamps(smn_bronze_dir):
 
 
 def test_scan_and_collect_single_file(smn_bronze_dir):
-    from foehn.convert import load_metadata_types
+    from foehn.meteocsv import load_metadata_types
 
     csv_dir = smn_bronze_dir / "smn"
     files = [min(csv_dir.glob("ogd-smn_*_d_recent.csv"))]

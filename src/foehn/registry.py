@@ -31,12 +31,7 @@ from foehn.collections import (
     DatasetKind,
     kind,
 )
-from foehn.convert import (
-    convert_indoor_to_parquet,
-    convert_normals_to_parquet,
-    convert_preamble_to_parquet,
-    convert_to_parquet,
-)
+from foehn.convert import convert_normals_to_parquet, convert_to_parquet
 from foehn.downloads import (
     download_indoor_zip,
     download_normals_zip,
@@ -202,7 +197,7 @@ KINDS: dict[DatasetKind, KindSpec] = {
     ),
     DatasetKind.PREAMBLE_CSV: KindSpec(
         download=_download_csv,
-        convert=convert_preamble_to_parquet,
+        convert=convert_to_parquet,
         load=Reader(
             read_preamble,
             key_columns=("station_abbr", "variable", "gwl", "date"),
@@ -217,7 +212,7 @@ KINDS: dict[DatasetKind, KindSpec] = {
     ),
     DatasetKind.ARCHIVE_CSV: KindSpec(
         download=download_indoor_zip,
-        convert=convert_indoor_to_parquet,
+        convert=convert_to_parquet,
         load=Reader(
             read_archive,
             key_columns=("station_abbr", "reference_timestamp", "period", "scenario", "variant"),

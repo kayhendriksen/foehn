@@ -51,7 +51,7 @@ _Frame = TypeVar("_Frame", pl.DataFrame, pl.LazyFrame)
 
 # Polars names the offending column in its dtype errors. Both readers of a
 # MeteoSwiss CSV widen that column to Float64 and retry — the in-memory parse
-# here and the streaming convert in ``foehn.convert`` — so the pattern is stated
+# here and the lazy tables of ``foehn.tablegroups`` — so the pattern is stated
 # once, where the parsing rules live.
 _COL_RE = re.compile(r"at column '([^']+)'")
 
@@ -273,8 +273,8 @@ def scan_standard_csv(path: Path, *, schema_overrides: dict[str, type[pl.DataTyp
     """Lazily scan one standard MeteoSwiss CSV, without reading it.
 
     The lazy half of :func:`parse_csv_bytes`, which is the eager one. The
-    dtype-drift retry around the scan is the convert stage's: it re-runs the
-    sink, and passes the widened types back in through *schema_overrides*.
+    dtype-drift retry around the scan is :mod:`foehn.tablegroups`': it re-runs the
+    write, and passes the widened types back in through *schema_overrides*.
 
     A wider schema window than the eager path's, on purpose: a scan pays for the
     inferred rows once per file rather than holding the file, and the converter's

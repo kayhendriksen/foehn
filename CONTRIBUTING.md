@@ -97,7 +97,7 @@ way they are. In short:
 |---|---|
 | Front ends | `cli`, `mcp_server`, and the public `api` they share |
 | Routing | `registry` picks each Dataset kind's download, convert, read and Zarr path |
-| Pipelines | `downloads`, `convert`, `readers`, `grids`, `gridfiles`, `metadata` |
+| Pipelines | `downloads`, `tablegroups` (Bronze CSVs to one table), `convert`, `readers`, `grids`, `gridfiles`, `metadata` |
 | Upstream conventions | `meteocsv`, `icon`, `odim`, `assets` |
 | Infrastructure | `fetch` (every HTTP call), `transfer`, `refresh` (the order files are replaced in), `bronze` (the lock on local files), `state`, `workspace`, `zarrstore` (every Zarr store), `atomicwrite`, `_locking` |
 | Facts | `catalog`, `collections` |

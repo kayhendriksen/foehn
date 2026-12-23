@@ -107,9 +107,15 @@ MeteoSwiss's word, and foehn's. The public parameter is spelled `frequency` for
 backwards compatibility; prefer granularity everywhere else.
 _Avoid_: resolution, interval
 
+**Table group**:
+All the **Bronze** files of a tabular **Dataset** that become one table: those of
+one **Granularity** and **Time slice**, the newest complete **Forecast run**, or,
+for a **Dataset** with neither, every data file. Each column has one type across the
+whole group.
+_Avoid_: conversion group, batch, chunk (a chunk is a part of one)
+
 **Rolling group**:
-All of a **Dataset**'s `recent` or `now` files of one **Granularity**, which foehn
-converts into one table.
+A **Table group** of `recent` or `now` files.
 
 **Forecast run**:
 The `YYYYMMDDHHMM` issue time embedded in a forecast **Asset**'s filename — when
