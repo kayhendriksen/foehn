@@ -185,7 +185,8 @@ def test_what_fetches_files_leaves_replacing_them_to_refresh():
     """Downloads and grid reads say which files they want; how they are replaced is ``refresh``'s."""
     importers = {module for module, deps in _graph().items() if "refresh" in deps}
     assert importers == {"downloads", "gridfiles", "icon"}
-    # Of the transfer code, they need what a download reports and an Asset's date, not how a file is written.
+    # Of the transfer code, a download needs what it reports, not how a file is written; a grid read needs nothing.
+    assert "transfer" not in _imports("gridfiles")
     engine = {"fetch_all", "materialize_archive", "stream_to_disk", "csv_to_disk"}
     assert {path.stem for path in SRC.glob("*.py") if _names_used(path) & engine} == {"refresh"}
     assert (

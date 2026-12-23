@@ -49,7 +49,6 @@ from foehn.transfer import (
     materialize_archive,
     refuse_a_shared_directory,
     stream_to_disk,
-    upstream_revision,
 )
 from foehn.workspace import Workspace
 
@@ -229,10 +228,9 @@ def _since_instant(since: str | None) -> datetime | None:
     return cutoff
 
 
-def _changed_since(updated: str, cutoff: datetime) -> bool:
-    """Compare STAC timestamps as instants, retaining files of unknown age."""
-    revision = parse_instant(updated)
-    return revision is None or revision > cutoff
+def _changed_since(asset: Asset, cutoff: datetime) -> bool:
+    """Whether *asset* or its item was restated after *cutoff*, or does not say when."""
+    return any(moment is None or moment > cutoff for moment in (asset.updated_at, asset.item_updated_at))
 
 
 def _forget_other_sources(store: dict[str, str], wanted: list[Asset], collection_id: str) -> None:
@@ -344,7 +342,7 @@ def _replace(
 
     # A grid file is released on its own only with a date to compare: without
     # one the next refresh could not tell it from a later generation.
-    releasable = [asset.name for asset in [*csvs, *(a for a in grids if upstream_revision(a) is not None)]]
+    releasable = [asset.name for asset in [*csvs, *(a for a in grids if a.updated_at is not None)]]
     with _releasing(out_dir, releasable, first=save_etags) as finished:
         result = fetch_all(
             wanted,
@@ -425,8 +423,7 @@ def refresh(
             asset
             for asset in found.wanted
             if cutoff is None
-            or _changed_since(asset.updated, cutoff)
-            or _changed_since(asset.item_updated, cutoff)
+            or _changed_since(asset, cutoff)
             or asset.name in pending
             or not (out_dir / asset.name).exists()
         ]
@@ -582,7 +579,7 @@ def refresh_archive(
             # Outlives a repair that fails, so the next ordinary run finishes it.
             # Nothing has to clear it: publication replaces the directory it is in.
             _mark(out_dir, [asset.name])
-        return materialize_archive(asset, out_dir, fetcher=fetcher, force=True, timeout=timeout)
+        return materialize_archive(asset, out_dir, fetcher=fetcher, timeout=timeout)
 
 
 __all__ = ["Listing", "Pruner", "refresh", "refresh_archive", "refresh_to_read"]
