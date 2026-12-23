@@ -1626,7 +1626,7 @@ def test_a_killed_csv_download_resumes_where_it_stopped(tmp_path):
 import os, sys, time
 from pathlib import Path
 from foehn import refresh, registry
-from foehn.state import load_etags
+from foehn.bronze import read_pending
 from foehn.workspace import Workspace
 from tests.fakes import InMemoryFetcher, stac_item
 
@@ -1640,7 +1640,9 @@ get = fake.get
 def killed_at_the_last(url, **kwargs):
     if url == urls[-1]:
         deadline = time.monotonic() + 10
-        while set(load_etags(workspace)) != set(urls[:-1]):
+        last = urls[-1].rsplit("/", 1)[-1]
+        # Written after the ETags, so once it is there they are too.
+        while read_pending(workspace.bronze("smn")) != {last}:
             if time.monotonic() > deadline:
                 os._exit(3)
             time.sleep(0.01)
