@@ -37,6 +37,7 @@ _SNAPSHOT_STALE_AFTER = 24 * 60 * 60
 # this snapshot still running?" with a single lock file rather than one per
 # snapshot. A hold per snapshot would cost a descriptor per read, and enough
 # reads would exhaust the process's descriptors even with every Dataset closed.
+# A forked child is another process, and gets its own: see _start_afresh.
 _HOLD_ID = uuid.uuid4().hex
 
 _holds: dict[Path, IO[bytes]] = {}
@@ -48,6 +49,12 @@ _InodeKey = tuple[str, tuple[tuple[int, int], ...]]
 _reusable: dict[_InodeKey, list[Path]] = {}
 """Snapshots keyed by the inodes they link, so repeated reads share one."""
 
+_Stamp = tuple[int, int, int]
+"""A file's size, modification time and change time."""
+
+_copied: dict[Path, _Stamp] = {}
+"""What the source of each copied file looked like, for want of a link that would show it."""
+
 _made: list[Path] = []
 """Snapshot directories to remove on the way out."""
 
@@ -58,9 +65,12 @@ _users: dict[Path, int] = {}
 """How many open :func:`transient` scopes are reading through each snapshot."""
 
 _registry_lock = threading.Lock()
-"""Guards the four registries above: the MCP server reads grids from many threads."""
+"""Guards the registries above: the MCP server reads grids from many threads."""
 
 _scope = threading.local()
+
+_inherited: list[IO[bytes]] = []
+"""The parent's holds, in a forked child. Kept open: the child may be reading its parent's snapshots."""
 
 
 def _hold_id_of(snapshot: Path) -> str:
@@ -109,6 +119,23 @@ def _inode_key(out_dir: Path, files: list[Path]) -> _InodeKey | None:
         return None
 
 
+def _stamp(path: Path) -> _Stamp:
+    found = path.stat()
+    return (found.st_size, found.st_mtime_ns, found.st_ctime_ns)
+
+
+def _still_holds(link: Path, source: Path) -> bool:
+    """Whether *link*, taken from a file with *source*'s inode number, is of what *source* is now.
+
+    A hard link keeps its inode, so the number cannot pass to another file. A copy
+    leaves the original's free, and the file that replaces it can be given the same.
+    """
+    try:
+        return link.samefile(source) or _copied.get(link) == _stamp(source)
+    except OSError:
+        return False
+
+
 def take(files: list[Path], directory: Path) -> list[Path]:
     """Give the reader a set of files that cannot change underneath it.
 
@@ -148,7 +175,7 @@ def _take(files: list[Path], out_dir: Path) -> list[Path]:
     if key is not None:
         with _registry_lock:
             existing = _reusable.get(key)
-        if existing and all(link.exists() for link in existing):
+        if existing and all(_still_holds(existing[0].parent / source.name, source) for source in files):
             _claim(existing[0].parent)
             return existing
 
@@ -222,6 +249,8 @@ def _release(snapshot: Path) -> None:
                 _made.remove(snapshot)
             for key in [key for key, links in _reusable.items() if links and links[0].parent == snapshot]:
                 del _reusable[key]
+            for link in [link for link in _copied if link.parent == snapshot]:
+                del _copied[link]
         shutil.rmtree(snapshot, ignore_errors=True)
 
 
@@ -235,7 +264,11 @@ def _link_or_copy(source: Path, destination: Path) -> Path:
             source.name,
             exc,
         )
+        # Read before copying, so a source that changes meanwhile does not look like the copy.
+        stamp = _stamp(source)
         shutil.copy2(source, destination)
+        with _registry_lock:
+            _copied[destination] = stamp
     return destination
 
 
@@ -251,6 +284,7 @@ def _clean_snapshots() -> None:
         shutil.rmtree(snapshot, ignore_errors=True)
     _made.clear()
     _reusable.clear()
+    _copied.clear()
     _pinned.clear()
     _users.clear()
     for out_dir, held in _holds.items():
@@ -262,6 +296,26 @@ def _clean_snapshots() -> None:
 
 
 atexit.register(_clean_snapshots)
+
+
+def _start_afresh() -> None:
+    """Forget, in a forked child, the snapshots its parent made: they are the parent's to remove.
+
+    The child inherits the bookkeeping, and removed every snapshot in it on its own
+    exit or at the end of a transient block, while the parent was reading them.
+    """
+    global _HOLD_ID, _registry_lock  # noqa: PLW0603 - a child needs its own of both
+    # Another thread of the parent may have held it, and is not here to let go.
+    _registry_lock = threading.Lock()
+    _HOLD_ID = uuid.uuid4().hex
+    _inherited.extend(_holds.values())
+    for registry in (_holds, _reusable, _copied, _made, _pinned, _users, *getattr(_scope, "stack", ())):
+        registry.clear()
+
+
+# Windows cannot fork.
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_start_afresh)
 
 
 __all__ = ["take", "transient"]

@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -112,6 +113,66 @@ def test_reads_of_unchanged_files_share_one_snapshot(bronze):
 
     assert after.read_text() == "generation 1"
     assert first[0].read_text() == "generation 0"
+
+
+@pytest.fixture
+def no_hard_links():
+    with patch("foehn.snapshots.os.link", side_effect=OSError("not supported")):
+        yield
+
+
+@pytest.mark.usefixtures("no_hard_links")
+def test_reads_of_unchanged_files_share_one_copy(bronze):
+    """Copies stay until the process exits, so a loop would fill the disk with them."""
+    first = snapshots.take([bronze / "a.nc"], bronze)
+
+    assert snapshots.take([bronze / "a.nc"], bronze) == first
+    assert len(_found(bronze, SNAPSHOTS)) == 1
+
+
+@pytest.mark.usefixtures("no_hard_links")
+def test_a_copy_taken_in_a_transient_block_is_removed_and_made_again(bronze):
+    with snapshots.transient():
+        snapshots.take([bronze / "a.nc"], bronze)
+    assert not _found(bronze, SNAPSHOTS)
+
+    (read,) = snapshots.take([bronze / "a.nc"], bronze)
+    assert read.read_text() == "generation 0"
+
+
+def test_a_snapshot_that_somebody_deleted_is_made_again(bronze):
+    (deleted,) = snapshots.take([bronze / "a.nc"], bronze)
+    deleted.unlink()
+
+    (read,) = snapshots.take([bronze / "a.nc"], bronze)
+    assert read.read_text() == "generation 0"
+
+
+@pytest.mark.usefixtures("no_hard_links")
+@pytest.mark.parametrize(
+    ("text", "dated"), [("a longer generation 1", 0), ("generation 1", 60)], ids=["another-size", "another-date"]
+)
+def test_a_copy_is_not_reused_for_a_file_that_got_the_old_inode_number(bronze, text, dated):
+    """A hard link keeps its inode number taken; a copy leaves it free for the next file."""
+    source = bronze / "a.nc"
+    os.utime(source, (1_700_000_000, 1_700_000_000))
+    real_stat = Path.stat
+
+    def stat(self, *args, **kwargs):
+        found = real_stat(self, *args, **kwargs)
+        if self != source:
+            return found
+        fields = {name: getattr(found, name) for name in dir(found) if name.startswith("st_")}
+        return SimpleNamespace(**fields | {"st_ino": 42})
+
+    with patch.object(Path, "stat", stat):
+        (old,) = snapshots.take([source], bronze)
+        _replace(source, text)
+        os.utime(source, (1_700_000_000 + dated, 1_700_000_000 + dated))
+        (new,) = snapshots.take([source], bronze)
+
+    assert new.read_text() == text
+    assert old.read_text() == "generation 0"
 
 
 def test_two_spellings_of_a_directory_are_one(bronze):
@@ -296,3 +357,76 @@ def test_a_snapshot_that_disappears_while_old_ones_are_looked_for_is_ignored(bro
         (read,) = snapshots.take([bronze / "a.nc"], bronze)
 
     assert read.read_text() == "generation 0"
+
+
+# Forks inside a transient block after an ordinary read, and lets the child leave both
+# the block and the process. Prints what each of the two could then read.
+FORK = """
+import os, sys
+from pathlib import Path
+from foehn import snapshots
+directory = Path(sys.argv[1])
+(kept,) = snapshots.take([directory / "a.nc"], directory)
+with snapshots.transient():
+    (passing,) = snapshots.take([directory / "b.nc"], directory)
+    child = os.fork()
+    if child == 0:
+        (own,) = snapshots.take([directory / "a.nc"], directory)
+        print("child", own.read_text(), own != kept, flush=True)
+    else:
+        assert os.waitpid(child, 0)[1] == 0
+        print("parent", kept.read_text(), passing.read_text(), flush=True)
+        print("left", len(list(directory.glob(".foehn-snapshot-*"))), flush=True)
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="this platform has no fork")
+def test_a_forked_child_leaves_its_parents_snapshots_alone(bronze):
+    """The child inherited the list of what to remove, and removed files its parent was reading."""
+    (bronze / "b.nc").write_text("generation 0b")
+
+    finished = subprocess.run(  # noqa: S603 - this interpreter, running the script above
+        [sys.executable, "-c", FORK, str(bronze)], capture_output=True, text=True, timeout=60, check=False
+    )
+
+    assert finished.returncode == 0, finished.stderr
+    assert finished.stdout.splitlines() == ["child generation 0 True", "parent generation 0 generation 0b", "left 2"]
+    # Each removed its own on the way out.
+    assert not _found(bronze, SNAPSHOTS)
+    assert not _found(bronze, LOCKS)
+
+
+# Takes a snapshot, forks, and leaves only the child, as a program that goes into the
+# background does when it was not given time to clean up.
+ORPHAN = """
+import os, sys
+from pathlib import Path
+from foehn import snapshots
+directory = Path(sys.argv[1])
+(read,) = snapshots.take([directory / "a.nc"], directory)
+if os.fork():
+    os._exit(0)
+print(read, flush=True)
+sys.stdin.readline()
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="this platform has no fork")
+def test_an_old_snapshot_is_kept_while_a_child_of_its_owner_runs(bronze):
+    """The child can still be reading what its parent opened before it was forked."""
+    with subprocess.Popen(  # noqa: S603 - this interpreter, running the script above
+        [sys.executable, "-c", ORPHAN, str(bronze)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    ) as process:
+        assert process.stdout is not None
+        read = Path(process.stdout.readline().strip())
+        process.wait(timeout=30)
+        (lock,) = _found(bronze, LOCKS)
+        _age(read.parent, lock)
+
+        snapshots.take([bronze / "a.nc"], bronze)
+
+        assert read.read_text(encoding="utf-8") == "generation 0"
