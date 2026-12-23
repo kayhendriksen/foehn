@@ -69,8 +69,9 @@ def write(ds: xr.Dataset, store: Path, mode: str = "w", *, rechunk: dict[str, in
     check_target(store, mode)
     with _destination(store, mode) as path:
         ds = _sanitize_noncf_time_units(ds)
-        extends = mode not in _CREATING and _is_zarr_store(path)
-        append_dim = _plan_append(ds, path, mode) if extends else None
+        append_dim = None
+        if mode not in _CREATING and _is_zarr_store(path):
+            ds, append_dim = _plan_append(ds, path, mode)
         if rechunk:
             ds = ds.chunk(rechunk)
         _to_zarr(ds, path, mode, append_dim=append_dim)
@@ -138,6 +139,7 @@ class GrowingCube:
         if self._layout is None:
             self._layout = _Layout.of(ds)
         else:
+            ds = _on_axes(ds, self._layout.axes)
             self._layout.refuse_another(ds, source, self._store)
         position = self._axis.get(stamp)
         if position is not None:
@@ -409,8 +411,49 @@ def _along_time(ds: xr.Dataset) -> set[str]:
     return {str(name) for name, var in ds.variables.items() if "time" in var.dims}
 
 
-def _plan_append(ds: xr.Dataset, store: Path, mode: str) -> str | None:
-    """The dimension to append *ds* to *store* along, or None if it only adds variables.
+# How far apart two cell centres may lie and still be taken for one: a hundredth of
+# a cell, 10 m on the 1 km radar composites.
+_AXIS_TOLERANCE = 0.01
+
+
+def _same_axis(ours: np.ndarray, theirs: np.ndarray) -> bool:
+    """Whether two axes of cell centres belong to one grid.
+
+    Not exactly: foehn 0.5.0 left the corner of a radar grid a few metres off, and
+    its cubes are still extended. Labels and lead times have no cells, and are the
+    same or not.
+    """
+    import numpy as np
+
+    if ours.shape != theirs.shape:
+        return False
+    if ours.dtype.kind not in "iuf" or theirs.dtype.kind not in "iuf":
+        return np.array_equal(ours, theirs)
+    ours, theirs = ours.astype("float64"), theirs.astype("float64")
+    # The narrowest cell, for an axis that is not evenly spaced.
+    cell = abs(np.diff(theirs)).min() if theirs.size > 1 else 0.0
+    return bool((abs(ours - theirs) <= _AXIS_TOLERANCE * cell).all())
+
+
+def _axes(ds: xr.Dataset) -> dict[str, np.ndarray]:
+    """The coordinates that place a field, by dimension. Not time, which a store grows along."""
+    return {str(name): index.to_numpy() for name, index in ds.indexes.items() if name != "time"}
+
+
+def _on_axes(ds: xr.Dataset, held: Mapping[str, np.ndarray]) -> xr.Dataset:
+    """*ds* on the axes a store holds, where its own are the same grid. Any other axis is left to be refused.
+
+    The one place that says what the same grid is, so what follows can compare
+    exactly. Taking the store's axes also keeps it from drifting: xarray overwrites
+    them with those of whatever was appended last.
+    """
+    ours = _axes(ds)
+    same = [name for name, axis in held.items() if name in ours and _same_axis(ours[name], axis)]
+    return ds.assign_coords({name: (name, held[name], ds[name].attrs) for name in same})
+
+
+def _plan_append(ds: xr.Dataset, store: Path, mode: str) -> tuple[xr.Dataset, str | None]:
+    """*ds* as it can join *store*, and the dimension to append it along, or None if it only adds variables.
 
     Left to itself, xarray's append mode overwrites every variable the two share:
     writing January to a store of December left January alone. So a write that
@@ -419,6 +462,7 @@ def _plan_append(ds: xr.Dataset, store: Path, mode: str) -> str | None:
     change the meaning of others: a unit, or a coordinate they are placed by.
     """
     with _opened_store(store) as existing:
+        ds = _on_axes(ds, _axes(existing))
         shared = sorted((name for name in ds.variables if name in existing.variables), key=lambda n: ds[n].size)
 
         def unchanged(name: Hashable) -> bool:
@@ -435,7 +479,7 @@ def _plan_append(ds: xr.Dataset, store: Path, mode: str) -> str | None:
             resized = any(existing.sizes.get(dim, size) != size for dim, size in ds.sizes.items())
             # Smallest first, so a differing time axis settles it before any field is read.
             if not resized and all(unchanged(name) for name in shared):
-                return None
+                return ds, None
             _refuse_unless_later(ds, existing, store, unchanged)
         if garbled:
             unit = existing[garbled[0]].encoding["units"]
@@ -443,7 +487,7 @@ def _plan_append(ds: xr.Dataset, store: Path, mode: str) -> str | None:
                 f"{store.name} counts {garbled[0]!r} in {unit!r}, which cannot hold the times being written; "
                 f"they would read back wrong. {REBUILD}"
             )
-    return None if mode == "r+" else "time"
+    return ds, None if mode == "r+" else "time"
 
 
 def _refuse_moving_others(
@@ -503,23 +547,6 @@ def _refuse_unless_later(
         )
 
 
-# How far apart two cell centres may lie and still be taken for one: a hundredth of
-# a cell, 10 m on the 1 km radar composites.
-_AXIS_TOLERANCE = 0.01
-
-
-def _same_axis(ours: np.ndarray, theirs: np.ndarray) -> bool:
-    """Whether two axes of cell centres belong to one grid.
-
-    Not exactly: foehn 0.5.0 left the corner of a radar grid a few metres off, and
-    its cubes are still extended.
-    """
-    if ours.shape != theirs.shape:
-        return False
-    cell = abs(theirs[1] - theirs[0]) if theirs.size > 1 else 0.0
-    return bool((abs(ours - theirs) <= _AXIS_TOLERANCE * cell).all())
-
-
 @dataclass(frozen=True)
 class _Layout:
     """What all timesteps of a cube share, and one that is added or revised has to match.
@@ -534,11 +561,12 @@ class _Layout:
 
     @classmethod
     def of(cls, ds: xr.Dataset) -> _Layout:
-        axes = {str(name): index.to_numpy() for name, index in ds.indexes.items() if name != "time"}
-        return cls(_units(ds), _along_time(ds), axes)
+        return cls(_units(ds), _along_time(ds), _axes(ds))
 
     def refuse_another(self, ds: xr.Dataset, source: str, store: Path) -> None:
         """Raise ValueError unless *ds*, read from *source*, can share the cube in *store*."""
+        import numpy as np
+
         _refuse_other_units(ds, self.units, store)
         theirs = _Layout.of(ds)
         if theirs.fields != self.fields:
@@ -549,7 +577,7 @@ class _Layout:
             )
         for name, new in theirs.axes.items():
             held = self.axes.get(name, new)
-            if not _same_axis(new, held):
+            if not np.array_equal(new, held):
                 raise ValueError(
                     f"{source} is on another grid than {store.name}: {name} has {new.size} cells from {new[0]} "
                     f"to {new[-1]}, and {held.size} from {held[0]} to {held[-1]} in the store. {REBUILD}"

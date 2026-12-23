@@ -2153,6 +2153,7 @@ def test_a_cube_refuses_a_file_on_another_grid(tmp_path, write, other):
 @requires("xarray", "h5py", "pyproj", "zarr")
 def test_a_cube_from_before_corners_were_snapped_is_still_extended(tmp_path, hour):
     """foehn 0.5.0 left them 0.2 m and 3 m off the lattice."""
+    import xarray as xr
     import zarr
 
     store = tmp_path / "cube.zarr"
@@ -2164,6 +2165,9 @@ def test_a_cube_from_before_corners_were_snapped_is_still_extended(tmp_path, hou
     grids.cube_radar([_on_a_grid(tmp_path, hour, 9.0)], store, mode="a")
 
     assert _cube_values(store) == ([9.0] if hour == 5 else [1.0, 9.0])
+    # Where its earlier timesteps were put, whichever file came last.
+    with xr.open_zarr(store) as cube:
+        assert (cube.x.values[0], cube.y.values[0]) == (2255500.2, 1479503.0)
 
 
 @requires("xarray", "h5py", "pyproj", "zarr")

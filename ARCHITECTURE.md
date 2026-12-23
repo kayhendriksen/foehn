@@ -144,6 +144,10 @@ timestep at a time, corrects one the cube already holds, and rewrites the store 
 order when one came late. A caller sees neither the stage nor the dimension appended
 along, because passing that dimension used to skip every check.
 
+Both share one rule for the same grid: numeric axes within a hundredth of a cell are
+one, and the store keeps its own, so appends cannot make it drift. Time, labels, lead
+times and coordinates that are not axes have to be equal.
+
 A growing cube carries a record for its caller, in the store's `foehn_*` attributes.
 xarray replaces the attributes on every append, so the record goes along with each one,
 and is saved again when the block ends, also on an error or Ctrl-C. What it means is

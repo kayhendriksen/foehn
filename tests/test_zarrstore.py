@@ -316,6 +316,127 @@ def test_overwriting_one_field_does_not_move_another(tmp_path):
         assert ds.identical(on([100.0, 200.0], rain=[5.0, 6.0], snow=[7.0, 8.0]))
 
 
+# --- What passes for the same grid, in both ways of writing ---
+
+
+def _placed(when, value, dim, axis, fields=("rain",)):
+    """One timestep of *fields* along *axis*."""
+    xr = pytest.importorskip("xarray")
+    pytest.importorskip("zarr")
+    import numpy as np
+
+    ds = xr.Dataset(
+        {name: (("time", dim), np.full((1, len(axis)), value)) for name in fields},
+        {"time": [np.datetime64(f"2026-05-{when:02d}", "ns")], dim: axis},
+    )
+    ds["time"].encoding.update({"units": "days since 1961-01-01", "dtype": "int64"})
+    return ds
+
+
+def _grow_by(ds, store):
+    with zarrstore.growing(store, "a") as cube:
+        cube.put(ds, "file")
+
+
+BOTH_WAYS = pytest.mark.parametrize(
+    "extend", [lambda ds, store: zarrstore.write(ds, store, "a"), _grow_by], ids=["write", "grow"]
+)
+
+
+@BOTH_WAYS
+def test_the_store_keeps_its_axis_when_another_is_the_same_grid(tmp_path, extend):
+    """Each append used to be refused, or to leave its own axis behind, so the last file decided the grid."""
+    import xarray as xr
+
+    store = tmp_path / "x.zarr"
+    zarrstore.write(_placed(1, 1.0, "x", [500.0, 1500.0, 2500.0]), store)
+
+    # Each within 10 m of the store, and the last 18 m from the first.
+    for day, offset in ((2, 9.0), (3, -9.0)):
+        extend(_placed(day, float(day), "x", [x + offset for x in (500.0, 1500.0, 2500.0)]), store)
+
+    with xr.open_zarr(store) as ds:
+        assert ds.x.values.tolist() == [500.0, 1500.0, 2500.0]
+        assert ds.rain.values.tolist() == [[1.0] * 3, [2.0] * 3, [3.0] * 3]
+
+
+@BOTH_WAYS
+@pytest.mark.parametrize(
+    ("dim", "held", "other"),
+    [
+        ("x", [500.0, 1500.0, 2500.0], [511.0, 1511.0, 2511.0]),
+        ("x", [500.0, 1500.0, 2500.0], [500.0, 1500.0, 2511.0]),
+        ("x", [500.0], [500.1]),
+        ("height", [0.0, 1000.0, 1001.0], [0.0, 1000.0, 1001.5]),
+        ("number", [0, 1, 2], [1, 2, 3]),
+        ("model", ["a", "b"], ["a", "c"]),
+    ],
+    ids=["shifted", "stretched", "one-cell", "uneven", "members", "labels"],
+)
+def test_another_grid_is_refused(tmp_path, extend, dim, held, other):
+    import xarray as xr
+
+    store = tmp_path / "x.zarr"
+    zarrstore.write(_placed(1, 1.0, dim, held), store)
+
+    with pytest.raises(ValueError, match=r"is on another grid than|would overwrite"):
+        extend(_placed(2, 2.0, dim, other), store)
+
+    with xr.open_zarr(store) as ds:
+        assert ds[dim].values.tolist() == held
+        assert (ds.rain == 1).all()
+
+
+@BOTH_WAYS
+@pytest.mark.parametrize(("dim", "axis"), [("model", ["a", "b"]), ("number", [0, 1])])
+def test_the_same_labels_are_the_same_grid(tmp_path, extend, dim, axis):
+    import xarray as xr
+
+    store = tmp_path / "x.zarr"
+    zarrstore.write(_placed(1, 1.0, dim, axis), store)
+
+    extend(_placed(2, 2.0, dim, axis), store)
+
+    with xr.open_zarr(store) as ds:
+        assert ds.sizes["time"] == 2
+
+
+def test_lead_times_are_compared_exactly(tmp_path):
+    """A minute is less than a hundredth of the six hours between them, and another lead time all the same."""
+    import numpy as np
+
+    steps = np.array([0, 360], dtype="timedelta64[m]").astype("timedelta64[ns]")
+    store = tmp_path / "x.zarr"
+    zarrstore.write(_placed(1, 1.0, "step", steps), store)
+
+    with pytest.raises(ValueError, match="would overwrite"):
+        zarrstore.write(_placed(2, 2.0, "step", steps + np.timedelta64(1, "m")), store, "a")
+
+
+def test_a_coordinate_that_is_not_an_axis_is_compared_exactly(tmp_path):
+    store = tmp_path / "x.zarr"
+    first = _placed(1, 1.0, "x", [0.0, 1.0]).assign_coords(lat=("x", [46.0, 47.0]))
+    zarrstore.write(first, store)
+
+    with pytest.raises(ValueError, match=r"would overwrite \['lat'\]"):
+        zarrstore.write(_placed(2, 2.0, "x", [0.0, 1.0]).assign_coords(lat=("x", [46.0, 47.0001])), store, "a")
+
+
+def test_r_plus_keeps_an_axis_that_is_the_same_grid(tmp_path):
+    """So one field can be corrected without the others, or the axis, being touched."""
+    import xarray as xr
+
+    store = tmp_path / "x.zarr"
+    zarrstore.write(_placed(1, 1.0, "x", [0.0, 1.0], ("rain", "snow")), store)
+
+    zarrstore.write(_placed(1, 5.0, "x", [0.001, 1.001]), store, "r+")
+
+    with xr.open_zarr(store) as ds:
+        assert ds.x.values.tolist() == [0.0, 1.0]
+        assert (ds.rain == 5).all()
+        assert (ds.snow == 1).all()
+
+
 # --- Growing a cube ---
 
 
