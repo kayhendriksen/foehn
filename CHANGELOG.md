@@ -120,6 +120,12 @@ changes**. The same notes are published with each
 - **A radar cube refuses a file on another grid.** An append moved every earlier
   timestep onto the new file's coordinates, and a revision stored the new values
   at the old ones.
+- **An append no longer fails over, or changes, a grid that differs by rounding.**
+  `mode="a"` refused NetCDF data whose axes were not exactly the store's,
+  and a radar append replaced the cube's axes with the new file's. Axes within a
+  hundredth of a cell now count as the same grid everywhere, and the store keeps its
+  own. Radar cubes written by foehn 0.5.0 are 0.2 m and 3 m off the grid; they can
+  still be extended, and keep that offset until you rebuild them with `mode="w"`.
 - A radar cube refuses to mix products or accumulation periods, and an append no
   longer replaces a CombiPrecip timestep with one of lower quality. Both are
   recorded in the store. In a cube written before this, a timestep is protected
