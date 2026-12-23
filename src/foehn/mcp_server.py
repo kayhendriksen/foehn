@@ -25,7 +25,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field, WithJsonSchema
 
 import foehn
-from foehn import registry
+from foehn import registry, snapshots
 from foehn._urls import redact_urls
 from foehn.collections import (
     CATEGORIES,
@@ -851,7 +851,7 @@ def describe_grid(
     # The Dataset is closed before this returns and nothing derived from it
     # survives, so its read snapshot can go with it. Kept until exit, as an
     # ordinary read's must be, a server that runs for days would hold one per call.
-    with registry.transient_snapshots():
+    with snapshots.transient():
         ds = foehn.open_dataset(dataset, match=match, variables=variables, data_dir=_grid_data_dir())
         try:
             dimensions = {str(k): int(v) for k, v in ds.sizes.items()}

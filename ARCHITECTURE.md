@@ -151,6 +151,23 @@ through an injected fresh-file acquisition Adapter, single/cube selection and Za
 writing. Replacement stores are staged; append stores are updated in place. Where
 the kind has one, it also carries how matched files are stacked into a **Cube**.
 
+### Read snapshots
+
+xarray closes the files it uses least and reopens them by path, so a Dataset opened
+before a **Refresh** could go on to read the files that replaced its own. `snapshots`
+gives each grid read a **Read snapshot** instead: hard links in a directory beside the
+files, or copies where the filesystem has no hard links. Reads of the same files share
+one.
+
+`take` makes a snapshot under the lock a refresh uses. It is kept until the process
+exits, because a Dataset derived from another shares its files, and nothing says when
+the last one is done. A caller that closes everything it opened wraps the read in
+`transient`, which removes the snapshot at the end of the block; `describe_grid` in the
+MCP server and `to_zarr` do. A process that was killed leaves its snapshots behind.
+Later reads remove those once they are a day old and nobody holds the lock of the
+process that made them. A **Cube** takes no snapshot: it holds the refresh lock until
+it is written.
+
 ### Zarr store
 
 `zarrstore` owns every **Zarr store** on disk: what counts as one, what may join it,
@@ -357,6 +374,10 @@ Each entry gives the problem, then what resolved it.
   for radar cubes, and passing `append_dim=` skipped the first without saying so.
   Cube builders also had to know that the path they were given might be a stage.
   Resolved: `zarrstore` owns stores, and `grids` says what it wants written.
+- The state behind **Read snapshots**, shared by the whole process, sat among the
+  **Grid readers**, and its tests reached it through six private names. Taking one was
+  safe only under a lock that nothing asked for. Resolved: `snapshots` has two calls,
+  and takes the lock itself.
 
 ### Workspace, staging and run state
 
