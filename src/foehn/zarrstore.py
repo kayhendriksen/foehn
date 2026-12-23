@@ -1,11 +1,8 @@
 """The Zarr store: what may be written to one, and how.
 
-Everything foehn writes as Zarr goes through here, in one of two ways. :func:`write`
-takes a whole Dataset. :func:`growing` takes a cube one timestep at a time, in any
-order, and corrects a timestep it already holds. Neither asks its caller about
-stages, about what may share a store, or about the attributes xarray replaces.
-
-What the values mean is the caller's: this knows neither Dataset kinds nor files.
+Everything foehn writes as Zarr goes through here: :func:`write` takes a whole Dataset,
+:func:`growing` takes a cube one timestep at a time, in any order. Both decide what may
+share a store. What the values mean is the caller's.
 """
 
 from __future__ import annotations
@@ -33,15 +30,12 @@ if TYPE_CHECKING:
 # --- What a caller sees ----------------------------------------------------
 
 
-# Every Zarr write mode xarray accepts. Validated before anything branches on
-# it: an unrecognised value would fall through to the extending path, where it
-# could skip a file as already stored or take the in-place region update.
+# Every write mode xarray accepts. Checked first, or an unknown one would pass for an append.
 _ZARR_MODES = ("w", "w-", "a", "a-", "r+")
 ZarrMode = Literal["w", "w-", "a", "a-", "r+"]
 
 
-# The modes that build a store from nothing. The others extend one, and have to
-# reckon with what is already there.
+# The modes that build a store from nothing. The others extend one.
 _CREATING = frozenset({"w", "w-"})
 
 
@@ -108,11 +102,8 @@ class GrowingCube:
         self._store = store
         self._path = path
         self._mode = mode
-        # "w" and "w-" build a store from nothing; everything else has to reckon
-        # with what is already there.
         extending = mode not in _CREATING
-        # Read once and kept in step below, so a call costs one pass over the axis
-        # however many timesteps it revises.
+        # Read once and kept up to date by put, rather than read again for every timestep.
         self._axis, self._layout = _held(path, store) if extending else ({}, None)
         self._exists = self._layout is not None
         self.record = _read_record(path) if self._exists else {}
@@ -145,8 +136,7 @@ class GrowingCube:
         if position is not None:
             _revise_in_place(ds, self._path, position)
             return
-        # xarray replaces the store's attributes with these on every append, so they
-        # carry the record: a run killed here must not lose it for the other timesteps.
+        # xarray replaces the store's attributes on every append, so the record goes along.
         ds = _sanitize_noncf_time_units(ds.assign_attrs(self.record))
         _to_zarr(ds, self._path, self._mode, append_dim="time" if self._exists else None)
         self._axis[stamp] = len(self._axis)
@@ -160,7 +150,7 @@ class GrowingCube:
         try:
             yield
         except BaseException:
-            # What stopped it is what the caller has to hear about, Ctrl-C above all.
+            # The caller has to see what stopped it, not a failure to save the record.
             if self.record != before:
                 try:
                     _write_record(self._path, self.record)
@@ -191,11 +181,8 @@ def _write_record(path: Path, record: dict[str, Any]) -> None:
 def timestamps(ds: xr.Dataset) -> list[int]:
     """The timestamps *ds* carries, in order, as integer nanoseconds.
 
-    Normalised to one unit because the two sides of a comparison do not share
-    one: an ODIM composite opens at ``datetime64[s]`` while the same instant read
-    back out of a Zarr store is ``datetime64[ns]``. Worse, ``.tolist()`` on those
-    two returns different *types* — ``datetime`` for seconds, ``int`` for
-    nanoseconds — so they never compare equal and every timestep looks new.
+    In one unit, because a radar file opens in seconds and a store in nanoseconds, and those
+    two never compare equal.
     """
     return ds["time"].values.ravel().astype("datetime64[ns]").astype("int64").tolist()
 
@@ -215,8 +202,8 @@ REBUILD = 'Write to another store, or pass mode="w" to replace this one.'
 def _is_zarr_store(path: Path) -> bool:
     """Whether *path* is the root of a Zarr group or array, and Zarr can read it as one.
 
-    Not by a file's name, nor by what it claims to be: this is what lets
-    ``mode="w"`` delete a directory, and any folder can hold a ``zarr.json``.
+    Has to be sure, since ``mode="w"`` deletes a directory that is one. A file named
+    ``zarr.json`` is not enough.
     """
 
     def metadata(name: str) -> dict[str, Any]:
@@ -239,8 +226,7 @@ def _is_zarr_store(path: Path) -> bool:
         return True  # nothing can be written without it, so nothing is replaced either
     try:
         if kind == "group":
-            # Its own metadata is what counts. A damaged summary of its members does
-            # not make it any less of a store, and replacing it repairs that.
+            # Without the summary of its members: a store with a damaged one can be replaced.
             zarr.open_group(str(path), mode="r", use_consolidated=False)
         else:
             zarr.open_array(str(path), mode="r")
@@ -282,8 +268,7 @@ def _opened_store(store: Path, *, dask: bool = True) -> Generator[xr.Dataset]:
     import xarray as xr
 
     with warnings.catch_warnings():
-        # foehn writes consolidated metadata, but the store may be something
-        # else's. The slower path is fine here and the advice is not for us.
+        # The store may have been written by something else, without consolidated metadata.
         warnings.filterwarnings("ignore", message=".*consolidated metadata.*", category=RuntimeWarning)
         opened = xr.open_zarr(store) if dask else xr.open_zarr(store, chunks=None)
     with opened:
@@ -293,9 +278,7 @@ def _opened_store(store: Path, *, dask: bool = True) -> Generator[xr.Dataset]:
 # --- What xarray would get wrong -------------------------------------------
 
 
-# CF-compliant temporal base units that xarray/cftime can decode. Anything else
-# in a "<unit> since <ref>" string (notably "years"/"months", used by MeteoSwiss
-# climate normals) breaks CF decoding.
+# The time units xarray can decode. The climate normals use others, such as "years".
 _CF_TIME_UNITS = frozenset(
     {"microseconds", "milliseconds", "seconds", "minutes", "hours", "days", "us", "ms", "s", "min", "hr", "h", "d"}
 )
@@ -304,9 +287,7 @@ _CF_TIME_UNITS = frozenset(
 def _sanitize_noncf_time_units(ds: xr.Dataset) -> xr.Dataset:
     """Rename non-CF temporal unit attrs so the dataset can be re-decoded later.
 
-    A store written with a ``years since ...`` units attribute throws on every
-    subsequent ``xr.open_zarr``. We move such units/calendar attrs aside (raw
-    values are untouched) so the artifact opens cleanly.
+    xarray cannot open a store whose units say ``years since ...``. The values are unchanged.
     """
     for var in ds.variables.values():
         units = var.attrs.get("units")
@@ -324,9 +305,8 @@ def _sanitize_noncf_time_units(ds: xr.Dataset) -> xr.Dataset:
 def _reads_back(new: xr.Variable, stored: xr.Variable) -> bool:
     """Whether *new*'s times survive being written in the unit *stored* counts in.
 
-    xarray encodes them with the store's encoding, and where that cannot hold
-    them — five minutes, in a store counting whole days — it switches to a finer
-    unit without restating the unit in the store: 5 minutes read back as 5 days.
+    Where that unit cannot hold them, xarray switches to a finer one without saying so in
+    the store: five minutes, in a store that counts days, read back as five days.
     """
     import xarray as xr
 
@@ -350,20 +330,15 @@ def _to_zarr(
     zarr_format: int | None = None,
 ) -> None:
     """Hand *ds* to xarray. Checks nothing: what may join a store is settled before this."""
-    # Created here, at the first write, rather than by the caller up front: a
-    # refused request must not leave an empty directory behind.
+    # Not earlier: a refused write must not leave an empty directory behind.
     path.parent.mkdir(parents=True, exist_ok=True)
     with warnings.catch_warnings():
-        # xarray writes consolidated metadata by default. zarr-python 3 warns that
-        # this is outside the Zarr v3 spec, but we keep it on purpose: it's purely
-        # additive (every per-array zarr.json is still written), makes the common
-        # open_zarr() path fast and warning-free, and zarr-python reads it back
-        # natively. Suppress only that one deliberate warning — nothing else.
+        # Consolidated metadata is not in the Zarr v3 specification, but it makes opening a
+        # store fast, and the ordinary metadata is written as well.
         warnings.filterwarnings(
             "ignore",
             message="Consolidated metadata is currently not part in the Zarr format 3 specification",
         )
-        # xarray validates the mode itself; the str is passed through as given.
         zarr_mode = cast("ZarrMode", mode)
         if append_dim is not None:
             ds.to_zarr(path, mode=zarr_mode, append_dim=append_dim)
@@ -374,16 +349,15 @@ def _to_zarr(
 # --- What may share a store ------------------------------------------------
 
 
-# How MeteoSwiss writes "no dimension". Its satellite products went from the number
-# 1.0 to the text "1", so one series carries both.
+# How MeteoSwiss writes "no dimension". One satellite series can use both 1.0 and 1.
 _DIMENSIONLESS = frozenset({"1.0", "1", "-"})
 
 
 def _units(ds: xr.Dataset) -> dict[Hashable, str]:
     """The unit of each variable that states one, also where it was moved aside as non-CF.
 
-    That covers what a time counts from: every monthly grid counts "months since"
-    its own month, so two different months both read 0.
+    A time counts from its unit: the monthly grids of two months both hold 0, in "months
+    since" each its own month.
     """
     units = {name: str(var.attrs.get("units", var.attrs.get("units_noncf", ""))) for name, var in ds.variables.items()}
     return {name: "1" if unit in _DIMENSIONLESS else unit for name, unit in units.items() if unit}
@@ -392,10 +366,9 @@ def _units(ds: xr.Dataset) -> dict[Hashable, str]:
 def _refuse_other_units(ds: xr.Dataset, stored: Mapping[Hashable, str], store: Path) -> None:
     """Raise ValueError if *store* would state another unit for *ds*'s values than they are in.
 
-    xarray keeps the attributes a store has and converts nothing, so 2 cm written
-    into a store of millimetres read back as 2 mm. Numbers that state no unit are
-    refused there too. A store that states none claims nothing, and is left to be
-    extended: radar cubes written by foehn 0.5.0 are like that.
+    xarray keeps the store's unit and converts nothing, so 2 cm written into a store of
+    millimetres read back as 2 mm. Data without a unit is refused there too. A store that
+    states no unit is extended, as the radar cubes of foehn 0.5.0 have none.
     """
     ours = _units(ds)
     for name, unit in stored.items():
@@ -419,9 +392,8 @@ _AXIS_TOLERANCE = 0.01
 def _same_axis(ours: np.ndarray, theirs: np.ndarray) -> bool:
     """Whether two axes of cell centres belong to one grid.
 
-    Not exactly: foehn 0.5.0 left the corner of a radar grid a few metres off, and
-    its cubes are still extended. Labels and lead times have no cells, and are the
-    same or not.
+    Not exactly, because the radar cubes of foehn 0.5.0 are a few metres off. Labels and
+    lead times have to be equal.
     """
     import numpy as np
 
@@ -443,9 +415,8 @@ def _axes(ds: xr.Dataset) -> dict[str, np.ndarray]:
 def _on_axes(ds: xr.Dataset, held: Mapping[str, np.ndarray]) -> xr.Dataset:
     """*ds* on the axes a store holds, where its own are the same grid. Any other axis is left to be refused.
 
-    The one place that says what the same grid is, so what follows can compare
-    exactly. Taking the store's axes also keeps it from drifting: xarray overwrites
-    them with those of whatever was appended last.
+    Decides here what the same grid is, so that later checks can compare exactly. The store's
+    axes are kept because xarray would replace them with those appended last.
     """
     ours = _axes(ds)
     same = [name for name, axis in held.items() if name in ours and _same_axis(ours[name], axis)]
@@ -455,11 +426,10 @@ def _on_axes(ds: xr.Dataset, held: Mapping[str, np.ndarray]) -> xr.Dataset:
 def _plan_append(ds: xr.Dataset, store: Path, mode: str) -> tuple[xr.Dataset, str | None]:
     """*ds* as it can join *store*, and the dimension to append it along, or None if it only adds variables.
 
-    Left to itself, xarray's append mode overwrites every variable the two share:
-    writing January to a store of December left January alone. So a write that
-    would change what the store holds is refused here, before anything is
-    touched. ``r+`` exists to overwrite values, so it is refused only what would
-    change the meaning of others: a unit, or a coordinate they are placed by.
+    xarray's append mode overwrites every variable the two share, so writing January to a
+    store of December would leave January alone. A write that would change what the store
+    holds is refused here instead, before anything is touched. ``r+`` is meant to overwrite,
+    and is refused only what would change the meaning of other values.
     """
     with _opened_store(store) as existing:
         ds = _on_axes(ds, _axes(existing))
@@ -473,11 +443,9 @@ def _plan_append(ds: xr.Dataset, store: Path, mode: str) -> tuple[xr.Dataset, st
         if mode == "r+":
             _refuse_moving_others(ds, existing, store, unchanged)
         else:
-            # A dimension without coordinates has only its size to compare, and
-            # xarray writes a variable of another size without complaint: the
-            # store then no longer opens.
+            # xarray would write a variable of another size, and the store would not open again.
             resized = any(existing.sizes.get(dim, size) != size for dim, size in ds.sizes.items())
-            # Smallest first, so a differing time axis settles it before any field is read.
+            # Smallest first, so that a differing time axis settles it before fields are read.
             if not resized and all(unchanged(name) for name in shared):
                 return ds, None
             _refuse_unless_later(ds, existing, store, unchanged)
@@ -551,8 +519,7 @@ def _refuse_unless_later(
 class _Layout:
     """What all timesteps of a cube share, and one that is added or revised has to match.
 
-    xarray checks none of it. It overwrites the axes on an append, which moved
-    every earlier timestep onto the new one's grid, and ignores them on a revision.
+    xarray checks none of it: an append would move every earlier timestep to its own grid.
     """
 
     units: dict[Hashable, str]
@@ -589,10 +556,8 @@ def _held(path: Path, store: Path) -> tuple[dict[int, int], _Layout | None]:
 
     Read from *path*; *store* is what the cube is called.
 
-    Refuses an axis that repeats a timestamp. Stores written before revisions
-    were resolved per observation can hold the same instant twice — once per
-    CombiPrecip quality code — and extending one cannot tell which copy is the
-    correction. It is rebuilt, not guessed at.
+    Refuses an axis that repeats a timestamp, as an older foehn could write when a radar
+    observation had two revisions. Which one is right cannot be told from the store.
     """
     if not _is_zarr_store(path):
         return {}, None
@@ -613,20 +578,16 @@ def _held(path: Path, store: Path) -> tuple[dict[int, int], _Layout | None]:
 # --- Cubes that grow -------------------------------------------------------
 
 
-# Fixed time encoding for stacked writes. Incremental Zarr appends must share one
-# epoch — otherwise xarray re-infers per-frame units on each append and the time
-# axis is silently corrupted (e.g. 5-minute steps decoded as 5-day steps).
+# Fixed, because xarray would choose a unit for each append and the time axis would be wrong.
 _STACK_TIME_ENCODING = {"units": "seconds since 1970-01-01", "calendar": "proleptic_gregorian", "dtype": "int64"}
 
 
 def _revise_in_place(ds: xr.Dataset, store: Path, position: int) -> None:
     """Overwrite the timestep at *position* with *ds*, leaving the rest of the cube alone.
 
-    A region write rather than an append: the timestamp already exists, so
-    appending it would duplicate the axis instead of correcting it.
+    An append would add the timestamp a second time.
     """
-    # Coordinates are not part of a region write — they already exist and must
-    # not be restated.
+    # The coordinates are there already, and a region write does not take them.
     payload = ds.drop_vars([name for name in ds.coords if name in ds.variables])
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=".*consolidated metadata.*", category=RuntimeWarning)
@@ -641,11 +602,9 @@ _REORDER_BLOCK = 16
 def _restore_time_order(store: Path, stamps: list[int]) -> None:
     """Rewrite *store* in time order, if *stamps*, its axis, is out of order.
 
-    An append can only add at the end, so a timestep older than the cube's last
-    one — a backfill, or a file published late — lands after it, and selecting a
-    time range then raises. Rebuilding from the listing would lose what upstream
-    no longer holds, so the store is reordered from itself: staged, a few
-    timesteps at a time, and only when it has to be.
+    An append adds at the end, so a timestep published late lands after newer ones, and a
+    time range can no longer be selected. Rewritten from the store itself, since MeteoSwiss
+    may no longer hold the files, and a few timesteps at a time.
     """
     order = sorted(range(len(stamps)), key=stamps.__getitem__)
     if order == list(range(len(stamps))):
@@ -672,8 +631,7 @@ _ROOT_METADATA = frozenset({"zarr.json", ".zgroup", ".zattrs", ".zmetadata"})
 def _carry_over(store: Path, staged: Path) -> None:
     """Take along into *staged* what *store* holds beside the cube: other groups, or any file.
 
-    The cube is all that xarray reads from the root, and the directory is replaced
-    whole.
+    The rewritten store has only the cube, and the directory is replaced whole.
     """
     beside = [path for path in store.iterdir() if path.name not in _ROOT_METADATA and not (staged / path.name).exists()]
     if not beside:
@@ -686,9 +644,8 @@ def _carry_over(store: Path, staged: Path) -> None:
     import zarr
 
     with warnings.catch_warnings():
-        # The staged root lists its members, and these were not among them yet. The
-        # warnings are about that listing not being in the v3 specification, and
-        # about files that are not Zarr's.
+        # It warns about files that are not Zarr's, and that the v3 specification has no
+        # consolidated metadata.
         warnings.simplefilter("ignore")
         zarr.consolidate_metadata(str(staged))
 
