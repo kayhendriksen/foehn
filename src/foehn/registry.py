@@ -475,7 +475,7 @@ def write_zarr(
     to say. NetCDF has none and needs none — a multi-file ``match`` combines on
     read — so it falls through to the single write rather than raising. Which
     method, not how: what a Dataset needs doing to it on the way to a store is
-    ``grids.write_zarr``'s.
+    ``zarrstore``'s.
 
     A link is followed once, here. A cube is read back while it is extended, and
     a link pointed elsewhere meanwhile would mix one store into another.
