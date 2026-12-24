@@ -1,19 +1,8 @@
 """How MeteoSwiss writes a CSV, and everything foehn needs to read one back.
 
-The encoding fallback, the semicolon separator, the dtype overrides from a
-collection's ``_meta_parameters.csv``, the ``KEY;VALUE`` preamble, and the
-filename rules that say which station, granularity, scenario or forecast run a
-file holds. Upstream conventions, in one place, below every pipeline that reads
-them.
-
-Split out of ``foehn.convert``, which owned these *and* the Bronze → Parquet
-stage. Five modules imported that one: four of them — ``readers`` for the load
-path, ``transfer`` for one byte-level helper, ``api``, and the Databricks ingest
-script, which writes Delta and never produces a Parquet file — wanted only the
-conventions, and only ``registry`` wanted the Parquet stage. So the download
-engine depended on the Parquet converter, and so, through it, did the gridded
-read path. Nothing here knows what a Parquet file is; ``convert`` imports this
-module and not the other way round.
+The encoding, the separator, the types from a collection's ``_meta_parameters.csv``, the
+``KEY;VALUE`` preamble, and what a filename says about station, granularity, scenario or forecast
+run. Below every pipeline that reads the files, and knows nothing of Parquet.
 """
 
 from __future__ import annotations
@@ -105,14 +94,11 @@ def _scan_csv(path: Path | str, **options: object) -> pl.LazyFrame:
 
 
 _Frame = TypeVar("_Frame", pl.DataFrame, pl.LazyFrame)
-# The helpers typed with it return the kind of frame they were given. Polars'
-# methods are typed per class, and ty does not solve a constrained TypeVar
-# through them, so those returns carry a ``cast`` saying what is true.
+# The helpers typed with it return the kind of frame they were given. ty cannot follow that
+# through polars' methods, so they ``cast``.
 
-# Polars names the offending column in its dtype errors. Both readers of a
-# MeteoSwiss CSV widen that column to Float64 and retry — the in-memory parse
-# here and the lazy tables of ``foehn.tablegroups`` — so the pattern is stated
-# once, where the parsing rules live.
+# Polars names the column in its dtype errors. The parse here and the lazy tables of
+# ``foehn.tablegroups`` both widen it to Float64 and try again.
 _COL_RE = re.compile(r"at column '([^']+)'")
 
 
@@ -138,25 +124,15 @@ def decode_meteoswiss_csv(content: bytes) -> str:
 
 _UTF8_BOM = b"\xef\xbb\xbf"
 
-# Validate in 1 MiB steps rather than decoding the whole buffer: the point is to
-# confirm the bytes are UTF-8 without ever materialising the file as a str.
+# Checked in steps of 1 MiB, so that the whole file is never decoded at once.
 _UTF8_VALIDATE_STEP = 1 << 20
 
 
 def utf8_meteoswiss_csv(content: bytes) -> bytes | memoryview:
     """Return *content* as UTF-8 bytes, re-encoding only when it isn't already.
 
-    :func:`decode_meteoswiss_csv` exists to produce text. Callers that only want
-    bytes to hand to Polars were round-tripping through it — bytes → str →
-    bytes — which keeps three copies of the payload alive at once. On an 80 MB
-    CSV that measured 161 MB of transient allocation per file, and the download
-    paths run eight of these concurrently.
-
-    MeteoSwiss CSVs are usually UTF-8 (often BOM-prefixed), so the common path
-    validates incrementally and hands back a ``memoryview`` over the caller's
-    original buffer: no copy, and the BOM is skipped by slicing rather than by
-    building a new bytes object. Only genuine Windows-1252 files pay for a
-    re-encode. The returned view borrows *content*, which must outlive it.
+    Most files are UTF-8 already, and are checked without a copy. A BOM is skipped with a
+    ``memoryview`` over *content*. Files can be 80 MB with eight at a time, so copies add up.
     """
     view = memoryview(content)
     has_bom = content.startswith(_UTF8_BOM)
@@ -170,10 +146,7 @@ def utf8_meteoswiss_csv(content: bytes) -> bytes | memoryview:
         decoder.decode(b"", final=True)
     except UnicodeDecodeError:
         return content.decode("windows-1252", errors="replace").encode("utf-8")
-    # Hand back the caller's own bytes when there is nothing to strip. A
-    # memoryview is only needed to skip a BOM without copying, and it is the
-    # costlier return: io.BytesIO(bytes) shares the buffer, but wrapping a
-    # memoryview copies the whole payload.
+    # The bytes themselves if there is no BOM: io.BytesIO shares them, but copies a memoryview.
     return content if not has_bom else view
 
 
@@ -188,10 +161,6 @@ def parse_metadata_types(content: bytes | str) -> dict[str, type[pl.DataType]]:
 
     Works with both raw bytes (in-memory) and string content.
     Returns an empty dict if the expected columns are missing.
-
-    Public because the in-memory load path crosses this seam for it: schema
-    inference from a collection's ``_meta_parameters.csv`` is one rule, and a
-    name-mangled import was hiding that it is part of this module's interface.
     """
     try:
         if isinstance(content, str):
@@ -219,11 +188,9 @@ def load_metadata_types(csv_dir: Path) -> dict[str, type[pl.DataType]]:
     Returns an empty dict if no metadata file is found or if the expected
     columns (``parameter_shortname``, ``parameter_datatype``) are missing.
 
-    The file-based counterpart to :func:`parse_metadata_types`, and public for
-    the same reason: the Databricks ingest script reads it across this seam.
+    Reads a file for :func:`parse_metadata_types`.
     """
-    # sorted(): glob order is filesystem-dependent, so an unsorted [0] picks
-    # arbitrarily when a collection ships more than one metadata file.
+    # Sorted, since the order of glob depends on the filesystem.
     meta_files = sorted(csv_dir.glob("*_meta_parameters.csv"))
     if not meta_files:
         return {}
@@ -238,8 +205,7 @@ def load_metadata_types(csv_dir: Path) -> dict[str, type[pl.DataType]]:
 def csv_columns(content: bytes | memoryview) -> list[str] | None:
     """The column names in a CSV's header, or None if it cannot be read.
 
-    The header line alone is parsed: wrapping the whole payload to read one line
-    costs a copy of the entire file.
+    Parses only the header line, since wrapping the whole payload would copy it.
     """
     data = content if isinstance(content, bytes) else bytes(content)
     end = data.find(b"\n")
@@ -262,30 +228,23 @@ def parse_csv_bytes(
             callers can pass a zero-copy view from ``utf8_meteoswiss_csv``.
         metadata_types: Optional parameter→dtype mapping from metadata.
         wanted_columns: Only parse these columns (intersected with the file's own
-            header, so a station missing one is not an error — the diagonal concat
-            fills it with nulls exactly as before). A station file is ~42 columns
-            and a typical query wants two or three, so skipping the rest cuts both
-            parse time and, far more importantly, the frame retained per station
-            while the whole matched set is assembled.
+            header, so a station can lack one). A station file has ~42 columns and most queries
+            want two or three, which saves time and much memory.
 
     Returns:
         Parsed Polars DataFrame.
     """
-    # Polars reads a bytes object without copying it and strips any UTF-8 BOM
-    # itself; a memoryview has to be materialised once, here rather than per read.
+    # Polars reads bytes without a copy, but has to copy a memoryview. Once here, not per read.
     data = content if isinstance(content, bytes) else bytes(content)
 
     header = csv_columns(data) if metadata_types or wanted_columns else None
 
-    # Intersect in header order. Falling back to "everything" when nothing matches
-    # keeps read_csv(columns=[]) — which is an error — off the table.
+    # In header order. Everything if nothing matches, since read_csv(columns=[]) is an error.
     use_columns: list[str] | None = None
     if wanted_columns and header is not None:
         use_columns = [c for c in header if c in wanted_columns] or None
 
-    # Build per-file overrides by matching CSV columns to metadata types. Restricted
-    # to the columns actually being read: polars rejects an override naming a column
-    # that the projection excluded.
+    # Only for the columns being read: polars refuses an override for any other.
     overrides: dict[str, type[pl.DataType]] = {}
     if metadata_types and header is not None:
         for col in use_columns if use_columns is not None else header:
@@ -304,9 +263,8 @@ def parse_csv_bytes(
             )
             break
         except (pl.exceptions.ComputeError, pl.exceptions.SchemaError) as exc:
-            # Widen the column polars blamed and parse again. One already forced
-            # to Float64 can't be widened further, and one that isn't being read
-            # would be rejected as an override.
+            # Widen the column polars named and parse again. One that is Float64 already, or that
+            # is not being read, cannot be.
             bad_col = column_from_dtype_error(str(exc))
             if bad_col is None or overrides.get(bad_col) == pl.Float64:
                 raise
@@ -319,9 +277,8 @@ def parse_csv_bytes(
 def _with_typed_timestamp(frame: _Frame) -> _Frame:
     """Give a file with a header and no rows the timestamp type its siblings have.
 
-    With no date to recognise, polars reads the column as text. Stacked with a
-    station that has readings, that turned every timestamp of the table into
-    text; on its own, it failed the first calendar filter.
+    With no date to go by, polars reads the column as text, and so would every station it is
+    stacked with.
     """
     timestamp = pl.col("^reference_timestamp$").cast(pl.Datetime("us"), strict=False)
     return cast("_Frame", frame.with_columns(timestamp))
@@ -330,13 +287,10 @@ def _with_typed_timestamp(frame: _Frame) -> _Frame:
 def scan_standard_csv(path: Path, *, schema_overrides: dict[str, type[pl.DataType]] | None = None) -> pl.LazyFrame:
     """Lazily scan one standard MeteoSwiss CSV, without reading it.
 
-    The lazy half of :func:`parse_csv_bytes`, which is the eager one. The
-    dtype-drift retry around the scan is :mod:`foehn.tablegroups`': it re-runs the
-    write, and passes the widened types back in through *schema_overrides*.
+    The lazy counterpart of :func:`parse_csv_bytes`. :mod:`foehn.tablegroups` retries with wider
+    types, passed in as *schema_overrides*.
 
-    A wider schema window than the eager path's, on purpose: a scan pays for the
-    inferred rows once per file rather than holding the file, and the converter's
-    groups are whole historical series.
+    Infers types from more rows than the eager path, which costs little in a scan.
     """
     overrides: dict[str, type[pl.DataType]] = {}
     has_rows = True
@@ -365,9 +319,7 @@ def read_metadata_csv(path: Path) -> pl.DataFrame:
 def parse_forecast_points(content: bytes) -> pl.DataFrame:
     """Read forecast_local's ``_meta_point.csv`` as text, every column a string.
 
-    Strings so the lookup compares like with like: ``postal_code`` is empty for
-    every point that is not a postal code centre, which the sample window would
-    otherwise read as nulls and then integers depending on row order.
+    ``postal_code`` is empty for many points, so its inferred type would depend on row order.
     """
     return _read_csv(decode_meteoswiss_csv(content).encode("utf-8"), separator=";", infer_schema_length=0)
 
@@ -378,11 +330,9 @@ _NORMALS_EN_FILENAME = re.compile(r"^climate-reports-normtables_([^_]+)_(\d{4}-\
 def read_normals_txt(path: Path, *, with_identity: bool = False) -> pl.DataFrame:
     """Read one Direct ZIP climate-normal table from Bronze.
 
-    Per-file Parquet keeps the source filename, so its existing schema is left
-    alone. A combined table requests *with_identity*: its English source's
-    filename and preamble supply the parameter, unit and normal period that the
-    station rows cannot identify on their own. Refuse an unfamiliar identity
-    rather than silently publishing values without their measurement context.
+    One Parquet file per source needs no more than the columns. A combined table asks for
+    *with_identity*, which adds the parameter, unit and normal period from the filename and
+    preamble, and refuses a file where they cannot be read.
     """
     frame = _read_csv(
         path,
@@ -405,8 +355,7 @@ def read_normals_txt(path: Path, *, with_identity: bool = False) -> pl.DataFrame
     parts = header.rsplit(" / ", 2)
     if len(parts) != 3 or not parts[1].strip() or parts[2] != f"Normals {period}":
         raise ValueError(f"Cannot identify unit and normal period in {path.name!r}.")
-    # The published files include blank tab-delimited rows. Drop only rows
-    # without any source value before identity literals would make them nonempty.
+    # The files contain blank rows. Dropped before the identity columns fill them.
     return frame.filter(~pl.all_horizontal(pl.all().is_null())).with_columns(
         pl.lit(parameter).alias("parameter"),
         pl.lit(parts[1].strip()).alias("unit"),
@@ -437,9 +386,7 @@ def add_forecast_local_timestamp(frame: _Frame) -> _Frame:
 def derive_timestamp(frame: _Frame, dataset: str) -> _Frame:
     """Give *frame* a ``reference_timestamp`` if its kind has to derive one.
 
-    A no-op for every kind whose files carry the column already, so callers make
-    the call unconditionally instead of asking which dataset they hold. Works on
-    a LazyFrame or a DataFrame.
+    Does nothing for the other kinds, so callers need not ask. Takes a LazyFrame or a DataFrame.
     """
     if kind(dataset) not in DERIVED_TIMESTAMP_KINDS:
         return frame
@@ -455,9 +402,8 @@ FORECAST_JOIN_KEYS = ("point_id", "point_type_id", "Date")
 def _under_its_parameter(frame: _Frame, filename: str) -> _Frame:
     """Name a forecast file's extra columns after its parameter: ``flag`` becomes ``flag_tre200h0``.
 
-    Every file of a run can carry a column of that name, and says something else
-    with it. Renamed in each file rather than where two of them clash, so a
-    column's name does not depend on which other files are joined.
+    Every file of a run can have such a column, with its own meaning. Always renamed, so that a
+    column's name does not depend on which files are joined.
     """
     parameter = forecast_parameter_from_filename(filename)
     columns = frame.collect_schema().names()
@@ -470,14 +416,9 @@ def _under_its_parameter(frame: _Frame, filename: str) -> _Frame:
 def join_forecast_frames(frames: Sequence[_Frame], filenames: Sequence[str]) -> _Frame:
     """Join one Forecast run's per-parameter files: a row per point and time.
 
-    Shared by the load path, the Parquet converter and the Delta ingestion.
-    Stacked, every row held a single parameter and ~23 rows described each
-    point-hour. A full join keeps a point-time that one file lacks, and stays
-    lazy for LazyFrames — the explicit form of ``pl.concat(how="align")``, which
-    picks its keys from whatever columns the frames happen to share. A
-    ``reference_timestamp`` the per-file scan derived is dropped and derived
-    once on the result, so it is neither a join key nor duplicated. *filenames*
-    are the frames' own, in the same order: they say which parameter each holds.
+    Shared by loading, Parquet and Delta. A full join keeps a point and time that one file lacks,
+    and stays lazy for LazyFrames. ``reference_timestamp`` is dropped from each file and derived
+    once at the end. *filenames*, in the order of the frames, say which parameter each holds.
     """
     keys = list(FORECAST_JOIN_KEYS)
     stripped = [
@@ -491,9 +432,8 @@ def join_forecast_frames(frames: Sequence[_Frame], filenames: Sequence[str]) -> 
 def combine_frames(frames: Sequence[_Frame], dataset: str, filenames: Sequence[str]) -> _Frame:
     """Combine one group's per-file frames into the group's table.
 
-    Shared by the Parquet converter and the Delta ingestion script, which must
-    agree on the shape: a forecast run's files are columns of one table and are
-    joined, every other kind's files are rows and are stacked.
+    Shared by Parquet and Delta. A forecast run's files are columns of one table and are joined.
+    Every other kind's are rows and are stacked.
     """
     if kind(dataset) is DatasetKind.FORECAST_CSV:
         return join_forecast_frames(frames, filenames)
@@ -503,9 +443,8 @@ def combine_frames(frames: Sequence[_Frame], dataset: str, filenames: Sequence[s
 def source_columns_for(dataset: str) -> set[str]:
     """Extra source columns :func:`derive_timestamp` needs, beyond what was asked for.
 
-    An explicit ``columns=`` narrows the parse to bound memory, so anything the
-    derivation reads has to survive that projection — dropping ``Date`` leaves a
-    forecast frame with no timestamp to filter or sort on.
+    An explicit ``columns=`` narrows the parse, and without ``Date`` a forecast frame would have no
+    timestamp.
     """
     return {"Date"} if kind(dataset) in DERIVED_TIMESTAMP_KINDS else set()
 
@@ -527,9 +466,8 @@ def group_csv_paths(csv_files: list[Path], collection_key: str) -> dict[tuple[st
         csv_files = [path for path in csv_files if indoor_station(path.name) is not None]
     groups: dict[tuple[str, ...], list[Path]] = {}
 
-    # No granularity in the filename at all (forecast_local's vnut12.lssw.* names,
-    # climate_scenarios). Returning early also avoids slicing off a prefix these
-    # names do not carry, which would chop arbitrary characters off the stem.
+    # No granularity in the filename (forecast_local, climate_scenarios), nor the prefix that is
+    # removed below.
     if kind(collection_key) in NO_GRANULARITY_KINDS:
         if kind(collection_key) is DatasetKind.FORECAST_CSV:
             csv_files = _newest_forecast_run(csv_files)
@@ -547,12 +485,9 @@ def group_csv_paths(csv_files: list[Path], collection_key: str) -> dict[tuple[st
 def _newest_forecast_run(csv_files: list[Path]) -> list[Path]:
     """Keep the newest complete Forecast run's files out of everything Bronze holds.
 
-    Bronze can hold more than one run, and their files share points and times:
-    the group is joined on those, so two runs would collide on every parameter
-    column. *Complete*, not newest outright: a file that fails to download is
-    counted rather than fatal, so the newest run on disk can be partial, and
-    joined as it stands it became a table missing those parameters. The newest
-    complete run is also what the download fetches and ``foehn.load`` returns.
+    Bronze can hold several runs, which cannot be joined: they share points and times. The newest
+    can be partial, after a failed download. The newest complete one is also what the download
+    fetches and ``foehn.load`` returns.
     """
     newest = newest_complete_run(forecast_run_from_filename(path.name) for path in csv_files)
     if newest is None:
@@ -566,9 +501,7 @@ _INDOOR_TIME_COLS = ["time.yy", "time.mm", "time.dd", "time.hh"]
 class _IndoorCsvOptions(TypedDict):
     """How MeteoSwiss writes the indoor archive's member CSVs.
 
-    A TypedDict rather than a plain dict so the two ``**`` unpackings below stay
-    checked: a plain one widens every value to the union of all of them, and
-    ``separator=`` then looks like it might be handed an ``int``.
+    A TypedDict, so that the type checker can check the two ``**`` unpackings below.
     """
 
     separator: str
@@ -589,10 +522,7 @@ def indoor_station(filename: str) -> str | None:
     """Whose data an indoor archive member is, or None if it is not data at all.
 
     Data files are ``{station}_{period}_{scenario}_{variant}`` with a 4-digit
-    year as the period; the archive ships a metadata CSV alongside them. Both
-    callers ask this before reading — the load path to skip a station it was not
-    asked for, the convert stage to count what it skipped — so it is one
-    question, asked of the name, and not a by-product of parsing the file.
+    year as the period. The archive has a metadata CSV beside them.
     """
     parsed = _parse_indoor_filename(filename)
     return None if parsed is None else parsed[0]
@@ -719,8 +649,7 @@ def parse_climate_scenarios_csv(content: bytes | str, filename: str) -> pl.DataF
 def _climate_scenarios_preamble_lines(path: Path) -> int:
     """Count the metadata preamble lines before the ``DATE;`` header.
 
-    Reads the file line by line and stops at the header, so a file of any size
-    costs only its preamble — the whole point of not slurping it into memory.
+    Stops at the header, so the size of the file does not matter.
     """
     with path.open("rb") as fh:
         for i, raw in enumerate(fh):
@@ -732,9 +661,8 @@ def _climate_scenarios_preamble_lines(path: Path) -> int:
 def scan_climate_scenarios_csv(path: Path) -> pl.LazyFrame:
     """Lazily scan a CH2025 climate-scenario CSV, skipping its metadata preamble.
 
-    ``skip_lines`` (not ``skip_rows``) matches how the preamble is counted: raw
-    newlines, ignoring CSV quoting, so a stray quote in a metadata value can't
-    shift the header offset.
+    ``skip_lines`` and not ``skip_rows``, which minds CSV quoting: a stray quote in the preamble
+    would shift the header.
     """
     station, variable, gwl = _parse_climate_scenarios_filename(path.name)
     lf = _scan_csv(

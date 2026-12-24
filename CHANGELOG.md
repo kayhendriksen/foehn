@@ -238,6 +238,11 @@ changes**. The same notes are published with each
   (`dkl010z0` in `smn`) holds such values in November 2009. A column now has one type
   in every chunk. To correct an existing `smn_t_historical` table, run the historical
   ingest again.
+- **A forked process no longer removes grid files its parent is reading.** After
+  `open_dataset`, a child made with `os.fork()` deleted the parent's read snapshots
+  when it exited normally, and the parent's next read failed.
+- Where the filesystem has no hard links, a grid file that MeteoSwiss replaced could be
+  read as the old one, if the new file was given the old one's inode number.
 - **The Delta ingest types columns as `foehn to-parquet` does.** When one column of a
   table held unexpected decimals, another without a declared type could become text.
 - **A Parquet or Delta table with several unreadable source files names all of them.**

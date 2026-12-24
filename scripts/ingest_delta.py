@@ -1,23 +1,15 @@
 """Ingest MeteoSwiss CSVs directly into Delta tables via Polars + Spark.
 
-Reads bronze CSV files from a Unity Catalog Volume. foehn.tablegroups turns each
-group into one lazy table, which is collected with engine="streaming" to keep peak
-memory low — even for collections that exceed RAM (e.g. SMN historical ~20 GB of
-10-minute data).
+Reads Bronze CSVs from a Unity Catalog Volume. foehn.tablegroups turns each group into one lazy
+table, which is collected with engine="streaming" to save memory (SMN's historical 10-minute data
+is ~20 GB), passed to Spark through Arrow and written to a Delta table.
 
-The resulting DataFrame is converted to a Spark DataFrame via Arrow
-(zero-copy) and written to a Delta table.  The historical time slice is
-only ingested in historical mode (``--historical``), where station files of
-the large collections are chunked so that each Arrow→Spark transfer stays
-manageable; the daily pass leaves those tables alone.
+Historical tables are only ingested with ``--historical``, the large ones in chunks. The daily pass
+leaves them alone. Column comments come from the English descriptions in _meta_parameters.csv.
 
-After writing each table, column comments are set from the English
-metadata descriptions in _meta_parameters.csv.
-
-A table is replaced only once all of its input has been read and written:
-chunked groups are built in a staging table first. A failed table is counted
-apart from one that simply had no input, and any failure makes the script exit
-non-zero, so a scheduled run cannot report success over stale tables.
+A table is replaced only once all of its input has been read and written: chunked groups are built
+in a staging table first. Any failure makes the script exit non-zero, so that a scheduled run
+cannot report success over stale tables. A table without input is counted, and is no failure.
 
 Run by the Databricks job after foehn finishes downloading.
 
@@ -81,7 +73,7 @@ class Tally:
 
 
 def _report_failure(name: str, exc: Exception) -> None:
-    """Name the table and the reason: the exception type alone said nothing."""
+    """Name the table and the reason."""
     print(f"  FAIL {name:25s}   {type(exc).__name__}: {exc}", flush=True)
 
 
@@ -101,20 +93,17 @@ _DELTA_INVALID_NAME_CHARACTERS = frozenset(" ,;{}()\n\t=")
 def _needs_column_mapping(columns: Iterable[str]) -> bool:
     """Whether a table with these columns can only be written with Delta column mapping.
 
-    The climate normals publish ``Altitude [m asl]``, ``CH coordinates`` and
-    ``Reference period``, and Delta refuses those names outright — so that table
-    was never written, and since a failed table fails the run, the daily ingest
-    exited 1 over it. Renaming them would part Delta from the Parquet and load
-    paths, which publish the same names; mapping by name keeps them. Applied only
-    where a name needs it, because it raises the table's reader protocol.
+    Delta refuses names such as ``Altitude [m asl]``, which the climate normals have. Mapping
+    columns by name keeps them the same as in Parquet and ``foehn.load``. Only where needed, since
+    it raises the table's reader protocol.
     """
     return any(_DELTA_INVALID_NAME_CHARACTERS & set(name) for name in columns)
 
 
 def _write_to_delta(spark: SparkSession, polars_df: pl.DataFrame, table: str, mode: str = "overwrite") -> None:
     """Convert a Polars DataFrame to Spark via Arrow and write to a Delta table."""
-    # foehn's timestamps are UTC and do not say so. Spark reads one that does not in
-    # the session's time zone, and stored another instant wherever that is not UTC.
+    # foehn's timestamps are UTC without saying so, and Spark would read them in the session's time
+    # zone.
     polars_df = polars_df.with_columns(cs.datetime(time_zone=None).dt.replace_time_zone("UTC"))
     spark_df = spark.createDataFrame(polars_df.to_arrow())
     writer = spark_df.write.mode(mode)
@@ -130,11 +119,8 @@ def _write_to_delta(spark: SparkSession, polars_df: pl.DataFrame, table: str, mo
 def _staging_table(table: str) -> str:
     """A sibling, unique to this run, that a chunked group is built in before it replaces *table*.
 
-    Unique because two overlapping ingests shared one fixed name: each
-    overwrote, appended to, published and dropped the other's chunks, and both
-    reported a table neither had built. A run killed outright leaves its own
-    ``<table>__foehn_staging_<id>`` behind; nothing publishes it, and it can be
-    dropped by hand.
+    Unique, so that two overlapping ingests do not mix. A run that is killed leaves its own
+    ``<table>__foehn_staging_<id>`` behind, which can be dropped by hand.
     """
     return f"{table[:-1]}__foehn_staging_{uuid.uuid4().hex[:12]}`"
 
@@ -152,9 +138,7 @@ def _publish_staged(spark: SparkSession, staging: str, table: str) -> None:
 def _write_group(spark: SparkSession, group: TableGroup, table: str, *, chunk_size: int | None) -> None:
     """Replace *table* with *group*'s, built in a staging table when it takes several chunks.
 
-    Overwriting the published table with the first chunk and appending the rest left
-    only the chunks done so far behind whenever a later one failed, with the previous
-    complete table already gone.
+    Written straight to *table*, a chunk that failed would leave only those before it.
     """
     if chunk_size is None or len(group.files) <= chunk_size:
 
@@ -214,11 +198,9 @@ def _apply_column_comments(spark: SparkSession, table: str, csv_dir: Path) -> No
         if not shortname or not desc_en or shortname not in table_cols:
             continue
         comment = f"{desc_en} [{unit}]" if unit else desc_en
-        # Escape backslashes before quotes — a trailing ``\'`` in the metadata
-        # would otherwise escape the escape and close the SQL string literal.
+        # Backslashes before quotes, or one at the end would escape the closing quote.
         comment_escaped = comment.replace("\\", "\\\\").replace("'", "\\'")
-        # A backtick inside a quoted identifier is written twice; one of its own
-        # closed the identifier early. The name comes from upstream's CSV header.
+        # A backtick in a quoted identifier is written twice. The name comes from upstream.
         column = shortname.replace("`", "``")
         with contextlib.suppress(Exception):
             spark.sql(f"ALTER TABLE {table} ALTER COLUMN `{column}` COMMENT '{comment_escaped}'")
@@ -260,9 +242,8 @@ def _ingest_metadata(
 def _retire_delta(spark: SparkSession, key: str, csv_dir: Path, catalog: str, schema: str) -> Tally:
     """Empty retired rolling tables in the pipeline's managed table namespace.
 
-    Keep schemas, comments and grants so consumers can still query an empty
-    table. Only exact dataset/frequency/rolling-slice names qualify; metadata,
-    historical tables, temporary views and unrelated names are untouched.
+    Emptied and not dropped, so that queries, comments and grants still work. Only exact
+    dataset/frequency/rolling-slice names qualify, and nothing else is touched.
     """
     candidates = [(frequency, time_slice) for frequency in GRANULARITY_LABELS for time_slice in ROLLING_TIME_SLICES]
     retired = retired_groups(csv_dir, key, candidates)
@@ -317,9 +298,8 @@ def _ingest_collection(
         table = f"{catalog}.{schema}.`{group.name}`"
 
         if "historical" in group.key and not historical:
-            # A backfill leaves these in Bronze, and the daily pass must not
-            # rebuild them every day — SMN's alone is ~20 GB of 10-minute
-            # values, read in one piece because only --historical chunks it.
+            # Not every day: a backfill leaves these in Bronze, and SMN's alone is ~20 GB, which
+            # only --historical reads in chunks.
             print(f"  --  {group.name:25s}   skipped (historical; ingested by --historical)", flush=True)
             tally.skipped += 1
             continue
@@ -342,9 +322,8 @@ def _ingest_collection(
 
 RADAR_COLLECTIONS = ("radar_precip", "radar_hail")
 
-# The product prefix of a radar filename, matched in either case and reported in
-# upper case: MeteoSwiss names the files ``cpc2630112000_00060.001.h5``, so an
-# uppercase-only pattern matched nothing and every product came back empty.
+# The product at the start of a radar filename. MeteoSwiss writes it in lower case
+# (``cpc2630112000_00060.001.h5``), and it is reported in upper case.
 RADAR_PRODUCT_PATTERN = "^[A-Za-z]+"
 
 
@@ -396,9 +375,8 @@ def _ingest_radar(
 
         view = f"_{key}_new"
         new_df.createOrReplaceTempView(view)
-        # WHEN MATCHED: pick up reanalysis overwrites (local mtime bumped, row should too),
-        # and rows whose product an earlier version left empty — it matched only
-        # uppercase names, and MeteoSwiss's are lowercase.
+        # WHEN MATCHED: reanalysis overwrites, and rows whose product an earlier version left empty.
+        #
         # The interpolated names are not user-controlled SQL: `table` is built from
         # `cat`/`sch`, which both passed _validate_identifier (alphanumerics, underscore,
         # hyphen; backtick-quoted), and from `key`, which the caller constrains to
@@ -458,9 +436,7 @@ def _ingest_climate_normals(spark: SparkSession, bronze_base: Path, catalog: str
 def _chunk_size(value: str) -> int:
     """``--chunk-size``, refused below 1 before Spark starts or a table is touched.
 
-    Zero stopped ``range()`` part-way through a run, and a negative size skipped
-    the chunk loop and went straight to publishing a staging table it had never
-    written.
+    Zero would stop the run part-way, and a negative size would publish an empty staging table.
     """
     size = int(value)
     if size < 1:

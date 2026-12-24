@@ -1,14 +1,7 @@
 """The three tabular read paths, and the query they all take.
 
-These readers depend on ``assets``, ``archives``, ``meteocsv`` and ``fetch``,
-never on ``api``, so they sit *below* :mod:`foehn.registry` and
-:class:`~foehn.registry.KindSpec` can carry a ``load`` adapter beside its
-``download`` and ``convert`` ones.
-
-Each :class:`Reader` fetches, parses and then finishes its frame: the filters
-that apply uniformly — ``drop_null``, ``columns``, ``sort``, ``limit`` and the
-calendar predicates — run in :meth:`Reader.finish`, so ``registry.load`` hands
-back a complete one.
+Below :mod:`foehn.registry`, whose rows carry them. Each :class:`Reader` fetches and parses, and
+:meth:`Reader.finish` applies the filters that are the same for every kind.
 """
 
 from __future__ import annotations
@@ -53,9 +46,7 @@ SORT_ORDERS = ("asc", "desc")
 class Filters:
     """One load query, normalised.
 
-    The filter arguments are packed once, behind the public keyword signature, so
-    the readers take one parameter and station/granularity normalisation happens
-    in one place.
+    Station and granularity codes are normalised here.
     """
 
     stations: frozenset[str] | None = None
@@ -101,8 +92,7 @@ class Filters:
     ) -> Filters:
         """Normalise the public keyword arguments into one value.
 
-        An empty list means "no filter", not "match nothing" — the latter is
-        never what a caller wants.
+        An empty list means "no filter", not "match nothing".
         """
         filters = cls(
             stations=_lower_set(station),
@@ -148,8 +138,7 @@ class Filters:
 def _lower_set(value: str | list[str] | None) -> frozenset[str] | None:
     if not value:
         return None
-    # Stripped: MeteoSwiss's station tables pad some codes ("NABZUE "), and a
-    # code read from ``stations()`` has to match the item it names.
+    # Stripped, since MeteoSwiss pads some codes in its station tables ("NABZUE ").
     return frozenset(v.strip().lower() for v in ([value] if isinstance(value, str) else value))
 
 
@@ -164,9 +153,8 @@ def _as_tuple(value: str | int | Iterable[str] | Iterable[int] | None) -> tuple[
 def _parse_date_bound(value: str | None, label: str, *, bare_day: time) -> datetime | None:
     """Parse an ISO date or datetime as UTC without an offset, as the timestamps are.
 
-    A day on its own, in any ISO spelling, means all of it, so it is read at
-    *bare_day*. Read at midnight, a ``date_to`` dropped every hourly and 10-minute
-    reading of the day it names.
+    A day on its own means all of it, so it is read at *bare_day*: midnight would cut off the
+    readings of a ``date_to`` day.
     """
     if value is None:
         return None
@@ -190,12 +178,8 @@ class ReadAdapter(Protocol):
 def _require_columns(available: Iterable[str], names: Iterable[str], label: str) -> None:
     """Raise ValueError naming any of *names* that are not among the *available* columns.
 
-    Silently ignoring an unknown column turns a mistyped MeteoSwiss shortcode
-    (``tre200dO`` for ``tre200d0``) into a plausible-looking wrong answer: the
-    ``columns`` filter returns only the always-kept key columns, and
-    ``drop_null`` keeps every null row it was asked to remove. Both are worth an
-    error, especially on the MCP surface where the caller is an LLM guessing
-    parameter names.
+    Ignored, a mistyped shortcode (``tre200dO`` for ``tre200d0``) would give an answer that looks
+    right: only the key columns, or every row ``drop_null`` should have removed.
     """
     known = set(available)
     missing = [n for n in names if n not in known]
@@ -219,10 +203,7 @@ def _require_filter_columns(available: Iterable[str], filters: Filters) -> None:
 class Reader:
     """How one tabular :class:`~foehn.collections.DatasetKind` becomes a DataFrame.
 
-    Constructed in :data:`~foehn.registry.KINDS`, exactly as
-    :class:`~foehn.grids.GridReader` is. ``key_columns`` and ``sort_column`` are
-    facts about the frame a reader produces, so they are here rather than on
-    :class:`~foehn.registry.KindSpec`, and the reader finishes its own frame.
+    Constructed in :data:`~foehn.registry.KINDS`.
     """
 
     read: ReadAdapter
@@ -237,12 +218,9 @@ class Reader:
     def finish(self, df: pl.DataFrame, filters: Filters) -> pl.DataFrame:
         """Apply the row/column filters that are the same for every kind.
 
-        Uniform, which is why it is one method rather than part of each
-        ``read``: ``read_standard`` applies the time filters per CSV to bound
-        peak memory, and everything else happens once, here, on the concatenated
-        frame. ``drop_null`` deliberately runs only here — a frame missing that
-        column keeps every row, while after a diagonal concat the column exists
-        as null across those rows and they are dropped.
+        ``read_standard`` has applied the time filters per file already, to save memory.
+        ``drop_null`` runs only here, once the frames are stacked: a file without that column
+        keeps its rows, and stacking fills them with nulls.
         """
         df = apply_time_filters(df, filters)
         if filters.drop_null:
@@ -266,22 +244,16 @@ class Reader:
 def apply_time_filters(df: pl.DataFrame, filters: Filters) -> pl.DataFrame:
     """Apply the timestamp row predicates, on one parsed CSV or on the concatenation.
 
-    ``read_standard`` runs these on each CSV as it is parsed, instead of only on
-    the concatenated result. These are all per-row predicates, so filtering early
-    is equivalent — but it bounds peak memory by the largest single station file
-    rather than by the whole matched set. ``drop_null`` deliberately stays in the
-    post-filter: a frame missing that column keeps every row here, while after a
-    diagonal concat the column exists as null across those rows and they are
-    dropped.
+    ``read_standard`` runs these on each CSV as it is parsed. They look at one row at a time, so
+    the result is the same, and memory use stays at the largest file and not the whole set.
     """
     ts = "reference_timestamp"
     if filters.year is not None:
         df = df.filter(pl.col(ts).dt.year().is_in(list(filters.year)))
     if filters.month is not None:
         df = df.filter(pl.col(ts).dt.month().is_in(list(filters.month)))
-    # Cast the timestamp column to Datetime before comparing: some daily/monthly
-    # files parse ``reference_timestamp`` as a Date, and comparing Date vs the
-    # Datetime literal would raise. Date→Datetime and Datetime→Datetime are both safe.
+    # Some daily and monthly files parse the timestamp as a Date, which cannot be compared with a
+    # Datetime.
     if filters.date_from is not None:
         df = df.filter(pl.col(ts).cast(pl.Datetime) >= filters.date_from)
     if filters.date_to is not None:
@@ -292,12 +264,9 @@ def apply_time_filters(df: pl.DataFrame, filters: Filters) -> pl.DataFrame:
 class _Budget:
     """What one query may still download, shared by every worker fetching for it.
 
-    MeteoSwiss's files are per station and slice, and the calendar filters only
-    trim rows once a file has been parsed, so a query's network and memory cost
-    is set by how many files it selects rather than by the rows it keeps. The
-    STAC listing states no file sizes, so the ceiling cannot be checked up
-    front: it is spent as files arrive, and every fetch asks first, so the files
-    still queued behind the one that crossed it are never requested.
+    The calendar filters only trim rows after a file is parsed, so the cost of a query is set by
+    the files it selects. The listing states no sizes, so the budget is spent as files arrive.
+    Every fetch asks first, so those still queued when it runs out are never requested.
     """
 
     def __init__(self, dataset: str, limit: int | None) -> None:
@@ -349,11 +318,9 @@ def _fetch_frames(fetch_one: Callable[[str], pl.DataFrame], targets: list[str], 
 def _refuse_unknown_stations(dataset: str, wanted: frozenset[str] | None, available: set[str], hint: str) -> None:
     """Raise ValueError naming any requested station the dataset does not have.
 
-    Dropped silently, a mistyped code beside a valid one returned the valid
-    station alone, which reads like a complete answer. A station that exists but
-    publishes nothing for the requested slice or frequency is not an error here.
-    An empty listing says nothing about which stations exist, so it is left to
-    the reader's own "nothing found" message.
+    Ignored, a mistyped code beside a valid one would give an answer that looks complete. A
+    station with nothing for the requested slice or frequency is no error. An empty listing says
+    nothing about stations, and is left to the reader's own message.
     """
     if wanted is None or not available:
         return
@@ -452,10 +419,8 @@ def read_standard(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.Dat
 def _forecast_points(dataset: str, stations: frozenset[str], fetcher: Fetcher) -> pl.DataFrame:
     """The points a ``station`` filter names, by station abbreviation or postal code.
 
-    Forecast rows carry a point and nothing else that says where they are, so the
-    names a caller knows are looked up in the Collection's point table first. A
-    point is ``(point_id, point_type_id)``: the ID alone is reused across types,
-    and station 641 is not point of interest 641.
+    Forecast rows hold only a point, so the names are looked up in the point table. A point is
+    ``(point_id, point_type_id)``: the ID alone is used again for other types.
     """
     coll = fetcher.collection(COLLECTIONS[dataset])
     keys = ["point_id", "point_type_id"]
@@ -485,18 +450,15 @@ def _adds_any(parameter: str | None, columns: Collection[str]) -> bool:
 def read_forecast(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.DataFrame:
     """Newest Forecast run: one row per point and time, every parameter a column.
 
-    Each file of a run is one parameter for every point, so the files are joined
-    on point and time rather than stacked — stacked, every row held a single
-    parameter and ~23 rows described each point-hour. Items are days, not
-    stations, so ``station`` is resolved to points through the point table, and
-    ``columns`` decides which parameter files are fetched at all.
+    Each file of a run is one parameter for every point, so the files are joined. ``station`` is
+    resolved to points through the point table, and ``columns`` decides which files are fetched.
     """
     collection_id = COLLECTIONS[dataset]
     metadata_types = _metadata_types(dataset, fetcher)
     items = fetcher.items(collection_id)
 
-    # A forecast item is one day, not one Forecast run, and the newest day can be
-    # empty while publication is in progress. Select the newest run by filename.
+    # A forecast item is a day and not a run, and the newest can still be empty. The filename
+    # names the run.
     items.sort(key=lambda item: item.get("id", ""))
     run = select(assets_of(items, suffixes=(".csv",)), latest_run=True)
     if not run:
@@ -553,10 +515,7 @@ def read_preamble(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.Dat
 def _readable_zip(archive: bytes, source: str) -> Generator[zipfile.ZipFile]:
     """Open a downloaded ZIP, reporting a damaged one as a ValueError that names it.
 
-    Around the reads as well as the open: a member's own damage only shows when
-    it is decompressed. ``BadZipFile`` is no kind of ValueError or OSError, so it
-    reached callers as a traceback, and "File is not a zip file" says neither
-    which file nor what to do.
+    Around the reads too, since a damaged member only shows when it is decompressed.
     """
     try:
         with zipfile.ZipFile(io.BytesIO(archive)) as zf:
@@ -570,9 +529,7 @@ def _readable_zip(archive: bytes, source: str) -> Generator[zipfile.ZipFile]:
 def read_archive(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.DataFrame:
     """A single ZIP of per-station CSVs (indoor scenarios).
 
-    Unlike the per-station collections, this is a single archive, so the whole
-    ZIP is fetched and parsed in memory; the station filter picks which member
-    CSVs are parsed.
+    The whole ZIP is fetched, and the station filter picks which of its CSVs are parsed.
     """
     items = fetcher.items(COLLECTIONS[dataset])
     archives = assets_of(items, suffixes=(".zip",))
@@ -580,16 +537,14 @@ def read_archive(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.Data
         raise ValueError(f"No .zip asset found for {dataset!r}.")
     zip_href = archives[0].href
 
-    # One file, so the budget can only refuse it after the fact — but before it
-    # is decompressed and parsed, which is where the memory goes.
+    # One file, so the budget can only refuse it once it is here, but before it is decompressed.
     archive = _Budget(dataset, filters.max_bytes).spend(fetcher.get(zip_href, timeout=300).body)
 
     frames: list[pl.DataFrame] = []
     with _readable_zip(archive, asset_filename(zip_href)) as zf:
         # Everything below is parsed in memory — refuse a decompression bomb.
         check_zip_size(zf, asset_filename(zip_href))
-        # Asked of the names, before any member is read: an unwanted station's
-        # CSV is never parsed, and the archive's metadata CSV has no station.
+        # By name, before anything is read. The metadata CSV has no station.
         members = {
             name: station.lower()
             for name in zf.namelist()

@@ -1,22 +1,18 @@
 """Bringing a Dataset's :term:`Bronze` files up to MeteoSwiss's current listing.
 
-Replacing files safely takes a fixed order: lock, list, read what is pending,
-decide what to skip, record what is about to be replaced, transfer, release what
-succeeded, prune. It is written here once. A caller says which files it wants;
-what arrived is kept, and the next refresh fetches only the rest. :func:`refresh`
-is for downloads, which count a failure and go on; :func:`refresh_to_read` is for
-grid reads, which need the whole set; :func:`refresh_archive` is for a Dataset that
-ships as one ZIP, whose directory is replaced whole.
+Replacing files safely takes a fixed order: lock, list, read what is pending, decide what
+to skip, record what is about to be replaced, transfer, release what succeeded, prune.
 
-The file type decides how a file is known to be current. A CSV is asked for with
-the ETag of the copy on disk, and the server answers 304. Anything else is
-compared with the ``updated`` its listing states.
+* :func:`refresh` is for downloads, which count a failure and go on.
+* :func:`refresh_to_read` is for grid reads, which need the whole set.
+* :func:`refresh_archive` is for a Dataset that ships as one ZIP.
 
-Replacing several files one at a time has a middle: some new, some old, every one of
-them present. MeteoSwiss restates a file under its original name, so a Dataset
-assembled from that middle is wrong in a way nothing downstream can detect. The
-middle is recorded while it exists, as :term:`Pending files`, and the record outlives
-the process that made it. Only this module writes it.
+A CSV is current if the server answers its ETag with a 304. Any other file is compared
+with the ``updated`` in its listing.
+
+MeteoSwiss restates files under the same name, so a refresh that stops half-way leaves a
+set of old and new files that nothing later could tell apart. The files not finished are
+therefore recorded as :term:`Pending files`. Only this module writes that record.
 """
 
 from __future__ import annotations
@@ -49,7 +45,6 @@ from foehn.transfer import (
     materialize_archive,
     refuse_a_shared_directory,
     stream_to_disk,
-    upstream_revision,
 )
 from foehn.workspace import Workspace
 
@@ -64,27 +59,22 @@ class Listing:
     every: list[Asset]
     """Every data file of the Dataset's kind that is listed, wanted or not.
 
-    The only evidence that a file is gone upstream, so pruning trusts nothing else.
+    The only evidence that a file is gone upstream.
     """
 
 
 Pruner = Callable[[list[Asset]], Callable[[str], bool]]
 """``(the full listing) -> (file name) -> is it superseded?``.
 
-Only answers. :func:`refresh` asks after a clean run over a listing that held
-files, and deletes. Without one, Bronze only ever grew: a forecast run is ~1 GB,
-and a station MeteoSwiss stopped publishing kept its rolling files in every later
-table.
+Asked after a clean run over a listing that held files. :func:`refresh` does the deleting.
 """
 
 
 # --- The record of pending files ---
 
-# How long :func:`_releasing` lets finished files wait to be recorded, in seconds
-# and as a multiple of what the last recording cost. The whole record is written
-# each time, so once per file would be quadratic in a forecast run of thousands.
-# The multiple keeps the wait to milliseconds for a small set, whose last file can
-# take longer than all the others together.
+# How long finished files wait to be recorded: at most this many seconds, or this many times
+# what the last recording took. Each one writes the whole record, so once per file would be
+# slow for a forecast run of thousands.
 _SAVE_WITHIN = 5.0
 _SAVE_COST_FACTOR = 20
 
@@ -105,18 +95,13 @@ def _every_file(out_dir: Path) -> set[str]:
 def _mark(out_dir: Path, names: list[str]) -> None:
     """Record that these files may be at different generations from each other.
 
-    Written *before* the fetch, not after a failure. A process killed outright
-    between publishing one file and the next never reaches an exception handler,
-    and the set it leaves behind is exactly the one this is for.
+    Before the fetch, since a process that is killed cannot do it afterwards.
 
     Callers hold the Dataset's lock.
     """
     known = read_pending(out_dir)
     if known is None:
-        # Unreadable, so every file here is at an unknown generation. Merging
-        # into nothing would turn "state unknown" into a tidy empty set that the
-        # next successful refresh of any set then deletes. Spelled out instead,
-        # it still blocks every file, and is readable again.
+        # Unreadable, so any file here could be pending. Name them all.
         known = _every_file(out_dir)
     _write_pending(out_dir, known | set(names))
 
@@ -124,16 +109,13 @@ def _mark(out_dir: Path, names: list[str]) -> None:
 def _clear(out_dir: Path, names: list[str]) -> None:
     """Release only the files a refresh actually brought to one generation.
 
-    Callers hold the Dataset's lock. A refresh that did not complete may name
-    only the files it finished, and of a grid set only those :func:`_releasing`
-    allows: whether the rest are mixed is exactly what it cannot answer.
+    A refresh that did not complete may name only the files it finished, and of a grid set
+    only those :func:`_releasing` allows. Callers hold the Dataset's lock.
     """
     pending = read_pending(out_dir)
     if pending is None:
-        # Unreadable: every file here is still in question except the ones this
-        # refresh has just brought to one generation. Left alone, the marker
-        # blocked every set for good, and every refresh downloaded its whole set
-        # again. Spelled out, each other set is released by its own next refresh.
+        # Unreadable, so any other file here could be pending. Naming them lets each be
+        # released by its own next refresh.
         pending = _every_file(out_dir)
     elif not pending & set(names):
         return
@@ -146,20 +128,16 @@ def _releasing(
 ) -> Generator[Callable[[str], None]]:
     """Release each of *names* once it has finished, however the refresh ends.
 
-    Yields the function to call with the name of a finished file; one that is not
-    among *names* stays pending. What finished is recorded every few seconds at
-    most, for a process that is killed, and when the block is left, for a failure
-    or a Ctrl-C.
+    Yields the function to call with the name of a finished file. One that is not among
+    *names* stays pending. The record is saved every few seconds, in case the process is
+    killed, and when the block ends for any reason.
 
-    *names* are for the caller to choose, and a grid file belongs there only if
-    its listing says when it was updated. Released without that, it would pass
-    for current beside files of a later generation, and nothing could tell.
+    Name a grid file only if its listing says when it was updated. Without a date, the next
+    refresh could not tell it from a later generation.
 
-    *first* is called before each release, to save what the release relies on. If it
-    raises, the files stay pending.
-
-    A record that cannot be saved only costs a repeated download, so it is logged:
-    raised, it would end the refresh, or replace the interrupt already on its way.
+    *first* is called before each save, to save what the release relies on. If it raises,
+    the files stay pending. A failed save is only logged, since it costs no more than a
+    repeated download.
     """
     releasable = set(names)
     finished: set[str] = set()
@@ -229,19 +207,17 @@ def _since_instant(since: str | None) -> datetime | None:
     return cutoff
 
 
-def _changed_since(updated: str, cutoff: datetime) -> bool:
-    """Compare STAC timestamps as instants, retaining files of unknown age."""
-    revision = parse_instant(updated)
-    return revision is None or revision > cutoff
+def _changed_since(asset: Asset, cutoff: datetime) -> bool:
+    """Whether *asset* or its item was restated after *cutoff*, or does not say when."""
+    return any(moment is None or moment > cutoff for moment in (asset.updated_at, asset.item_updated_at))
 
 
 def _forget_other_sources(store: dict[str, str], wanted: list[Asset], collection_id: str) -> None:
     """Drop the ETags of other URLs that would be saved under a wanted file's name.
 
-    An ETag vouches for the bytes its own URL last wrote. Once another URL has
-    replaced that file, going back to the first one came back 304 and kept the
-    second one's bytes. A URL that names no Collection may be this one's, and
-    forgetting it costs a download at most.
+    An ETag speaks for the bytes of its own URL. If another URL has since written the file,
+    a 304 would keep the wrong bytes. A URL that names no Collection may be this one's, and
+    is dropped too.
     """
     # The first, as fetch_all keeps where two URLs share a name in one run.
     sources = {asset.name: asset.href for asset in reversed(wanted)}
@@ -262,9 +238,7 @@ def _delete_superseded(out_dir: Path, superseded: Callable[[str], bool]) -> None
     paths = [path for path in sorted(out_dir.iterdir()) if path.is_file() and superseded(path.name)]
     if not paths:
         return
-    # Pending until they are gone, since a crash or a file in use can keep them, and a
-    # run is not converted while files of it are. Another run that lost only some could
-    # win, and the selected one would get a withdrawn file's column back.
+    # Pending until they are gone: if some are left behind, that run must not be converted.
     _mark(out_dir, [path.name for path in paths])
     for path in paths:
         path.unlink(missing_ok=True)
@@ -276,8 +250,8 @@ def _prune(out_dir: Path, listing: Listing, prune: Pruner | None) -> None:
     superseded = prune(listing.every) if prune is not None else None
     if superseded is not None:
         _delete_superseded(out_dir, superseded)
-    # Nothing delivers a file that never arrived and is no longer listed, or is not
-    # wanted any more. Left pending, it had offline reads refused for good.
+    # A missing file that is no longer listed or wanted will never arrive. Left pending, it
+    # would block offline reads for good.
     listed = {asset.name for asset in [*listing.every, *listing.wanted]}
     absent = _missing(out_dir)
     gone = [name for name in absent if name not in listed or (superseded is not None and superseded(name))]
@@ -307,21 +281,17 @@ def _replace(
     pending = _blocked(out_dir, [asset.name for asset in listing.wanted])
 
     def skip(asset: Asset, path: Path) -> bool:
-        # A CSV is never skipped here: its 304 says whether it is current. Nor is a
-        # pending file: without a date in the listing every local file counts as current,
-        # so a retry skipped the files it was there to repair, and then released them.
+        # A CSV is always asked for: its 304 says whether it is current. So is a pending
+        # file, since one without a date in the listing would pass for current.
         return not (_is_csv(asset) or force or asset.name in pending) and already_current(asset, path)
 
     csvs = [asset for asset in wanted if _is_csv(asset)]
     grids = [asset for asset in wanted if not _is_csv(asset)]
 
-    # Unconditional GETs for these: a stored ETag would come back 304 and keep
-    # whatever is on disk, however damaged. One whose file is gone is recorded
-    # too, since a forecast run short of a few files has to be told apart from a
-    # complete one after this process is gone.
+    # Fetched without an ETag, since a 304 would keep whatever is on disk. Missing files are
+    # recorded too, to tell a partial forecast run from a complete one.
     distrusted = [asset for asset in csvs if force or asset.name in pending or not (out_dir / asset.name).exists()]
-    # Only the grid files being replaced can leave a set mixed; the rest keep the
-    # generation they had. One file on its own has nothing to be mixed with.
+    # Only files being replaced can leave a set mixed, and one file alone cannot.
     replaced = [asset for asset in grids if not skip(asset, out_dir / asset.name)]
     if not (len(grids) > 1 or force or pending):
         replaced = []
@@ -332,8 +302,7 @@ def _replace(
             etag_run.values.pop(asset.href, None)
         _forget_other_sources(etag_run.values, wanted, collection_id)
 
-    # Recorded before the first byte moves: a process killed between publishing
-    # one file and the next never reaches a handler.
+    # Before the first transfer, since a process that is killed cannot do it afterwards.
     if recorded := [asset.name for asset in [*distrusted, *replaced]]:
         out_dir.resolve().mkdir(parents=True, exist_ok=True)
         _mark(out_dir, recorded)
@@ -342,9 +311,8 @@ def _replace(
         if etag_run is not None and etag_run.values != etag_run.original:
             etag_run.commit(collection_id)
 
-    # A grid file is released on its own only with a date to compare: without
-    # one the next refresh could not tell it from a later generation.
-    releasable = [asset.name for asset in [*csvs, *(a for a in grids if upstream_revision(a) is not None)]]
+    # A grid file without a date is released only with the whole set: see _releasing.
+    releasable = [asset.name for asset in [*csvs, *(a for a in grids if a.updated_at is not None)]]
     with _releasing(out_dir, releasable, first=save_etags) as finished:
         result = fetch_all(
             wanted,
@@ -361,9 +329,8 @@ def _replace(
     result.listed_nothing = not listing.every
 
     if etag_run is not None:
-        # Unlike the saves on the way, this one raises: a refresh that cannot keep
-        # its ETags has not finished. Those of files no longer listed go after a
-        # clean run only, as the files do.
+        # Unlike the saves on the way, this one raises. ETags of files no longer listed go
+        # after a clean run only, as the files do.
         listed = {asset.href for asset in [*listing.every, *listing.wanted]} if result.complete else None
         etag_run.commit(collection_id, listed=listed)
     # Only a run that finished can say an undated set is whole again.
@@ -419,14 +386,12 @@ def refresh(
 
         pending = _blocked(out_dir, [asset.name for asset in found.wanted])
 
-        # Pending files come before the cursor. Otherwise an invalidated file that
-        # still exists looks unchanged forever after a failed forced refresh.
+        # Pending files are wanted whatever ``since`` says, or they would never be repaired.
         wanted = [
             asset
             for asset in found.wanted
             if cutoff is None
-            or _changed_since(asset.updated, cutoff)
-            or _changed_since(asset.item_updated, cutoff)
+            or _changed_since(asset, cutoff)
             or asset.name in pending
             or not (out_dir / asset.name).exists()
         ]
@@ -435,10 +400,8 @@ def refresh(
 
         result = _replace(dataset, workspace, wanted, found, force=force, workers=workers, fetcher=fetcher)
 
-        # What is no longer listed goes only after a clean run: after a failure the
-        # partial run on disk may be the newest thing there is, and nothing is lost by
-        # waiting. ``every`` is the whole Collection even with ``since``, which narrows
-        # what is fetched from it, possibly to nothing.
+        # Only after a clean run: after a failure, the partial run on disk may be the newest
+        # there is. ``every`` is the whole Collection, also with ``since``.
         if result.complete:
             _prune(out_dir, found, prune)
         return result
@@ -447,9 +410,8 @@ def refresh(
 def _use_local(dataset: str, out_dir: Path, cached: Callable[[str], bool], cause: FetchError) -> list[Path]:
     """The local copy of a set whose listing cannot be reached, if it is one to trust.
 
-    The record of pending files is all that can speak for it: there is no listing to
-    compare the files with. Those that did arrive are not pending themselves, so the
-    ones that never did have to be asked for by name.
+    Without a listing, only the record of pending files can say. Missing files are not in
+    *paths*, so they are looked up by name.
     """
     paths = [path for path in sorted(out_dir.glob("*")) if path.is_file() and cached(path.name)]
     if not paths:
@@ -521,9 +483,7 @@ def refresh_to_read(
                 dataset, workspace, wanted, Listing(wanted, wanted), on_error="raise", label=label, fetcher=fetcher
             )
         except FetchError as exc:
-            # Whether the set was left mixed is not measured: a file can be rewritten
-            # with other bytes at the same length and its mtime put back, and both
-            # signals then say nothing happened. The record is what counts.
+            # The record decides, not size or mtime: both can be unchanged in a replaced file.
             if _blocked(out_dir, names):
                 raise FetchError(
                     f"Could not refresh {dataset!r} ({type(exc).__name__}: {exc}). The refresh did not "
@@ -538,9 +498,8 @@ def refresh_to_read(
             )
             return paths
 
-        # All of this set has arrived, so one that is still absent is no longer listed,
-        # and nothing will deliver it. Files outside the set stay pending: finishing
-        # ``tabs`` says nothing about whether ``rhiresd`` ever completed.
+        # The whole listed set has arrived, so a file of it that is still missing is no
+        # longer listed. Files of other sets stay pending.
         if gone := [name for name in _missing(out_dir) if cached(name)]:
             _clear(out_dir, gone)
         return paths
@@ -579,10 +538,10 @@ def refresh_archive(
             return DownloadResult(total_assets=1, skipped=1)
         refuse_a_shared_directory(asset, out_dir)  # before anything is written there
         if force and out_dir.is_dir():
-            # Outlives a repair that fails, so the next ordinary run finishes it.
-            # Nothing has to clear it: publication replaces the directory it is in.
+            # So that the next run finishes it if this one fails. Publication removes the mark,
+            # with the directory it is in.
             _mark(out_dir, [asset.name])
-        return materialize_archive(asset, out_dir, fetcher=fetcher, force=True, timeout=timeout)
+        return materialize_archive(asset, out_dir, fetcher=fetcher, timeout=timeout)
 
 
 __all__ = ["Listing", "Pruner", "refresh", "refresh_archive", "refresh_to_read"]

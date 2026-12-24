@@ -1,14 +1,9 @@
 """What each :class:`~foehn.collections.DatasetKind` can do, and who does it.
 
-One table. Callers ask the registry instead of testing membership in a set of
-dataset keys.
+One table, which callers ask instead of testing for dataset keys.
 
 Layering: ``collections`` (dataset facts) → ``downloads``/``convert``/``readers``/
-``gridfiles``/``grids`` (adapters) → this module → ``api``/``cli``/``mcp_server``. All four
-pipeline stages route through the table: the load readers live in
-``foehn.readers`` and the grid readers in ``foehn.grids``, both below this
-module, so ``load`` and ``grid`` can sit in :class:`KindSpec` beside ``download``
-and ``convert``.
+``gridfiles``/``grids`` (adapters) → this module → ``api``/``cli``/``mcp_server``.
 """
 
 from __future__ import annotations
@@ -52,10 +47,6 @@ from foehn.grids import (
     require_netcdf,
     require_radar,
 )
-
-# Re-exported for the front ends, which reach the grid path through this module
-# only: a caller that closes what it opens can give its read snapshots back.
-from foehn.grids import transient_snapshots as transient_snapshots
 from foehn.transfer import DownloadResult
 
 if TYPE_CHECKING:
@@ -76,11 +67,8 @@ from foehn.workspace import Workspace
 class DownloadAdapter(Protocol):
     """The one call shape every download adapter has.
 
-    Every adapter takes the same arguments and ignores what its kind does not
-    use, so callers never have to know which ones apply.
-
-    Spelled as a Protocol rather than ``Callable[..., DownloadResult]``: with
-    ``...`` neither the adapters nor the call site would be checked at all.
+    Every adapter takes the same arguments and ignores those its kind does not use. A Protocol
+    and not ``Callable[..., DownloadResult]``, so that the type checker sees the arguments.
     """
 
     def __call__(
@@ -123,16 +111,12 @@ _download_netcdf = stac_download(
     title="NetCDF collection",
 )
 
-# MeteoSwiss overwrites the ephemeral collections' files in place (CombiPrecip
-# reanalysis reuses a filename ~8 days later), so their skip rule compares
-# timestamps rather than existence.
+# MeteoSwiss overwrites these files in place (a CombiPrecip reanalysis comes ~8 days later under
+# the same name), so timestamps decide what to skip, not whether a file exists.
 #
-# A forecast download is the control member of the newest complete run: the
-# newest run outright is published lead by lead over more than an hour. The
-# listing is oldest first, so its first page is the oldest run at lead 0 —
-# files about to expire. The whole run is ~85 GB for
-# ICON-CH1 and ~145 GB for ICON-CH2, almost all of it ensemble members; the
-# control member is a tenth to a twentieth of that, and KENDA ships nothing else.
+# A forecast download is the control member of the newest complete run. The whole run is ~85 GB
+# for ICON-CH1 and ~145 GB for ICON-CH2, and the control member a tenth to a twentieth of that.
+# KENDA has nothing else.
 _download_grib2 = stac_download(
     suffixes=(".grib2", ".grib"),
     title="GRIB2 collection",
@@ -152,8 +136,7 @@ _download_radar = stac_download(
 class KindSpec:
     """Everything the routing needs to know about one kind.
 
-    ``convert`` is None for the grid kinds: they have no Parquet path at all,
-    which is a fact about the kind rather than a branch each caller re-derives.
+    ``convert`` is None for the grid kinds, which have no Parquet path.
     """
 
     download: DownloadAdapter
@@ -164,9 +147,7 @@ class KindSpec:
     grid: GridReader | None
     """How this kind becomes an xarray Dataset. None for the tabular kinds (use load).
 
-    Every row states all four pipeline stages, so ``tabular`` and ``is_grid``
-    below are read off the row rather than set by hand beside it — a flag that
-    can disagree with the adapter it describes is a flag that eventually will.
+    ``tabular`` and ``is_grid`` below are derived from the row, so they cannot disagree with it.
     """
 
     supports_granularity: bool
@@ -249,16 +230,11 @@ KINDS: dict[DatasetKind, KindSpec] = {
             suffixes=(".nc",),
             require=require_netcdf,
             open=open_netcdf,
-            # No cube builder: a multi-file ``match`` already combines on read,
-            # so ``stack`` has nothing left to assemble.
+            # No cube builder: several files are combined on opening already.
             cube=None,
-            # Uncapped, an unfiltered read downloaded the whole collection —
-            # about 3,800 files and 30 GB for surface_derived_grid — because nothing
-            # stopped it before the network. The cap has to clear the legitimate
-            # uses: the largest single-parameter match published today is 170
-            # files, and climate_scenarios_grid is meant to open unfiltered at
-            # 512. 1000 clears both and is the same "whole set in memory at
-            # once" number the GRIB2 cube already uses.
+            # Without a cap, an unfiltered read could fetch a whole collection: about 3,800 files
+            # and 30 GB for surface_derived_grid. The largest real uses are 170 files for one
+            # parameter, and climate_scenarios_grid with all of its 512.
             max_files=1000,
         ),
         supports_granularity=False,
@@ -298,8 +274,7 @@ KINDS: dict[DatasetKind, KindSpec] = {
             open=open_radar,
             cube=cube_radar,
             max_files=1,
-            # Deliberately uncapped: the cube appends one timestep at a time, so
-            # it wants every file the match spans.
+            # No cap: the cube appends one timestep at a time.
             cube_max_files=None,
             match_example="cpcYYDDDHHMM",
             cube_match_example="cpcYYDDD",
@@ -318,8 +293,7 @@ def spec(dataset: str) -> KindSpec:
 def _check_time_slices(time_slices: list[str] | tuple[str, ...]) -> None:
     """Refuse a time-slice token outside the vocabulary, as load() and download() both must.
 
-    Unchecked, a mistyped slice selects nothing and the unsliced files alone
-    come back as if that were the answer.
+    Otherwise a mistyped slice would return the unsliced files alone.
     """
     if unknown := sorted(set(time_slices) - TIME_SLICES):
         raise ValueError(f"Invalid time_slice {unknown}. Valid options: {', '.join(sorted(TIME_SLICES))}.")
@@ -373,10 +347,7 @@ def unreadable_message(dataset: str) -> str:
 def validate_load(dataset: str, filters: Filters) -> Reader:
     """Refuse a query this dataset cannot answer, and return the reader for it.
 
-    Kind capabilities belong on this side of the seam, alongside generic query
-    validation and the shared token vocabulary. The messages name public
-    keywords because that is what the caller typed; the registry already speaks
-    that vocabulary in :func:`unreadable_message` and :func:`open_grid`.
+    The messages name the public keywords, since that is what the caller typed.
     """
     filters.validate()
     kind_spec = spec(dataset)
@@ -385,9 +356,7 @@ def validate_load(dataset: str, filters: Filters) -> Reader:
         raise ValueError(unreadable_message(dataset))
     if filters.granularities is not None and not kind_spec.supports_granularity:
         raise ValueError(f"Dataset {dataset!r} does not support frequency filtering.")
-    # Reject a token outside the vocabulary rather than quietly matching no
-    # assets and reporting "no CSV files found" — a mistyped frequency is a
-    # caller error.
+    # Otherwise a mistyped frequency would be reported as "no CSV files found".
     if filters.granularities and (unknown := sorted(filters.granularities - GRANULARITIES)):
         raise ValueError(f"Invalid frequency {unknown}. Valid options: {', '.join(sorted(GRANULARITIES))}.")
     _check_time_slices(filters.time_slices)
@@ -402,22 +371,15 @@ def validate_load(dataset: str, filters: Filters) -> Reader:
 def load(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.DataFrame:
     """Load *dataset* by whichever reader its kind uses, filters applied.
 
-    Callers guard on ``spec(dataset).tabular`` first — which kinds have no reader
-    is a fact about the kind rather than a branch each caller re-derives. The
-    frame comes back finished: the reader knows its own key columns and what
-    ``sort`` orders by, so nothing above this seam restates them.
+    Callers check ``spec(dataset).tabular`` first. The frame comes back finished, with every
+    filter, sort and limit applied.
     """
     reader = validate_load(dataset, filters)
     return reader.finish(reader.read(dataset, filters, fetcher=fetcher), filters)
 
 
 def _grid_reader(dataset: str) -> GridReader:
-    """The dataset's :class:`~foehn.grids.GridReader`, or raise if it has none.
-
-    The mirror of the guard in :func:`load`: a kind is read one way or the other,
-    and which one is a fact about the kind rather than a branch each caller
-    re-derives.
-    """
+    """The dataset's :class:`~foehn.grids.GridReader`, or raise if it has none."""
     reader = spec(dataset).grid
     if reader is None and not spec(dataset).tabular:
         raise ValueError(unreadable_message(dataset))
@@ -438,9 +400,7 @@ def open_grid(
 ) -> xr.Dataset:
     """Open *dataset* as an xarray Dataset, by whichever grid reader its kind uses.
 
-    ``require`` runs before anything is fetched, so a missing optional dependency
-    fails in milliseconds rather than after the download — ``climate_scenarios_grid``
-    is ~900 MB.
+    ``require`` runs before anything is fetched, since a download can be ~900 MB.
     """
     return _grid_reader(dataset).open_dataset(
         dataset,
@@ -466,14 +426,11 @@ def write_zarr(
 ) -> None:
     """Write *dataset* to a Zarr store at *store*, by whichever method its kind uses.
 
-    ``stack`` asks for a cube; whether the kind *has* a cube builder is the row's
-    to say. NetCDF has none and needs none — a multi-file ``match`` combines on
-    read — so it falls through to the single write rather than raising. Which
-    method, not how: what a Dataset needs doing to it on the way to a store is
-    ``zarrstore``'s.
+    ``stack`` asks for a cube. NetCDF needs no builder for one, as it combines files on opening,
+    so it is written like a single file.
 
-    A link is followed once, here. A cube is read back while it is extended, and
-    a link pointed elsewhere meanwhile would mix one store into another.
+    A link is followed once, here. A cube is read back while it is extended, and a link changed
+    meanwhile would mix two stores.
     """
     _grid_reader(dataset).write_store(
         dataset,
@@ -491,10 +448,8 @@ def write_zarr(
 def convert(dataset: str, workspace: Workspace) -> int:
     """Convert *dataset* to Parquet, or return 0 for a kind that has no Parquet path.
 
-    Holds the Dataset's Bronze lock, which the download paths hold while they
-    publish its data files. The converters judge an output current by mtime, so
-    a source replaced while its old bytes were still being read left Parquet
-    newer than the new source, and every later run skipped it as up to date.
+    Holds the Dataset's Bronze lock. Output is judged by mtime, so a source replaced while it is
+    read would leave stale Parquet that looks current.
     """
     converter = spec(dataset).convert
     bronze = workspace.bronze(dataset)
@@ -527,8 +482,7 @@ def grid_datasets() -> list[str]:
 def non_grid_datasets() -> list[str]:
     """Every dataset that is not a grid, in declaration order.
 
-    What "download everything by default" means: skip the large binary
-    collections unless asked for them. Wider than :func:`tabular_datasets` by
-    ``climate_normals``, which converts to Parquet without being loadable.
+    What is downloaded by default. Includes ``climate_normals``, which converts to Parquet but
+    cannot be loaded.
     """
     return [key for key in COLLECTIONS if not KINDS[KIND_OF[key]].is_grid]

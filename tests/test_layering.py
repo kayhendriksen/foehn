@@ -185,7 +185,8 @@ def test_what_fetches_files_leaves_replacing_them_to_refresh():
     """Downloads and grid reads say which files they want; how they are replaced is ``refresh``'s."""
     importers = {module for module, deps in _graph().items() if "refresh" in deps}
     assert importers == {"downloads", "gridfiles", "icon"}
-    # Of the transfer code, they need what a download reports and an Asset's date, not how a file is written.
+    # Of the transfer code, a download needs what it reports, not how a file is written; a grid read needs nothing.
+    assert "transfer" not in _imports("gridfiles")
     engine = {"fetch_all", "materialize_archive", "stream_to_disk", "csv_to_disk"}
     assert {path.stem for path in SRC.glob("*.py") if _names_used(path) & engine} == {"refresh"}
     assert (
@@ -255,6 +256,16 @@ def test_one_module_reads_and_writes_zarr_stores():
     assert "to_zarr" not in _calls("grids")
     for module in graph.keys() - {"zarrstore"}:
         assert not _calls(module) & {"open_zarr", "open_group", "consolidate_metadata"}, module
+
+
+def test_read_snapshots_know_nothing_of_what_is_read():
+    """About 230 lines of process-wide file state sat among the Grid readers, reached by private name.
+
+    ``mcp_server`` closes the Datasets it opens, so it gives their snapshots back.
+    """
+    graph = _graph()
+    assert graph["snapshots"] == {"_locking", "bronze"}
+    assert {module for module, deps in graph.items() if "snapshots" in deps} == {"grids", "mcp_server"}
 
 
 def test_the_registry_routes_a_zarr_write_without_knowing_the_recipe():

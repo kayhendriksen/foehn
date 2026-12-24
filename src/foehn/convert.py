@@ -24,9 +24,7 @@ from foehn.workspace import Workspace
 
 logger = logging.getLogger(__name__)
 
-# The two codecs the converters below actually use. Narrower than polars'
-# ParquetCompression on purpose: a bare ``str`` is wider than the literal
-# polars accepts, which the type checker rejects at the call site.
+# The two codecs used here. The type checker needs the literals, not ``str``.
 _ParquetCompression = Literal["zstd", "snappy"]
 
 
@@ -56,16 +54,11 @@ def _write_parquet_atomic(
 ) -> None:
     """Write a frame to the group's output via a sibling temp file + Path.replace.
 
-    A write that dies part-way (disk full, a source read error, OOM mid-stream)
-    creates the output file before it fails. Writing straight to the final path
-    would leave that truncated Parquet behind *with a fresh mtime* — which the
-    up-to-date checks in the converters below read as "already converted" and
-    skip from then on, so the next run reports success over a corrupt file.
-    Staging into a temp file means a failed write leaves nothing at all.
+    A write that fails part-way leaves nothing. A truncated file would have a fresh mtime, and
+    every later run would take it for converted.
 
-    The footer records which *sources* the output was built from, so a source
-    deleted from Bronze is noticed: every one left behind is older than the
-    output, and by mtime alone the stale table was current.
+    The footer records which *sources* the output was built from, so that one deleted from
+    Bronze is noticed. By mtime alone the old table would look current.
     """
     metadata = {_SOURCES_KEY: json.dumps(_source_names(group.sources))}
     if group.parameter_types is not None:
@@ -87,13 +80,12 @@ def _built_from(group: ConversionGroup) -> bool:
     except Exception:  # noqa: BLE001 - an unreadable footer is a reason to rebuild, never to fail
         return False
     if group.parameter_types is not None and metadata.get(_PARAMETER_TYPES_KEY) != group.parameter_types:
-        # An older CSV output does not say which declarations it used. Even
-        # an empty mapping today may mean a previous float override was removed.
+        # An older CSV output does not say which types it was built with. An empty mapping today
+        # can mean that one was removed since.
         return False
     recorded = metadata.get(_SOURCES_KEY)
     if recorded is None:
-        # Only a converter without declared types can accept an mtime-only
-        # legacy output. A current CSV footer must also identify its sources.
+        # An older output without a footer is judged by mtime, unless types were declared.
         return group.parameter_types is None
     try:
         return json.loads(recorded) == _source_names(group.sources)
@@ -114,10 +106,7 @@ def _is_up_to_date(group: ConversionGroup) -> bool:
 def run_conversions(groups: Iterable[ConversionGroup], convert_one: ConvertOne, *, label: str) -> int:
     """Run each group's conversion, skipping outputs that are already current.
 
-    Shared by the two converters below: the mtime up-to-date check, the
-    converted/skipped/failed counters, the per-group try/except and the summary
-    line. What differs between them is how a table is built — which is
-    ``convert_one``.
+    Shared by the two converters below, which differ in how a table is built: ``convert_one``.
 
     Returns:
         How many groups raised. Zero means everything succeeded, which is what
@@ -161,8 +150,7 @@ def _retire_parquet(dataset: str, workspace: Workspace) -> int:
         try:
             sources = json.loads(pl.read_parquet_metadata(path).get(_SOURCES_KEY, "null"))
         except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
-            # Not a failure: its source is gone, so no run could ever repair it,
-            # and counting it would hold the Dataset's cursor back for good.
+            # Not a failure: no run could repair it, and it would hold the cursor back for good.
             logger.warning("  Keeping retired output %s: cannot read its source footer (%s)", path.name, exc)
             continue
         # An unrelated/legacy file without our source footer is not ours to remove.
@@ -189,8 +177,7 @@ def convert_to_parquet(dataset: str, workspace: Workspace) -> int:
     """Convert the CSVs in a Dataset's Bronze directory, one Parquet file per Table group.
 
     For example, all ``ogd-smn_*_d_recent.csv`` files become ``smn_d_recent.parquet``.
-    Stays streaming the whole way: materialising every CSV blew up the driver on
-    historical groups.
+    Streams throughout: a historical group does not fit in memory.
 
     Args:
         dataset: Key of a CSV Dataset (e.g. "smn").

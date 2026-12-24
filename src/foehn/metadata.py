@@ -4,14 +4,8 @@ The parameters, stations and inventory tables are collection-level **Assets**:
 one shared set per **Collection**, fetched live rather than read from **Bronze**.
 This is where they are turned into a frame.
 
-Not routed through :mod:`foehn.registry` like the four kind-shaped stages, and
-deliberately so: nothing about this varies by **Dataset kind**, so a row and an
-adapter per kind would be a seam with nothing on either side of it. What it does
-share with those stages is its shape — the **Fetcher** is passed in, so this is
-reachable in a test without substituting the process-wide default.
-
-The suffixes are MeteoSwiss's; the published names are foehn's. Stating the pair
-once means another ``_meta_*`` file is a row.
+Not in :mod:`foehn.registry`, because nothing here differs by **Dataset kind**. The suffixes are
+MeteoSwiss's and the published names are foehn's. Another ``_meta_*`` file is another row.
 """
 
 from __future__ import annotations
@@ -66,10 +60,9 @@ class MetadataTable:
     def schema_overrides(self) -> dict[str, type[pl.DataType]]:
         """Parse types for the fields whose declaration names exactly one.
 
-        The MCP models are built from the same declarations, and inference can
-        disagree with them: a points table whose first postal code is ``3011``
-        infers that column as integers, which the ``Point`` model and the string
-        search both reject. Unions (``int | float``) are left to inference.
+        Inference can disagree with the declarations, which the MCP models are built from too: a
+        points table whose first postal code is ``3011`` would get a column of integers. Unions
+        (``int | float``) are left to inference.
         """
         return {
             field.source: _POLARS_TYPES[field.python_type]
@@ -215,9 +208,8 @@ def fetch_table(dataset: str, table: str, *, fetcher: Fetcher) -> pl.DataFrame:
             continue
         content = decode_meteoswiss_csv(fetcher.get(asset.href, timeout=60).body).encode("utf-8")
         refuse_compressed(content, asset.name)
-        # Every row, not the default first 100: the union-typed fields are left
-        # to inference, and an altitude of ``1538.5`` on row 101 of a column
-        # that had read as integers ended the whole table. They are small.
+        # Every row, not the first 100: a column that starts with integers can have ``1538.5``
+        # later on. The tables are small.
         df = pl.read_csv(
             content,
             separator=";",

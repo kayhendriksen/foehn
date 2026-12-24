@@ -1,14 +1,10 @@
 """MeteoSwiss's ODIM-H5 radar composites, and what it takes to read one.
 
-The radar half of what :mod:`foehn.meteocsv` is to the CSV path: upstream's file
-conventions, below the reader that uses them. The OGD radar products are ODIM
-``COMP`` images rather than polar volumes, so xradar does not apply and there is
-no xarray engine for them — the whole format is this module.
+The OGD radar products are ODIM ``COMP`` images, not polar volumes, so xradar does not apply and
+xarray has no engine for them. One file in, one Dataset out, and no network.
 
-Takes ``xr`` as an argument rather than importing it: xarray is an optional
-dependency, and :mod:`foehn.grids` already owns the one guard that reports a
-missing 'grids' extra. Nothing else here is optional to foehn, and nothing here
-touches the network — one file in, one Dataset out.
+Takes ``xr`` as an argument because xarray is optional, and :mod:`foehn.grids` has the check that
+reports a missing 'grids' extra.
 """
 
 from __future__ import annotations
@@ -42,19 +38,17 @@ def composite_variable(data: bytes) -> str:
         return _quantity(f["dataset1/data1/what"]).lower()
 
 
-# How far a computed grid origin may sit from a whole number of cells and still
-# be taken for one: a hundredth of a cell, 10 m on the 1 km composites.
+# How far a grid origin may be from a whole number of cells: a hundredth of a cell, 10 m on the
+# 1 km composites.
 _SNAP_TOLERANCE = 0.01
 
 
 def _snap(origin: float, step: float) -> float:
     """*origin* moved onto the nearest multiple of *step*, when it is that close to one.
 
-    The corner arrives as float32 degrees, and transformed back to LV95 it lands
-    metres off the whole-kilometre corner of MeteoSwiss's grid — 0.2 m east and
-    3 m north of 2'255'000 / 1'480'000 on the hail composites. Close enough to
-    look right, far enough that the cell centres did not align with the NetCDF
-    Swiss grids. A corner genuinely off the lattice is left where it was computed.
+    The corner is given in float32 degrees, so in LV95 it lands a few metres off MeteoSwiss's
+    whole-kilometre grid, and the cells would not line up with the NetCDF grids. A corner that
+    is further off is left as it is.
     """
     snapped = round(origin / step) * step
     return snapped if abs(snapped - origin) <= _SNAP_TOLERANCE * step else origin
@@ -74,9 +68,8 @@ def open_composite(xr: ModuleType, path: Path, *, data: bytes | None = None) -> 
     import numpy as np
     import pyproj
 
-    # ``data`` decodes one revision the caller already holds, rather than
-    # whatever is at *path* by the time we get there. ``path`` is still what the
-    # messages name.
+    # ``data`` is for a caller that has read the file already, since *path* can be replaced
+    # meanwhile. Messages still name *path*.
     source = io.BytesIO(data) if data is not None else path
     with h5py.File(source, "r") as f:
         obj = _attr(f["what"], "object", "")
@@ -106,9 +99,8 @@ def open_composite(xr: ModuleType, path: Path, *, data: bytes | None = None) -> 
         if "how" in f and "MeteoSwiss" in f["how"]:
             long_name = _attr(f["how"]["MeteoSwiss"], "long_name", "")
 
-    # Physical values: scale, then replace the ODIM sentinels. Compared exactly,
-    # which holds for either infinity; a NaN sentinel equals nothing and needs no
-    # help, since scaling leaves NaN as it is. nodata last, so it wins a tie.
+    # Scale, then replace the ODIM sentinels, nodata last so that it wins a tie. A NaN sentinel
+    # equals nothing, but scaling keeps it NaN.
     values = offset + gain * raw
     values[raw == undetect] = 0.0
     values[raw == nodata] = np.nan

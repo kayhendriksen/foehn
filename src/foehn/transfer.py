@@ -1,18 +1,8 @@
 """Turning a set of :class:`~foehn.assets.Asset` into files on disk.
 
-:mod:`foehn.fetch` owns *one* HTTP call. This module owns *many*: the worker
-pool, destination de-duplication, per-asset failure isolation, ETag bookkeeping,
-atomic writes and the counting that produces a :class:`DownloadResult`.
-
-Every download path shares :func:`fetch_all`. Three things vary between them, and
-they are its parameters:
-
-* which assets to skip without asking the network (``skip``),
-* how one asset becomes one file (``write``),
-* whether a failed asset is counted or fatal (``on_error``).
-
-With one producer, ``DownloadResult.total_assets`` has one meaning, and
-``downloaded + skipped + failed == total_assets`` holds.
+:mod:`foehn.fetch` makes *one* HTTP call, this module many: the worker pool, one failure
+kept from ending the rest, ETags, atomic writes and the counts of a :class:`DownloadResult`.
+Every download path goes through :func:`fetch_all`.
 """
 
 from __future__ import annotations
@@ -98,9 +88,8 @@ class DownloadResult:
 class WriteResult:
     """What a :data:`Writer` did with one asset.
 
-    ``downloaded=False`` is the conditional-GET case: the server said 304, so
-    the file on disk is already current. ``etag`` is the validator to store for
-    next time, or None when the response carried none.
+    ``downloaded=False`` means a 304: the file on disk is current. ``etag`` is what to send
+    next time, or None if the server gave none.
     """
 
     downloaded: bool
@@ -114,48 +103,20 @@ SkipRule = Callable[[Asset, Path], bool]
 """``(asset, destination) -> skip it?``. Runs on the main thread, before anything is queued."""
 
 
-def exists(_asset: Asset, filepath: Path) -> bool:
-    """A :data:`SkipRule` for static assets: fetch each one once.
-
-    Lives here rather than with either caller: the download paths and the
-    gridded read path share the rule.
-    """
-    return filepath.exists()
-
-
-# How far a file's mtime may sit below the ``updated`` it was dated with and
-# still count as that revision. A filesystem that keeps whole (or even) seconds
-# rounds the date down, and without slack it would read as stale on every run.
+# Some filesystems keep whole or even seconds, so a file can be dated this much too early.
 _MTIME_SLACK = timedelta(seconds=2)
-
-
-def upstream_revision(asset: Asset) -> datetime | None:
-    """When MeteoSwiss last restated *asset*, or None if the listing does not say."""
-    if not asset.updated:
-        return None
-    try:
-        moment = datetime.fromisoformat(asset.updated)
-    except ValueError:
-        return None
-    # STAC timestamps are UTC. One written without its offset raised a
-    # TypeError comparing naive with aware, which ended the whole download.
-    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
 
 
 def already_current(asset: Asset, filepath: Path) -> bool:
     """A :data:`SkipRule`: is the local copy of *asset* up to date?
 
-    Handles MeteoSwiss's in-place overwrites — e.g. CombiPrecip reanalysis
-    (CPCH) replaces the original CPC hourly file with the same filename
-    ~8 days later. A plain :func:`exists` check would leave the stale version
-    on disk; comparing the STAC "updated" timestamp against local mtime
-    picks up those server-side updates. :func:`stream_to_disk` dates each file
-    by the revision it holds, so the mtime answers "which revision", not "when
-    did the transfer end".
+    MeteoSwiss replaces files under the same name: a CombiPrecip reanalysis (CPCH) comes
+    about eight days after the original. So the listing's ``updated`` is compared with the
+    file's mtime, which :func:`stream_to_disk` sets to the revision the file holds.
     """
     if not filepath.exists():
         return False
-    remote_dt = upstream_revision(asset)
+    remote_dt = asset.updated_at
     if remote_dt is None:
         return True
     try:
@@ -168,14 +129,10 @@ def already_current(asset: Asset, filepath: Path) -> bool:
 def _date_by_revision(path: Path, asset: Asset) -> None:
     """Set *path*'s mtime to the ``updated`` of the revision it was fetched as.
 
-    Dated by when the transfer ended, a file whose correction was published
-    while the old bytes were still streaming finished *after* that correction,
-    and :func:`already_current` took it for the correction from then on. Dated
-    by the ``updated`` that chose it, the correction is newer and gets fetched.
-    Best effort: where the filesystem refuses, the file keeps its completion
-    time.
+    Not to when the transfer ended: a correction published meanwhile would look older than
+    the file, and never be fetched. Best effort, as some filesystems refuse.
     """
-    revision = upstream_revision(asset)
+    revision = asset.updated_at
     if revision is None:
         return
     with contextlib.suppress(OSError):
@@ -183,11 +140,10 @@ def _date_by_revision(path: Path, asset: Asset) -> None:
 
 
 def stream_to_disk(fetcher: Fetcher, asset: Asset, path: Path, _etag: str | None) -> WriteResult:
-    """Stream a binary Asset through Staging, independent of its Fetcher Adapter."""
+    """Fetch a binary file, and date it by its revision."""
     with atomicwrite.staged(path, suffix=".transfer") as staged:
         fetcher.stream(asset.href, staged)
-    # Dated once published, not while staged: a stage carrying an old revision's
-    # date looks abandoned to a process reaping stale stages.
+    # Not while staged: a stage with an old date would be removed as abandoned.
     _date_by_revision(path, asset)
     return WriteResult(downloaded=True)
 
@@ -195,12 +151,8 @@ def stream_to_disk(fetcher: Fetcher, asset: Asset, path: Path, _etag: str | None
 def csv_to_disk(fetcher: Fetcher, asset: Asset, path: Path, etag: str | None) -> WriteResult:
     """Fetch a CSV conditionally, re-encode to UTF-8, and write it.
 
-    Only sends the stored ETag when the local file is still there — otherwise a
-    304 would report "skipped" over a file that no longer exists.
-
-    MeteoSwiss CSVs are usually UTF-8 but some are Windows-1252; normalise to
-    UTF-8. Bytes in, bytes out — decoding to str here only to re-encode on write
-    would hold three copies of a multi-hundred-MB CSV at once, times ``workers``.
+    The ETag is sent only if the file is still there, or a 304 would leave it missing.
+    Works on bytes, since decoding a CSV of hundreds of MB would hold several copies of it.
     """
     validator = etag if etag and path.exists() else None
     fetched = fetcher.get(asset.href, etag=validator, timeout=60)
@@ -216,9 +168,7 @@ _MATERIALIZATION_MARKER = ".foehn-complete.json"
 def _href_digest(href: str) -> str:
     """Identify a source URL without keeping it.
 
-    The marker only ever compares this for equality, and the URL can carry a
-    query token. A digest answers the same question and leaves no credential on
-    disk.
+    The URL can carry a token, which must not be left on disk.
     """
     return hashlib.sha256(href.encode("utf-8")).hexdigest()
 
@@ -235,8 +185,7 @@ def _recorded_materialization(out_dir: Path) -> dict[str, Any]:
 def materialization_current(asset: Asset, out_dir: Path) -> bool:
     """Whether ``out_dir`` is a complete materialization of this Archive Asset."""
     recorded = _recorded_materialization(out_dir)
-    # "href" is the pre-0.5 spelling. Still honoured on read so an existing
-    # workspace is not re-downloaded; only ever written as a digest.
+    # Before 0.5 the marker held the URL itself, as "href".
     legacy = recorded.get("href") == asset.href
     if not (recorded.get("href_sha256") == _href_digest(asset.href) or legacy):
         return False
@@ -247,12 +196,8 @@ def materialization_current(asset: Asset, out_dir: Path) -> bool:
     if isinstance(members, list) and not all((out_dir / str(name)).is_file() for name in members):
         return False
     if legacy:
-        # Accepting it is not enough: the URL it holds can carry a query token,
-        # and it was written world-readable. Rewrite it before saying "current",
-        # so the credential stops being at rest the first time we look at it.
-        # If that rewrite fails, the token is still there — swallowing the error
-        # and reporting "current" would leave it there for good, so report not
-        # current instead and let the archive be materialized again.
+        # The URL can carry a token, so it has to go. If it cannot, fetching the archive
+        # again replaces the marker.
         return _migrate_marker(out_dir / _MATERIALIZATION_MARKER, asset)
     return True
 
@@ -302,14 +247,10 @@ def _files_not_of(asset: Asset, directory: Path) -> list[str]:
 def refuse_a_shared_directory(asset: Asset, out_dir: Path, destination: Path | None = None) -> None:
     """Raise ValueError if *out_dir* is a link to a directory an archive may not replace.
 
-    Publishing one replaces the whole directory. Behind a link that can be any
-    directory: the one the link is in, another Dataset's, or one with other files.
-    A download completed there earlier does not settle it, since anyone who uses
-    the directory can have added to it since.
+    Publishing one replaces the whole directory, which behind a link can be another
+    Dataset's or hold other files. Asked every time, since files can be added there later.
 
-    *destination* is the directory about to be replaced, where that was settled
-    earlier. *out_dir* has to lead there still: a link pointed elsewhere meanwhile
-    would have the new place judged and the old one replaced.
+    *destination* is the directory about to be replaced. *out_dir* must still lead there.
     """
     real, bronze = out_dir.resolve(), out_dir.parent.resolve()
     if destination is not None and destination != real:
@@ -336,12 +277,12 @@ def materialize_archive(
     out_dir: Path,
     *,
     fetcher: Fetcher,
-    force: bool = False,
     timeout: int = 120,
 ) -> DownloadResult:
-    """Fetch and extract one Archive Asset as a staged, complete Bronze directory."""
-    if not force and materialization_current(asset, out_dir):
-        return DownloadResult(total_assets=1, skipped=1)
+    """Fetch and extract one Archive Asset as a staged, complete Bronze directory.
+
+    Whatever is there already: whether it has to be is ``refresh_archive``'s to decide.
+    """
     refuse_a_shared_directory(asset, out_dir)
 
     def write(fetcher: Fetcher, asset: Asset, path: Path, _etag: str | None) -> WriteResult:
@@ -386,10 +327,7 @@ OnError = Literal["count", "raise"]
 def _dedupe_by_destination(pairs: list[tuple[Asset, Path]]) -> tuple[list[tuple[Asset, Path]], int]:
     """Keep one (asset, destination) pair per destination path, and count the drops.
 
-    Two hrefs resolving to the same local filename would have workers streaming
-    into the same ``.part`` file at once and corrupting it. A collision is an
-    upstream naming quirk we can't resolve here, so keep the first and say so
-    rather than dropping one silently.
+    Two workers writing one file would corrupt it. The first is kept, and the other logged.
     """
     kept: dict[Path, Asset] = {}
     dropped = 0
@@ -408,9 +346,7 @@ def _record_etag(etags: dict[str, str] | None, asset: Asset, outcome: WriteResul
     if outcome.etag:
         etags[asset.href] = outcome.etag
     else:
-        # Server returned 200 without an ETag. Keeping the old one would re-send
-        # it as If-None-Match forever, so this asset would re-download every run
-        # and never once be skipped.
+        # Sending the old one again would download the file on every run.
         etags.pop(asset.href, None)
 
 
@@ -421,8 +357,7 @@ def _record_finished(
 ) -> None:
     """Record what an interrupted batch still finished.
 
-    The pool waits for the transfers already running, so their files are
-    published too, with nobody left in the loop to record them.
+    The pool lets running transfers finish, so their files are there too.
     """
     for fut, asset in transfers.items():
         if fut.done() and not fut.cancelled() and fut.exception() is None:
@@ -449,25 +384,17 @@ def fetch_all(
     Args:
         assets: What to fetch. Each lands at ``out_dir / asset.name``.
         out_dir: Destination directory, created if absent.
-        fetcher: The network port. Safe to share across the pool — it hands each
-            worker thread its own session.
+        fetcher: The network port, shared by the workers.
         workers: Concurrent transfers.
         write: How one asset becomes one file. :func:`stream_to_disk` for
             binaries, :func:`csv_to_disk` for the conditional-GET CSV path.
-        skip: Decided locally, before anything is queued — an existence check, or
-            a "local mtime is newer than the STAC ``updated``" check. Assets it
-            rejects are counted as skipped and never touched.
-        etags: The ETag store, read when submitting and updated as results
-            arrive. Mutated in place; the caller owns loading and saving it. An
-            interrupted batch leaves it holding every transfer that finished.
-        on_error: ``"count"`` isolates a failed asset so one transient 404 or
-            timeout can't abort the batch (and discard the ETags collected from
-            the others). ``"raise"`` re-raises the first failure, for callers
-            that cannot proceed with a partial set — a grid read needs its files.
-        finished: Called on the calling thread with the name of each file as its
-            transfer completes, for a caller that keeps its own record of them.
-            An interrupted batch can name a file twice, and leaves out none that
-            finished.
+        skip: Decides without asking the server that a file is current. It counts as skipped.
+        etags: The ETag store, updated in place as files arrive, also when interrupted.
+            The caller loads and saves it.
+        on_error: ``"count"`` goes on after a failed file. ``"raise"`` ends at the first,
+            for a caller that needs the whole set.
+        finished: Called on the calling thread with the name of each file that arrived. An
+            interrupted batch can name one twice, but leaves none out.
         label: Noun for the log lines ("CSV", "metadata", "binary", "grid").
 
     Returns:
@@ -501,9 +428,7 @@ def fetch_all(
         future_to_asset: dict[Future[WriteResult], Asset] = {}
         try:
             with worker_pool(min(workers, total)) as pool:
-                # ETags are read here, on the main thread, and written below as
-                # results arrive — also on the main thread. The store is never
-                # touched from a worker.
+                # The ETag store is only touched on this thread, never by a worker.
                 for asset, filepath in queued:
                     etag = (etags or {}).get(asset.href)
                     future_to_asset[pool.submit(write, fetcher, asset, filepath, etag)] = asset
@@ -513,8 +438,7 @@ def fetch_all(
                         outcome = fut.result()
                     except Exception as exc:
                         if on_error == "raise":
-                            # The pool drops what has not started: a read that is
-                            # already lost must not fetch the rest of its set.
+                            # The pool drops what has not started.
                             raise
                         failed += 1
                         logger.warning(
@@ -557,7 +481,6 @@ __all__ = [
     "Writer",
     "already_current",
     "csv_to_disk",
-    "exists",
     "fetch_all",
     "materialization_current",
     "materialize_archive",

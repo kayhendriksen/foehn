@@ -320,7 +320,12 @@ def test_csv_download_since_filter(tmp_path):
         ("2026-10-25T10:30:00Z", True),
         ("2026-10-25T09:59:59.5Z", False),
         ("2026-10-25T10:00:00.250+00:00", True),
+        # Without an offset it is UTC, as it is when a grid file's date is compared.
+        ("2026-10-25T10:30:00", True),
+        ("2026-10-25T09:30:00", False),
         ("", True),  # unreadable: a redundant fetch beats a silent skip
+        ("not-a-date", True),
+        (None, True),
     ],
 )
 def test_since_compares_instants_not_strings(tmp_path, updated, fetched):
@@ -1621,7 +1626,7 @@ def test_a_killed_csv_download_resumes_where_it_stopped(tmp_path):
 import os, sys, time
 from pathlib import Path
 from foehn import refresh, registry
-from foehn.state import load_etags
+from foehn.bronze import read_pending
 from foehn.workspace import Workspace
 from tests.fakes import InMemoryFetcher, stac_item
 
@@ -1635,7 +1640,9 @@ get = fake.get
 def killed_at_the_last(url, **kwargs):
     if url == urls[-1]:
         deadline = time.monotonic() + 10
-        while set(load_etags(workspace)) != set(urls[:-1]):
+        last = urls[-1].rsplit("/", 1)[-1]
+        # Written after the ETags, so once it is there they are too.
+        while read_pending(workspace.bronze("smn")) != {last}:
             if time.monotonic() > deadline:
                 os._exit(3)
             time.sleep(0.01)

@@ -1,16 +1,8 @@
 """Deprecated compatibility shim for the pre-0.5 ``foehn.client`` module.
 
-``client`` was one module doing the work that ``downloads``, ``transfer``,
-``fetch``, ``state`` and ``archives`` now do separately, and splitting it up
-deleted the import path along with it. Most of what lived here was internal
-machinery with no caller outside foehn, but the run state and ETag helpers were
-importable, documented and took a plain ``Path`` — so code written against
-v0.4.0 stopped importing at all rather than stopping at one changed call.
-
-Everything here forwards to :mod:`foehn.state` and warns. The signatures are
-v0.4.0's: a ``data_dir`` path, not a :class:`~foehn.workspace.Workspace`. New
-code should use :mod:`foehn.state` with a Workspace, or the public
-:func:`foehn.download` / :func:`foehn.load` entry points.
+Its run state and ETag helpers were documented, so they still work here: with v0.4.0's
+signatures, a ``data_dir`` path, and a warning. New code should use :mod:`foehn.state` with a
+:class:`~foehn.workspace.Workspace`, or :func:`foehn.download` and :func:`foehn.load`.
 """
 
 from __future__ import annotations
@@ -66,11 +58,7 @@ def save_last_run(data_dir: Path, timestamp: str | None = None) -> None:
 
 
 def __getattr__(name: str) -> NoReturn:
-    """Name the replacement for the download helpers rather than 404 on them.
-
-    These moved rather than disappeared, and an AttributeError on a module that
-    exists is a worse signpost than the one line saying where the work went.
-    """
+    """Name the replacement for the download helpers, which have moved."""
     if name in _REPLACEMENTS:
         raise AttributeError(
             f"foehn.client.{name}() was removed in 0.5; the download paths now live behind "

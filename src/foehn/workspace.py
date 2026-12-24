@@ -1,14 +1,10 @@
 """Where foehn's files live.
 
-One module owns the layout — **Bronze**, Parquet, Zarr and the two state files —
-and one rule resolves its root: the caller's argument, else ``$FOEHN_DATA_DIR``,
-else ``./data/meteoswiss``. One rule, so the same environment sends ``foehn
-download`` and ``foehn.download()`` to the same directory.
+The layout of **Bronze**, Parquet, Zarr and the two state files, and the one rule for its root:
+the caller's argument, else ``$FOEHN_DATA_DIR``, else ``./data/meteoswiss``.
 
-Sits below everything and imports nothing of foehn's. The public functions keep
-taking ``data_dir=`` and build one of these; everything inside foehn takes the
-:class:`Workspace` itself, so no module below the seam derives a path from
-another path.
+Imports nothing of foehn's. The public functions take ``data_dir=`` and build a
+:class:`Workspace`, which everything inside foehn takes.
 """
 
 from __future__ import annotations
@@ -31,10 +27,8 @@ DEFAULT_ROOT = ("data", "meteoswiss")
 def user_cache_root() -> Path:
     """The per-user cache directory, for a process that has no working directory of its own.
 
-    An MCP server is started wherever its client likes — often ``/``, where
-    nothing can be written — so the working-directory default sent its grid
-    downloads somewhere unwritable or unexpected. Follows each platform's
-    convention, as ``platformdirs`` would, without depending on it.
+    An MCP client can start its server anywhere, often in ``/``, where nothing can be written.
+    Follows each platform's convention, as ``platformdirs`` does.
     """
     if sys.platform == "win32":
         base = os.environ.get("LOCALAPPDATA")
@@ -54,9 +48,8 @@ def _slug(match: str | None, variables: tuple[str, ...] | None = None) -> str:
         # A domain of its own, so no ``match`` can name the same store.
         identity, domain = json.dumps([match, variables]), b"variables"
     readable = re.sub(r"[^0-9A-Za-z]+", "_", readable).strip("_")[:64] or "match"
-    # Delimiters matter to substring matching: ``tas`` also selects tasmax,
-    # whereas ``_tas_`` does not. A digest preserves that distinction, including
-    # case on case-insensitive filesystems, without allowing path separators.
+    # ``tas`` also selects tasmax, and ``_tas_`` does not. The digest keeps such matches apart,
+    # also where file names ignore case.
     digest = hashlib.blake2b(identity.encode("utf-8"), digest_size=16, person=domain).hexdigest()
     return f"{readable}__{digest}"
 
@@ -71,20 +64,11 @@ class Workspace:
     def resolve(cls, data_dir: Path | str | None = None) -> Workspace:
         """Build a workspace: explicit argument wins, then the environment, then the default.
 
-        The one rule. A caller that passes ``data_dir`` is answered exactly; a
-        caller that passes nothing gets ``$FOEHN_DATA_DIR`` whether it reached
-        foehn through the CLI or through the Python API.
+        The same for the command line and the Python API. A leading ``~`` is expanded, since not
+        every caller goes through a shell.
 
-        A leading ``~`` is expanded to the home directory in both, since neither
-        an MCP client config nor a Python string passes through a shell that
-        would expand it first.
-
-        Resolved (symlinks followed, ``.``/``..`` collapsed) so that two spellings
-        of the same directory — a relative path here, an absolute or symlinked one
-        there — produce the same root. Every ownership and cache lock foehn takes
-        is filed under a path derived from this one; leaving it unresolved lets a
-        process lock against itself the moment it opens the same directory twice
-        under different spellings.
+        Symlinks and ``..`` are resolved, so that two spellings of a directory give one root.
+        Locks are filed under it, and a process could otherwise wait for itself.
         """
         if data_dir is not None:
             return cls(Path(data_dir).expanduser().resolve())
@@ -107,11 +91,8 @@ class Workspace:
         """The store path for *dataset*, narrowed by *match* and *variables* where given.
 
         The name encodes both so two filtered slices of one collection do not
-        overwrite each other. The order and repetition of *variables* do not
-        change what is stored — :func:`~foehn.grids.select_variables` refuses the
-        selections where they would — so they do not change the name. Takes the facts
-        the name is made of rather than a finished name: how they are spelled is
-        this module's rule.
+        overwrite each other. The order and repetition of *variables* change neither what is
+        stored nor the name.
         """
         name = dataset
         if match is not None or variables is not None:

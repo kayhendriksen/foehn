@@ -1,14 +1,9 @@
 """Getting a grid kind's matched files onto disk.
 
-What :mod:`foehn.transfer` and :mod:`foehn.assets` are to the download paths,
-for the one path that reads what it fetches: list the collection, keep the
-assets a ``match`` selects, refuse a match wider than the kind can hold, and have
-:mod:`foehn.refresh` bring those up to date. :mod:`foehn.grids` opens the files this hands back and
-knows nothing about where they came from.
-
-Called from :mod:`foehn.registry`, configured by the :class:`~foehn.grids.GridReader`
-on the kind's row — the suffixes, the file caps and whether a STAC ``datetime``
-means a model run are all facts about the kind, stated there.
+Lists the collection, keeps the assets a ``match`` selects, refuses more than the kind can
+hold, and has :mod:`foehn.refresh` bring them up to date. :mod:`foehn.grids` opens the files
+and knows nothing about where they came from. What differs between kinds comes from the
+:class:`~foehn.grids.GridReader` on the kind's row in :mod:`foehn.registry`.
 """
 
 from __future__ import annotations
@@ -23,37 +18,26 @@ from foehn.assets import Asset, assets_of, other_extensions
 from foehn.collections import COLLECTIONS
 from foehn.fetch import Fetcher, FetchError, worker_pool
 from foehn.refresh import refresh_to_read
-from foehn.transfer import upstream_revision
 from foehn.workspace import Workspace
 
 logger = logging.getLogger(__name__)
 
 
-# Grid collections are listed on *every* open, including repeat opens of an
-# already-cached file: ensure_grid_files deliberately verifies the match against
-# the collection rather than the local cache. That is why this path lists with
-# cache=True while the download paths do not — noticing what changed upstream is
-# their job. How long a cached listing stays valid is derived from what the walk
-# cost, which only the fetcher can measure, so it lives there (see
-# foehn.fetch._LISTING_TTL_FACTOR).
+# Every open lists the collection, also when the file is cached, to check the match against it.
+# So a recent listing may be reused here, unlike for a download, which looks for what is new.
 
 
-# A GRIB2 forecast filename carries its model run as a bare YYYYMMDDHHMM stamp
-# and its lead time in hours right after it
-# (icon-ch1-eps-202605231500-0-t_2m-ctrl.grib2), which is also what a caller's
-# ``match`` must contain to select a single field.
+# A GRIB2 forecast filename has its run as YYYYMMDDHHMM, then its lead time in hours
+# (icon-ch1-eps-202605231500-0-t_2m-ctrl.grib2).
 _RUN_STAMP_RE = re.compile(r"(?<!\d)(\d{12})(?!\d)")
 _RUN_LEAD_RE = re.compile(r"(?<!\d)(\d{12})-(\d+)-")
 
-# The forecast collections are one STAC item *per file* and the API caps a page
-# at 100 items, so forecast_icon_ch1's ~57,000 items are ~570 requests in a row
-# — about three minutes. Item ``datetime`` is the valid time, and the
-# collection's temporal extent bounds it, so a walk that cannot be narrowed to
-# one instant is split into windows of this width and fetched side by side.
+# The forecast collections have one STAC item per file, at most 100 to a page: the ~57,000 of
+# forecast_icon_ch1 take about three minutes one after another. So they are listed in windows of
+# this width at the same time, unless the match names one instant.
 _LISTING_WINDOW = timedelta(hours=1)
 _LISTING_WORKERS = 16
-# A sanity bound on the split: an extent wider than this many windows is not
-# the rolling forecast window this is for, so it is walked the plain way.
+# A collection that would need more windows than this is listed in one walk.
 _MAX_LISTING_WINDOWS = 400
 
 
@@ -69,16 +53,12 @@ def _stac_instant(moment: datetime) -> str:
 def _run_datetime_filter(match: str | None) -> str | None:
     """Map a ``match`` onto the STAC ``datetime`` of the one field it names.
 
-    A forecast item's ``datetime`` is its *valid* time — the run plus the lead
-    time — not the run. So only a match carrying both (``<run>-<lead>-``) pins
-    one instant, narrowing forecast_icon_ch1 to the ~800 items valid then. A
-    match with the run alone walks by window instead (see
-    :func:`_list_by_window`): sent as an instant, the run time finds the field
-    only at lead 0.
+    A forecast item's ``datetime`` is the run plus the lead time. So only a match with both
+    (``<run>-<lead>-``) names one instant, which narrows forecast_icon_ch1 to ~800 items. With
+    the run alone, :func:`_list_by_window` is used: sent as an instant, the run would find only
+    lead 0.
 
-    Only reached for a kind whose :attr:`GridReader.run_datetime` says its
-    ``datetime`` means that. The other listings are small anyway (radar_precip is
-    16 items), so they lose nothing by walking in full.
+    Only for a kind whose :attr:`GridReader.run_datetime` says so. The other listings are small.
     """
     if match is None:
         return None
@@ -143,9 +123,8 @@ def _list_by_window(collection_id: str, fetcher: Fetcher, *, cache: bool = True)
 def list_forecast(collection_id: str, fetcher: Fetcher, *, cache: bool = True) -> list[dict[str, Any]]:
     """A forecast collection's full listing: by window when possible, else in one walk.
 
-    Also the download path's listing for these collections, which passes
-    ``cache=False``: noticing a new run is that path's whole job. The API lists
-    oldest first, so nothing short of the full listing reaches the newest run.
+    Also used by the download path, with ``cache=False`` to notice a new run. The API lists the
+    oldest first, so only the full listing reaches the newest run.
     """
     by_window = _list_by_window(collection_id, fetcher, cache=cache)
     return by_window if by_window is not None else fetcher.items(collection_id, cache=cache)
@@ -154,9 +133,7 @@ def list_forecast(collection_id: str, fetcher: Fetcher, *, cache: bool = True) -
 def _available_runs_hint(assets: list[Asset]) -> str:
     """Name the runs a forecast collection holds now, for a match that found none.
 
-    The runs roll off after about a day, so a ``match`` copied from documentation
-    or an older session is the usual way to reach this — and the bare "nothing
-    matched" left the caller guessing which stamps would.
+    Runs are gone after about a day, so a ``match`` copied from documentation finds nothing.
     """
     runs = sorted({found.group(1) for a in assets if (found := _RUN_STAMP_RE.search(a.name))})
     if not runs:
@@ -172,9 +149,8 @@ def _available_runs_hint(assets: list[Asset]) -> str:
 def _product_range_hint(assets: list[Asset], match: str) -> str:
     """Name the first and last file of the product a single-file ``match`` reaches for.
 
-    Radar composites are named product-first (``cpc``, ``bzc``, …) with the time
-    after it and roll off after a couple of weeks, so the range of that product
-    is what tells the caller which timestamps exist.
+    Radar files are named by product (``cpc``, ``bzc``, …) and then time, and are gone after a
+    couple of weeks.
     """
     product = re.match(r"[A-Za-z]+", match)
     if product is None:
@@ -211,12 +187,11 @@ def _grid_assets(
     Returns the matching assets plus the other extensions seen, which feed the
     "available asset types" hint when nothing matches.
     """
-    # One file listed under two keys is one file, or it would exceed a one-file cap.
-    # Of what the two say, the latest revision counts: by the other one, a local
-    # copy from before it would pass for current.
+    # A file listed under two keys counts once, with the later revision of the two: by the
+    # other, an outdated local copy would pass for current.
     newest: dict[str, tuple[datetime, Asset]] = {}
     for asset in assets_of(items, suffixes=suffixes, contains=match):
-        revision = upstream_revision(asset) or datetime.min.replace(tzinfo=UTC)
+        revision = asset.updated_at or datetime.min.replace(tzinfo=UTC)
         if asset.href not in newest or revision > newest[asset.href][0]:
             newest[asset.href] = (revision, asset)
     matched = [asset for _, asset in newest.values()]
@@ -242,13 +217,10 @@ def ensure_grid_files(
     substring, which is how callers narrow a heterogeneous multi-file collection
     to a coherent set.
 
-    Always consults the remote listing first (when reachable), so it can (a)
-    verify a single-file (GRIB2/radar) match resolves to exactly one file in the
-    *collection* — not merely one file in a sparse local cache — and (b) avoid
-    handing back a partial multi-file cache left by an interrupted download. How the
-    files are replaced, and when local ones are used instead, is
-    :func:`~foehn.refresh.refresh_to_read`'s; the per-format file cap holds for
-    those too.
+    Asks the remote listing first, to check that a single-file match (GRIB2/radar) finds one
+    file in the *collection* and not just in the cache, and that no file of a set is missing.
+    How files are replaced, and when local ones are used instead, is
+    :func:`~foehn.refresh.refresh_to_read`'s. The file cap holds for those too.
     """
     sfx = "/".join(suffixes)
     collection_id = COLLECTIONS[dataset]
@@ -264,9 +236,8 @@ def ensure_grid_files(
         matched, other_exts = _grid_assets(items, suffixes, match)
 
         if not matched and datetime_filter is not None:
-            # The run-narrowed listing came back with nothing usable. Rather than
-            # report a file as missing on the strength of an optimisation, fall back
-            # to the full walk — slow, but it is exactly what happened before.
+            # The narrowed listing found nothing usable. Before calling a file missing, look at
+            # the full one.
             logger.debug("No %s assets for %r under datetime=%s; retrying unfiltered", sfx, match, datetime_filter)
             items = list_forecast(collection_id, fetcher)
             matched, other_exts = _grid_assets(items, suffixes, match)
@@ -284,8 +255,7 @@ def ensure_grid_files(
             found = ", ".join(sorted(other_exts)) or "none"
             raise ValueError(f"No {sfx} assets found for {dataset!r} (available asset types: {found}).")
 
-        # Enforce the per-format file cap before downloading so an over-broad match
-        # (e.g. a whole forecast run) can't pull hundreds of files off the network.
+        # Before downloading, so that a wide match cannot fetch hundreds of files.
         _raise_if_too_many(dataset, match, [asset.name for asset in matched], max_files)
         return matched
 

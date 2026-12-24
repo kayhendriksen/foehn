@@ -1,7 +1,7 @@
 """Evidence that a rolling CSV output has disappeared upstream.
 
-Each successful refresh records its full listing before pruning Bronze, and notes
-when a file it stopped listing first went missing. Conversion and Delta ingestion
+Each clean refresh prunes Bronze and then records its full listing, noting when a
+file that is no longer listed first went missing. Conversion and Delta ingestion
 retire a group only when it is gone locally and a later listing shows it has
 stayed unlisted for :data:`RETIREMENT_GRACE`, so an incomplete listing cannot
 delete an output. A group an older foehn pruned has no such note, and waits the

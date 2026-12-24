@@ -1,10 +1,8 @@
 """STAC assets, with the facts their filenames carry already parsed out.
 
-The listing comes back from :mod:`foehn.fetch` as raw STAC dicts, because what
-a time slice or a forecast run *is* belongs to MeteoSwiss, not to the transport.
-Turning those dicts into :class:`Asset` values, and picking the ones a call
-wants, happens here — in one place rather than in each caller, so the download
-and load paths agree on which forecast you get.
+Listings come from :mod:`foehn.fetch` as raw STAC dicts. This module turns them into
+:class:`Asset` values and picks the ones a call wants, so that the download and load paths
+agree on which forecast that is.
 """
 
 from __future__ import annotations
@@ -12,6 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from foehn._urls import asset_filename, is_plain_filename
@@ -25,13 +24,26 @@ from foehn.collections import (
 logger = logging.getLogger(__name__)
 
 
+def _stated_instant(updated: str | None) -> datetime | None:
+    """The moment a listing states, or None if it states none that can be read.
+
+    STAC times are UTC, so one written without its offset is taken as that.
+    """
+    if not updated:
+        return None
+    try:
+        moment = datetime.fromisoformat(updated)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+
+
 @dataclass(frozen=True)
 class Asset:
     """One downloadable file in a STAC listing.
 
-    ``href`` keeps its query string, because that is what has to be fetched;
-    every other field is derived from the query-stripped name, because that is
-    what carries meaning.
+    ``href`` keeps its query string, which fetching needs. The other fields come from the name
+    without it.
     """
 
     href: str
@@ -68,6 +80,16 @@ class Asset:
         )
 
     @property
+    def updated_at(self) -> datetime | None:
+        """When MeteoSwiss last restated this file, or None if the listing does not say."""
+        return _stated_instant(self.updated)
+
+    @property
+    def item_updated_at(self) -> datetime | None:
+        """When MeteoSwiss last restated the file's item, or None if the listing does not say."""
+        return _stated_instant(self.item_updated)
+
+    @property
     def extension(self) -> str:
         """Lowercased suffix including the dot, or "" if the name carries none."""
         _, dot, ext = self.name.rpartition(".")
@@ -85,12 +107,10 @@ def assets_of(
 
     ``suffixes`` keeps only those file types, ``contains`` only names holding
     that substring, ``excludes`` drops names holding it (``_meta_``, mostly).
-    All three match the query-stripped name, which is the bug this replaces:
-    ``href.endswith(".csv")`` silently drops an asset served with a token.
+    All three match the name without its query string.
 
-    An asset whose name is not a plain file name is left out and logged: every
-    path that writes an asset joins its name onto a directory, and every path
-    reaches its assets through here.
+    An asset whose name is not a plain file name is left out and logged, since names are
+    joined onto a directory.
     """
     found: list[Asset] = []
     for item in items:
@@ -139,16 +159,13 @@ def select(
 ) -> list[Asset]:
     """Narrow *assets* to what a call actually wants.
 
-    ``time_slices`` keeps assets in those slices, and keeps assets that have no
-    slice at all — a file with no slice segment is unsliced data that every
-    query includes, not data that matches nothing.
+    ``time_slices`` keeps assets in those slices, and any without a slice, which belong to
+    every query.
 
     ``latest_run`` keeps only the newest *complete* forecast run — see
     :func:`~foehn.collections.newest_complete_run`; the newest run outright is
-    often still publishing. A forecast item is one *day* holding that day's
-    runs, so picking the newest item is not the same thing and picks an empty
-    one: the newest day is created at ~04:00 UTC and filled as its runs publish.
-    One run is ~32 files at ~30 MB; the retained window is ~40 runs.
+    often still publishing. Picking the newest item instead would not do: an item is a day of
+    runs, and the newest one starts out empty.
     """
     found = list(assets)
 

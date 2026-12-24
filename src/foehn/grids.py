@@ -1,63 +1,33 @@
 """How one gridded :class:`~foehn.collections.DatasetKind` becomes an xarray Dataset.
 
-The grid counterpart to :mod:`foehn.readers`, and placed the same way: below
-:mod:`foehn.registry`, so :class:`~foehn.registry.KindSpec` can carry a
-:class:`GridReader` beside its ``download``, ``convert`` and ``load`` adapters.
-The public ``open_dataset`` and ``to_zarr`` live in :mod:`foehn.api`, exactly as
-``load`` does.
+The grid counterpart to :mod:`foehn.readers`. ODIM's scaling is in :mod:`foehn.odim`,
+ICON's cell coordinates in :mod:`foehn.icon`, and fetching the files is injected.
 
-Upstream's file conventions are not here: ODIM's gain/offset/nodata scaling is
-:mod:`foehn.odim`, ICON's unstructured cell coordinates are :mod:`foehn.icon`,
-and getting a match's files onto disk is an injected acquisition adapter. What
-is left is the readers themselves — the same split the tabular path has between
-``readers``, ``meteocsv``, ``assets`` and ``transfer``.
+* NetCDF (climate grids, normals, scenarios): xarray picks the engine.
+* GRIB2 (ICON-CH1/CH2 forecasts, KENDA analysis): cfgrib. Fields are on a 1-D
+  ``values`` dimension, with ``lat``/``lon`` joined from the collection's constants file.
+* HDF5/ODIM radar composites (CombiPrecip, hail): Cartesian grids on Swiss LV95 x/y,
+  not polar volumes, so not xradar.
 
-Supported formats
------------------
-* NetCDF (climate grids, normals, scenarios) — xarray auto-detects the engine.
-* GRIB2 (ICON-CH1/CH2 forecasts, KENDA analysis) — cfgrib engine.
-* HDF5/ODIM radar composites (CombiPrecip, hail) — bespoke ODIM reader. These are
-  Cartesian ``COMP`` grids (not polar volumes, so not xradar): read via h5py with
-  ODIM gain/offset scaling onto Swiss LV95 x/y coordinates.
-
-All formats install via the single optional 'grids' extra (``pip install
-"foehn[grids]"``). GRIB2 and radar collections hold thousands of single-field
-files, so opening one requires a ``match`` that resolves to a single file (the
-cap is enforced before downloading). ICON GRIB2 comes back on a 1-D ``values``
-dimension; cell ``lat``/``lon`` are joined from the collection's horizontal-
-constants file (best-effort), so the unstructured grid is geo-referenced.
-
-Opening reads a single file; a kind's :attr:`GridReader.cube` assembles the
-matched set into one store using the best method for that kind — radar stacks
-timesteps into ``(time, y, x)`` incrementally, GRIB2 promotes its varying
-forecast axes into an N-D cube via combine_by_coords. Both paths download to the
-local bronze cache and read from disk (the tabular ``to_parquet()`` analog). A
-cloud-lazy GRIB2 path (kerchunk/VirtualiZarr, to avoid loading the whole set
-into memory) is future work.
+GRIB2 and radar collections hold thousands of single-field files, so opening one needs
+a ``match`` that selects one file. :attr:`GridReader.cube` puts many into one store.
 """
 
 from __future__ import annotations
 
-import atexit
 import contextlib
 import hashlib
 import logging
-import os
 import re
-import shutil
-import threading
-import time
-import uuid
 import warnings
-from collections.abc import Callable, Generator
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import ModuleType
-from typing import IO, TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
-from foehn import icon, odim, zarrstore
-from foehn._locking import is_held, take_hold
+from foehn import icon, odim, snapshots, zarrstore
 from foehn.bronze import hold
 from foehn.collections import COLLECTION_META
 from foehn.fetch import Fetcher
@@ -105,13 +75,7 @@ def require_grib2() -> None:
 
 
 def _require_dask() -> None:
-    """dask is *not* part of the 'grids' extra, and ``rechunk=`` needs it.
-
-    Named here with the other three so every optional-import message foehn can
-    raise sits in one place. Private, unlike them: nothing in ``KINDS`` carries
-    it — rechunking is a caller's request, not a property of a kind — so
-    :meth:`GridReader.write_store` checks it before anything is fetched.
-    """
+    """Raise ImportError if dask, which the 'grids' extra leaves out, is missing."""
     if not _dask_available():
         raise ImportError(
             "to_zarr(rechunk=...) requires dask, which is not part of the "
@@ -139,261 +103,21 @@ def require_radar() -> None:
         ) from exc
 
 
-# --- A stable set of files to read from ------------------------------------
-
-_SNAPSHOT_PREFIX = ".foehn-snapshot-"
-_HOLD_PREFIX = ".foehn-hold-"
-_SNAPSHOT_STALE_AFTER = 24 * 60 * 60
-
-# One id for this process, for its whole life. It names both the hold and the
-# snapshots the hold speaks for, so another process can ask "is the owner of
-# this snapshot still running?" with a single lock file rather than one per
-# snapshot. A hold per snapshot would cost a descriptor per read, and enough
-# reads would exhaust the process's descriptors even with every Dataset closed.
-_HOLD_ID = uuid.uuid4().hex
-
-_holds: dict[Path, IO[bytes]] = {}
-"""The one open hold per bronze directory this process has snapshotted into."""
-
-_InodeKey = tuple[str, tuple[tuple[int, int], ...]]
-"""A directory, and the ``(device, inode)`` of each file read from it."""
-
-_reusable: dict[_InodeKey, list[Path]] = {}
-"""Snapshots keyed by the inodes they link, so repeated reads share one."""
-
-_made: list[Path] = []
-"""Snapshot directories to remove on the way out."""
-
-_pinned: set[Path] = set()
-"""Snapshots an ordinary read was handed. Kept until exit: see _clean_snapshots."""
-
-_users: dict[Path, int] = {}
-"""How many open :func:`transient_snapshots` scopes are reading through each snapshot."""
-
-_registry_lock = threading.Lock()
-"""Guards the four registries above: the MCP server reads grids from many threads."""
-
-_scope = threading.local()
-
-
-def _hold_id_of(snapshot: Path) -> str:
-    return snapshot.name[len(_SNAPSHOT_PREFIX) :].split("-", 1)[0]
-
-
-def _take_process_hold(out_dir: Path) -> None:
-    """Say, once per directory, that this process has live snapshots here."""
-    if out_dir in _holds:
-        return
-    _holds[out_dir] = take_hold(out_dir / f"{_HOLD_PREFIX}{_HOLD_ID}.lock")
-
-
-def _reap_stale_snapshots(out_dir: Path) -> None:
-    """Remove snapshots whose owner is gone.
-
-    Age alone is not abandonment. A process can outlive the lifetime below and
-    still be reading through its snapshot, and deleting one out from under a
-    live Dataset turns a stale directory into a FileNotFoundError mid-read — so
-    the owner's hold is asked first.
-    """
-    cutoff = time.time() - _SNAPSHOT_STALE_AFTER
-    for candidate in out_dir.glob(f"{_SNAPSHOT_PREFIX}*"):
-        try:
-            if candidate.stat().st_mtime >= cutoff:
-                continue
-            if is_held(out_dir / f"{_HOLD_PREFIX}{_hold_id_of(candidate)}.lock"):
-                logger.debug("%s is old but its owner is still running; leaving it", candidate.name)
-                continue
-            shutil.rmtree(candidate, ignore_errors=True)
-        except OSError:
-            continue
-    # A process that is killed leaves its hold's file behind too. Only the
-    # process that made one ever locks it, so an old one nobody holds is done with.
-    for lock in out_dir.glob(f"{_HOLD_PREFIX}*.lock"):
-        with contextlib.suppress(OSError):
-            if lock.stat().st_mtime < cutoff and not is_held(lock):
-                lock.unlink()
-
-
-def _inode_key(out_dir: Path, files: list[Path]) -> _InodeKey | None:
-    """What makes two reads the same read: the very inodes they would link."""
-    try:
-        return (str(out_dir), tuple(sorted((f.stat().st_dev, f.stat().st_ino) for f in files)))
-    except OSError:
-        return None
-
-
-def _snapshot(files: list[Path], out_dir: Path) -> list[Path]:
-    """Give the reader a set of files that cannot change underneath it.
-
-    Holding the refresh lock until the files were open is not enough. xarray
-    keeps a bounded cache of open files and *closes* the ones it evicts, then
-    reopens them **by path** on the next lazy read — so a Dataset opened from a
-    coherent set still returned a later generation once its handle had been
-    evicted and the file replaced underneath.
-
-    A hard link names the inode, not the path. Publication replaces a file by
-    renaming over it, which leaves the inode this link holds untouched, so a
-    reopen through the snapshot reads the bytes it opened. Nothing is copied.
-
-    Reads of the same inodes share one snapshot: a loop that opens the same
-    unchanged files would otherwise leave a directory per pass, each pinning the
-    generation it linked.
-
-    Where the filesystem has no hard links, the files are *copied* instead:
-    falling back to the originals would silently bring the race back. The copy
-    is announced because it is slow.
-
-    Resolved once, here, before it names anything: ``out_dir`` reaches this
-    function as whatever spelling its caller used, and the ownership hold and
-    the reuse cache both key on it directly. Two spellings of one directory
-    otherwise look like two directories — worse, a second hold on the same
-    real directory opens a fresh handle on the same lock file and flocks it
-    against the handle this process already holds, so ``take_hold`` raises
-    ``BlockingIOError`` locking against itself rather than recognizing it
-    already owns the directory.
-    """
-    out_dir = out_dir.resolve()
-    _reap_stale_snapshots(out_dir)
-
-    key = _inode_key(out_dir, files)
-    if key is not None:
-        with _registry_lock:
-            existing = _reusable.get(key)
-        if existing and all(link.exists() for link in existing):
-            _claim(existing[0].parent)
-            return existing
-
-    snapshot = out_dir / f"{_SNAPSHOT_PREFIX}{_HOLD_ID}-{uuid.uuid4().hex}"
-    snapshot.mkdir(mode=0o700)
-    try:
-        _take_process_hold(out_dir)
-        linked = [_link_or_copy(source, snapshot / source.name) for source in files]
-    except BaseException:
-        shutil.rmtree(snapshot, ignore_errors=True)
-        raise
-    with _registry_lock:
-        _made.append(snapshot)
-        if key is not None:
-            _reusable[key] = linked
-    _claim(snapshot)
-    return linked
-
-
-def _claim(snapshot: Path) -> None:
-    """Record who reads through *snapshot*: the innermost transient scope, or a pinned read."""
-    stack = getattr(_scope, "stack", None)
-    with _registry_lock:
-        if stack:
-            stack[-1].append(snapshot)
-            _users[snapshot] = _users.get(snapshot, 0) + 1
-        else:
-            _pinned.add(snapshot)
-
-
-@contextlib.contextmanager
-def transient_snapshots() -> Generator[None]:
-    """Remove the read snapshots taken inside this block once it ends.
-
-    For a caller that closes every Dataset it opens before leaving the block —
-    the MCP server's ``describe_grid``. Snapshots are otherwise kept until the
-    process exits (see :func:`_clean_snapshots`), so a long-running server kept
-    one per call, each pinning the generation of the files it linked long after
-    upstream had replaced them. A snapshot also handed to a read outside any
-    scope stays pinned, since that Dataset may still be reading through it.
-    """
-    stack = getattr(_scope, "stack", None)
-    if stack is None:
-        stack = _scope.stack = []
-    taken: list[Path] = []
-    stack.append(taken)
-    try:
-        yield
-    finally:
-        stack.pop()
-        for snapshot in taken:
-            _release(snapshot)
-
-
-def _release(snapshot: Path) -> None:
-    """Give back one scope's use of *snapshot*, removing it when nothing else reads through it.
-
-    Under the directory's refresh lock: a read decides to reuse a snapshot under
-    that lock, so it cannot claim this one in the middle of its removal.
-    """
-    with hold(snapshot.parent):
-        with _registry_lock:
-            remaining = _users.get(snapshot, 0) - 1
-            if remaining > 0:
-                _users[snapshot] = remaining
-                return
-            _users.pop(snapshot, None)
-            if snapshot in _pinned:
-                return
-            if snapshot in _made:
-                _made.remove(snapshot)
-            for key in [key for key, links in _reusable.items() if links and links[0].parent == snapshot]:
-                del _reusable[key]
-        shutil.rmtree(snapshot, ignore_errors=True)
-
-
-def _link_or_copy(source: Path, destination: Path) -> Path:
-    try:
-        os.link(source, destination)
-    except OSError as exc:
-        logger.warning(
-            "Could not hard-link %s into a read snapshot (%s); copying instead. This is slower, and "
-            "happens on filesystems without hard links.",
-            source.name,
-            exc,
-        )
-        shutil.copy2(source, destination)
-    return destination
-
-
-def _clean_snapshots() -> None:
-    """Drop this process's snapshots and release its holds.
-
-    Not tied to a Dataset's lifetime: a Dataset derived from another shares its
-    file handles but not its identity, so collecting the original would pull the
-    files out from under the derived one. Released at exit instead, and reaped
-    later by a process that finds them old and their owner gone.
-    """
-    for snapshot in _made:
-        shutil.rmtree(snapshot, ignore_errors=True)
-    _made.clear()
-    _reusable.clear()
-    _pinned.clear()
-    _users.clear()
-    for out_dir, held in _holds.items():
-        with contextlib.suppress(Exception):
-            held.close()
-        with contextlib.suppress(OSError):
-            (out_dir / f"{_HOLD_PREFIX}{_HOLD_ID}.lock").unlink()
-    _holds.clear()
-
-
-atexit.register(_clean_snapshots)
-
-
 # --- The adapter -----------------------------------------------------------
 
 
 Require = Callable[[], None]
 """Raise ImportError if this kind's optional dependencies are missing.
 
-A separate field rather than the first line of :data:`OpenAdapter` on purpose:
-the registry calls it *before* fetching anything, so a missing cfgrib fails in
-milliseconds instead of after a 900 MB download.
+Its own field, so that it can be checked before a large download.
 """
 
 
 class OpenAdapter(Protocol):
     """How one grid kind opens a matched set of local files.
 
-    Every adapter takes the same arguments and ignores what its kind does not
-    use — the same convention as :class:`~foehn.registry.DownloadAdapter`, and
-    for the same reason: with a per-kind call shape, every caller would have to
-    know the kinds.
+    Every adapter takes the same arguments and ignores those its kind does not use, so
+    callers need not know the kinds.
     """
 
     def __call__(
@@ -410,10 +134,8 @@ class OpenAdapter(Protocol):
 class CubeAdapter(Protocol):
     """How one grid kind assembles a matched set into a single Zarr store.
 
-    Writes rather than returns, which is not symmetry for its own sake: the
-    radar cube appends one timestep at a time so peak memory stays at a single
-    file however many timesteps the match spans. An adapter that returned a
-    Dataset would have to materialise the lot first.
+    Writes rather than returns, so that radar can append one timestep at a time and
+    never hold them all in memory.
     """
 
     def __call__(
@@ -447,15 +169,10 @@ class AcquireAdapter(Protocol):
 
 @dataclass(frozen=True)
 class GridReader:
-    """How one grid kind is read. Constructed in :data:`~foehn.registry.KINDS`.
-
-    The per-kind functions live here beside the implementation they call; the
-    configuration is stated in the registry row, exactly as ``key_columns`` and
-    ``sort_column`` are for the tabular readers.
-    """
+    """How one grid kind is read. Constructed in :data:`~foehn.registry.KINDS`."""
 
     acquire: AcquireAdapter
-    """Injected file-acquisition boundary; implemented above this read layer."""
+    """Puts the matched files on disk. Injected, since it belongs to a layer above."""
 
     suffixes: tuple[str, ...]
     """Asset extensions this kind reads. Other payloads (GeoTIFF/ZIP copies) are ignored."""
@@ -467,45 +184,33 @@ class GridReader:
     """Opens the matched files as one Dataset."""
 
     cube: CubeAdapter | None = None
-    """Assembles the matched set into one store, or None for a kind that needs no
-    cube builder — NetCDF combines a multi-file ``match`` on read already."""
+    """Assembles the matched set into one store. None for NetCDF, which combines files on opening."""
 
     max_files: int | None = None
     """How many matched files one open may combine.
 
-    None for NetCDF, which combines cleanly via combine_by_coords. GRIB2 and HDF5
-    are capped at 1: ICON forecasts are on an unstructured grid combine_by_coords
-    can't stack, and radar is one Cartesian composite per timestep (thousands per
-    collection). The cap is checked against the *remote* listing before
-    downloading, so an over-broad match is rejected even when one matching file
-    already happens to be cached.
+    None for NetCDF, which combines on its coordinates. 1 for GRIB2, whose unstructured
+    grid does not, and for radar, which has thousands of files. Checked against the
+    listing, before anything is downloaded.
     """
 
     cube_max_files: int | None = None
-    """The same cap for the cube path, which is a different number per kind.
-
-    GRIB2 holds the whole set in memory at once, so it is capped; radar appends
-    incrementally and deliberately wants every timestep the match spans.
-    """
+    """The same cap for a cube: GRIB2 holds the whole set in memory, radar one file at a time."""
 
     match_example: str | None = None
     """Seeds the "narrow your match" guidance for the capped kinds."""
 
     cube_match_example: str | None = None
-    """The same seed for the cube path, where a useful match is a wider one.
+    """The same for a cube, where a wider match is useful: a day, not a minute.
 
-    A single radar file is ``cpcYYDDDHHMM``; a radar cube wants the day prefix
-    ``cpcYYDDD``. Different advice, so a different field. Both are patterns, not
-    real names: real ones roll off within days, and an example that has expired
-    sends the caller to a match that cannot succeed.
+    Both are patterns, because a real file name is gone from the listing within days.
     """
 
     run_datetime: bool = False
     """Whether a STAC item's ``datetime`` is the valid time its filename encodes.
 
-    True for GRIB2 only, where it is the model run plus the lead time. The CSV
-    and radar collections set ``datetime`` to a catalog-refresh timestamp
-    unrelated to the data, where filtering on a real data date matches nothing.
+    True for GRIB2 only. For radar it is when the catalogue was refreshed, so filtering on
+    it would match nothing.
     """
 
     def open_dataset(
@@ -529,12 +234,7 @@ class GridReader:
                 "A match that finds nothing lists the times the collection holds now."
             )
         self.require()
-        # The acquisition validates the set and then hands back paths. Letting go
-        # of its lock at that point left the reader holding names, not files: a
-        # refresh could land between the check and the open, and the Dataset came
-        # back mixing generations that had each been coherent when checked. Held
-        # until the files are open, after which each reader has its own handles
-        # and a later replacement cannot reach them.
+        # Held until the files are open, so a refresh cannot replace some of them in between.
         out_dir = workspace.bronze(dataset)
         with hold(out_dir):
             files = self.acquire(
@@ -546,10 +246,9 @@ class GridReader:
                 run_datetime=self.run_datetime,
                 fetcher=fetcher,
             )
-            # Snapshotted, not merely opened: see _snapshot. The lock covers
-            # taking it, so the set it links is the set that was validated.
+            # xarray can reopen a file by its path later, so it gets paths no refresh replaces.
             opened = self.open(
-                _snapshot(files, out_dir), dataset=dataset, workspace=workspace, fetcher=fetcher, engine=engine
+                snapshots.take(files, out_dir), dataset=dataset, workspace=workspace, fetcher=fetcher, engine=engine
             )
         return select_variables(opened, variables)
 
@@ -566,10 +265,10 @@ class GridReader:
         workspace: Workspace,
         fetcher: Fetcher,
     ) -> None:
-        """Write a Zarr store behind the Grid reader seam."""
+        """Write the matched files to a Zarr store, as a cube with *stack*."""
         if stack and rechunk:
             raise ValueError("rechunk= is not supported with stack= (the cube is written separately).")
-        # Asked before anything is fetched: the source can be hundreds of MB.
+        # Before anything is fetched: the source can be hundreds of MB.
         _check_match(match)
         zarrstore.check_target(store, mode)
         if workspace.bronze(dataset).resolve().is_relative_to(store.resolve()):
@@ -587,9 +286,7 @@ class GridReader:
                     f'stack= needs match= to scope the cube for {dataset!r}, e.g. match="{self.cube_match_example}".'
                 )
             self.require()
-            # Held across the cube as well as the acquisition: a cube reads every
-            # matched file, so a refresh landing part-way through builds a store
-            # from two generations exactly as a plain read would.
+            # A cube reads every file as it goes, so the lock is held until it is written.
             with hold(workspace.bronze(dataset)):
                 files = self.acquire(
                     dataset,
@@ -611,10 +308,9 @@ class GridReader:
                 )
             return
 
-        # No Dataset escapes a conversion: close its files before releasing
-        # the snapshots, on failed writes/rechunking as well as successful ones.
+        # The Dataset is closed before its snapshot is removed, also when the write fails.
         with (
-            transient_snapshots(),
+            snapshots.transient(),
             self.open_dataset(
                 dataset,
                 match=match,
@@ -627,7 +323,7 @@ class GridReader:
 
 
 def _unknown_variables(ds: xr.Dataset, wanted: list[str]) -> list[str]:
-    """Identify failed selectors without counting virtual coordinates as missing."""
+    """The names in *wanted* that *ds* cannot select. A virtual one such as ``time.year`` it can."""
     missing = []
     for name in wanted:
         if name in ds.variables:
@@ -657,11 +353,7 @@ def _refuse_colliding_selectors(ds: xr.Dataset, wanted: list[str]) -> None:
 
 
 def select_variables(ds: xr.Dataset, variables: str | list[str] | None) -> xr.Dataset:
-    """Restrict a Dataset to the requested data variable(s), or return it whole.
-
-    Uniform across kinds, so the registry applies it once to whatever an open
-    adapter returned rather than each adapter restating it.
-    """
+    """Restrict a Dataset to the requested data variable(s), or return it whole."""
     if variables is None:
         return ds
     wanted = [variables] if isinstance(variables, str) else list(variables)
@@ -670,8 +362,7 @@ def select_variables(ds: xr.Dataset, variables: str | list[str] | None) -> xr.Da
         try:
             selected = ds[wanted]
         except (KeyError, AttributeError) as exc:
-            # xarray resolves implicit dimensions and derived fields such as
-            # time.year. Only check names individually after selection fails.
+            # Names are checked one by one only now, since xarray also accepts time.year.
             if not (missing := _unknown_variables(ds, wanted)):
                 raise
             available = ", ".join(sorted(str(name) for name in ds.data_vars))
@@ -686,8 +377,7 @@ def select_variables(ds: xr.Dataset, variables: str | list[str] | None) -> xr.Da
 # --- xarray-backed opens ---------------------------------------------------
 
 
-# Above this, combining files without dask is worth a warning: every value is
-# read into memory as the Dataset is built, before the caller touches any.
+# Combining more than this without dask, which reads it all into memory, is worth a warning.
 _IN_MEMORY_COMBINE_WARN_BYTES = 1 << 30
 
 
@@ -702,22 +392,14 @@ def _open_grid(
 ) -> xr.Dataset:
     """Open one or many grid files (NetCDF or GRIB2) into a single Dataset.
 
-    Multiple files are opened individually and merged with ``combine_by_coords``
-    rather than ``open_mfdataset``, which needs dask. Combining is only lazy
-    with dask, though: without it, concatenation reads every value of every
-    file into memory before anything is returned — four 67 MB files cost
-    382 MB on open. With dask installed each file is opened as dask arrays and
-    the combined Dataset stays lazy; without it, a combine over 1 GiB warns.
+    Combines with ``combine_by_coords`` because ``open_mfdataset`` needs dask. The result
+    is lazy only if dask is installed. Without it every value is read into memory.
 
-    ``combine_attrs="drop_conflicts"`` keeps global attributes shared by every
-    file (title, institution, …) but drops those that legitimately differ
-    between files (history, source, creation date). The default ("no_conflicts")
-    raises a MergeError on any such difference, even when the arrays combine
-    cleanly — which is common across a real multi-file MeteoSwiss set.
+    ``combine_attrs="drop_conflicts"`` because history and creation date differ between
+    the files of a set, which is an error by default.
 
-    Retries with ``decode_times=False`` when the source uses non-CF time units
-    that xarray/cftime cannot decode — MeteoSwiss climate normals, for example,
-    label their time axis "years since 1991-01-01", which is not CF-compliant.
+    Times xarray cannot decode are left as they are: the climate normals count in
+    "years since 1991-01-01", which CF does not allow.
     """
     kwargs: dict[str, Any] = {"engine": engine, "decode_times": True}
     if backend_kwargs:
@@ -730,9 +412,7 @@ def _open_grid(
         try:
             return xr.open_dataset(source, **kwargs)
         except ValueError as exc:
-            # xarray's CF decoder wraps unsupported units and out-of-range
-            # dates in this diagnostic. Other file errors must not change how
-            # time is interpreted; combination errors never enter this handler.
+            # Any other error is about the file, and must not change how its times are read.
             if "unable to decode time units" not in str(exc):
                 raise
             logger.debug("CF time decoding failed (%s); retrying %s with decode_times=False", exc, source)
@@ -772,19 +452,13 @@ def _open_grid(
 def open_netcdf(files: list[Path], *, dataset: str, engine: str | None = None, **_: object) -> xr.Dataset:
     """Open one or more NetCDF files, combining them on their coordinates.
 
-    ``engine`` is passed to xarray, for a caller who needs to name a backend —
-    ``h5netcdf`` where netCDF4 chokes on a particular file. Left unset, xarray
-    picks.
+    ``engine`` names an xarray backend. xarray picks one if it is None.
     """
     xr = _require_xarray()
     try:
         return _open_grid(xr, files, engine=engine)
     except OSError:
-        # An unreadable file is not a heterogeneous set, and telling its owner
-        # to narrow the match sends them somewhere the fix cannot be. The
-        # underlying error already names the file that would not open, so it is
-        # more use unchanged — a corrupt entry in the cache is deleted, not
-        # matched around.
+        # One file cannot be read, and the error names it. Narrowing match= would not help.
         raise
     except Exception as exc:
         if len(files) > 1:
@@ -809,13 +483,10 @@ def open_grib2(
 ) -> xr.Dataset:
     """Open one GRIB2 field via cfgrib, geo-referenced onto the ICON cell grid.
 
-    ``engine`` defaults to cfgrib, which is the only backend that reads these
-    files today. An explicit one is honoured rather than silently replaced: a
-    caller who names a backend and gets a different one has no way to tell.
+    ``engine`` names an xarray backend, cfgrib if it is None.
     """
     xr = _require_xarray()
-    # ``is None``, not falsiness: an explicit engine="" is a caller saying
-    # something, and quietly substituting cfgrib for it hides the mistake.
+    # ``is None``: an engine="" is a mistake to report, not to replace with cfgrib.
     with icon.quiet_cfgrib():
         ds = _open_grid(xr, files, engine="cfgrib" if engine is None else engine, backend_kwargs={"indexpath": ""})
     return icon.attach_lonlat(
@@ -839,14 +510,14 @@ def open_radar(files: list[Path], **_: object) -> xr.Dataset:
 def _check_match(match: str | None) -> None:
     """Refuse a blank ``match``: every name contains it, so it selects the whole collection.
 
-    A radar cube has no file cap, and downloaded ~13,000 files for one.
+    Nothing else would stop a radar cube, which has no cap on files.
     """
     if match is not None and not match.strip():
         raise ValueError("match= is blank, which would select every file. Give part of the filenames you want.")
 
 
 def _source_fingerprint(data: bytes) -> str:
-    """Identify the exact source bytes, including the composite's observation time."""
+    """Identify a file by its bytes, which include the observation time."""
     return hashlib.blake2b(data, digest_size=16).hexdigest()
 
 
@@ -854,11 +525,9 @@ def _source_fingerprint(data: bytes) -> str:
 class _CubeHistory:
     """What produced each timestep of a radar cube, kept in the cube's own record.
 
-    There, so it survives the process. Without it an append can only ask whether
-    a timestamp is present, and MeteoSwiss restates a timestamp's *values* under
-    the same name — CombiPrecip reanalysis replaces the original hourly file
-    about eight days later. Presence alone would skip that file forever and leave
-    the cube on the superseded numbers.
+    MeteoSwiss restates a timestep under the same file name: a CombiPrecip reanalysis
+    comes about eight days later. So an append has to know which file a timestep came
+    from, not only that it is there.
     """
 
     kept: dict[str, Any]
@@ -877,8 +546,8 @@ class _CubeHistory:
     def read(cls, kept: dict[str, Any], store: Path) -> _CubeHistory:
         """The history in *kept*, the record of the cube in *store*. Empty where an older foehn recorded none.
 
-        One that is there and makes no sense is refused. Taken for an empty one, it
-        let a poorer revision or another product into a cube it was protecting.
+        A damaged one is refused: as an empty one it would let a poorer revision or
+        another product replace good data.
         """
         sources, qualities = kept.get("foehn_sources", {}), kept.get("foehn_qualities", {})
         series = kept.get("foehn_series")
@@ -898,10 +567,9 @@ class _CubeHistory:
     def record(self, key: str, fingerprint: str, quality: int | None, series: str | None) -> None:
         """Note that the timestep *key* holds the file with *fingerprint*, of *series*.
 
-        For a file found to be there already as well: a better quality code can come
-        with the very same bytes, and a cube from before its product was recorded
-        learns it that way. Never before that is known, or a file that is refused
-        would leave its own product behind as the cube's.
+        Also for a file that was there already: its quality code can have changed, or the
+        cube can be from before the product was recorded. Only once the file is accepted,
+        or a refused one would leave its product as the cube's.
         """
         self.series = series
         self.sources[key] = fingerprint
@@ -963,9 +631,7 @@ def _one_file_per_observation(files: list[Path]) -> list[Path]:
 def _single_series(files: list[Path], store: Path, recorded: str | None) -> str | None:
     """The one product *files* and the cube hold, refusing a mixture before anything is written.
 
-    Five-minute and hourly sums at alternating timesteps would read as one
-    series, and two products fail part-way through with an xarray error that
-    names neither.
+    Sums over five minutes and over an hour would read as one series.
     """
     found = {name.series for path in files if (name := _RadarName.parse(path.name)) is not None}
     if recorded is not None:
@@ -989,19 +655,13 @@ def cube_radar(
 ) -> None:
     """Stack matched radar composites into one ``(time, y, x)`` Zarr cube.
 
-    Written incrementally — one timestep appended at a time along ``time`` — so
-    peak memory stays at a single file no matter how many timesteps the match
-    spans, and no dask is needed.
+    Appends one timestep at a time, so memory use stays at one file and dask is not needed.
 
-    On an extending write, a timestep already in the store is skipped when the
-    file that produced it has not changed, and rewritten in place when it has.
-    Both matter: a ``match``'s listing is cumulative, so the same files come back
-    every time, and MeteoSwiss restates a timestamp's values under its original
-    name days later — or under a second name, when CombiPrecip's quality code
-    changes, in which case only the best revision is used, whether the other is
-    in this match or already in the store. The time axis stays unique within a
-    call too: a timestep this call already wrote is revised in place rather than
-    appended again.
+    When extending a store, a timestep is skipped if the file it came from is unchanged,
+    and rewritten in place if not. A match selects the same files again each time, and
+    MeteoSwiss restates a timestep days later, under the same name or, when CombiPrecip's
+    quality code changes, under a second one. Of those only the best is used, whether it
+    is in this match or in the store.
     """
     xr = _require_xarray()
 
@@ -1012,8 +672,8 @@ def cube_radar(
     with zarrstore.growing(store, mode) as cube:
         history = _CubeHistory.read(cube.record, store)
         series = _single_series(chosen, store, history.series)
-        # An exact file fingerprint also identifies the timestamp inside its header.
-        # Ignore orphaned records for timestamps the current store no longer holds.
+        # The same bytes hold the same timestamp, so a known file need not be decoded.
+        # The record can name timestamps the store no longer has.
         known_times = {history.sources[key]: key for key in map(str, cube.times) if key in history.sources}
 
         # Radar filenames embed a zero-padded timestamp, so lexical order is chronological.
@@ -1023,19 +683,16 @@ def cube_radar(
             data = path.read_bytes()
             fingerprint = _source_fingerprint(data)
             known_time = known_times.get(fingerprint)
-            # A previous file in this call may already have revised this timestamp.
+            # An earlier file of this call may have revised the timestep.
             if known_time is not None and history.sources[known_time] != fingerprint:
                 known_time = None
-            # Each composite has one data variable. Let xarray resolve other names,
-            # including virtual coordinates such as time.year.
+            # A composite has one data variable. Any other name is for xarray to resolve.
             if known_time is not None and (not requested_fields or requested_fields == {odim.composite_variable(data)}):
                 history.record(known_time, fingerprint, quality, series)
                 continue
             ds = odim.open_composite(xr, path, data=data)
             if "time" not in ds.coords:
                 raise ValueError(f"{path.name}: no time coordinate — cannot stack along time.")
-            # Narrowed per file rather than once at the end: only one timestep is ever
-            # in memory. Same rule as everywhere else, hence the same call.
             ds = select_variables(ds, variables)
             # A composite is one instant.
             (stamp,) = zarrstore.timestamps(ds)
@@ -1064,25 +721,20 @@ def cube_grib2(
 ) -> None:
     """Combine matched GRIB2 files into one N-D cube over their varying axes.
 
-    Each ICON/KENDA file is a single (variable, member, lead time, reference time)
-    field on the unstructured ``values`` grid. Whichever of ``number``/``time``/
-    ``step`` differ across the matched set are promoted to dimensions and merged
-    with ``combine_by_coords`` into a cube (e.g. ``(time, step, values)``). The
-    derived ``valid_time`` is dropped before combining (it conflicts on concat)
-    and recomputed afterwards. The whole set is loaded into memory at once.
+    Each file is one field on the unstructured ``values`` grid. Those of ``number``,
+    ``time`` and ``step`` that differ between the files become dimensions. The derived
+    ``valid_time`` conflicts when combining, so it is dropped and computed again after.
+    The whole set is in memory at once.
     """
     xr = _require_xarray()
 
-    # Closed on every exit, the way _open_grid closes its per-file opens: a cube
-    # is up to 1000 files, and leaving each one open until garbage collection
-    # can run a process out of descriptors before the write is reached.
+    # Closed on every exit: up to 1000 files, which could run out of descriptors.
     datasets: list[xr.Dataset] = []
     try:
         with icon.quiet_cfgrib():
             for source in sorted(files):
                 # Not a comprehension: the finally below needs the partial list.
                 datasets.append(xr.open_dataset(source, engine="cfgrib", backend_kwargs={"indexpath": ""}))  # noqa: PERF401
-        # Promote whichever independent axes actually differ across the matched files.
         varying = [
             coord
             for coord in ("number", "time", "step")
@@ -1093,9 +745,7 @@ def cube_grib2(
                 f"The match selected files that don't differ in number/time/step for {dataset!r} — "
                 "nothing to assemble into a cube (open it as a single field instead)."
             )
-        # Only where the axis is still a scalar: a control file carries ``number=0``,
-        # but a perturbed file holds every member and already has ``number`` as a
-        # dimension, which expanding again refused outright.
+        # A control file has ``number`` as a scalar, a perturbed one as a dimension already.
         prepared = [
             ds.drop_vars("valid_time", errors="ignore").expand_dims(
                 [coord for coord in varying if coord not in ds.dims]
@@ -1134,5 +784,4 @@ __all__ = [
     "require_netcdf",
     "require_radar",
     "select_variables",
-    "transient_snapshots",
 ]
