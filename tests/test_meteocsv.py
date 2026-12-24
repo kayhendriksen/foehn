@@ -6,8 +6,8 @@ writes a file, and hold whether or not foehn ever produces a Parquet one.
 
 import re
 import shutil
+from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
 
 import polars as pl
 import pytest
@@ -19,13 +19,13 @@ from foehn.meteocsv import (
     decode_meteoswiss_csv,
     derive_timestamp,
     load_metadata_types,
-    parse_climate_scenarios_csv,
-    parse_csv_bytes,
+    parse_forecast_points,
     parse_metadata_types,
+    read_metadata_csv,
     read_normals_txt,
-    scan_climate_scenarios_csv,
-    source_columns_for,
+    scan_dataset_csv,
     utf8_meteoswiss_csv,
+    with_wider_types,
 )
 from foehn.workspace import Workspace
 
@@ -75,12 +75,6 @@ def test_decode_meteoswiss_csv_is_total():
     # 0x81 is invalid UTF-8 *and* unmapped in cp1252 — must replace, not raise.
     decoded = decode_meteoswiss_csv(b"col\n\x81\n")
     assert "col" in decoded
-
-
-def test_parse_climate_scenarios_csv_rejects_short_filename():
-    content = b"DATE;MODEL_A\n0001-01-01;1.0\n"
-    with pytest.raises(ValueError, match="Unexpected climate-scenario filename"):
-        parse_climate_scenarios_csv(content, "weird.csv")
 
 
 # --- group_csv_files ---
@@ -197,71 +191,122 @@ def test_parse_metadata_types_missing_columns():
     assert parse_metadata_types(b"col_a;col_b\nfoo;bar\n") == {}
 
 
-# --- parse_csv_bytes edge cases ---
+# --- Reading one data CSV, from Bronze or from memory ---
+
+_SCENARIO = "ogd-climate-scenarios-ch2025_abe_pr_gwl1.5.csv"
+_STATION = "ogd-smn_ber_d_recent.csv"
+_HEADER = "station_abbr;reference_timestamp;x;y\n"
 
 
-def test_parse_csv_bytes_header_read_failure():
-    """When metadata_types are given but header reading fails, parsing still works."""
-    content = b"a;b\n1;2\n3;4\n"
-    # Pass metadata types but with a bad separator scenario — should still parse
-    df = parse_csv_bytes(content, metadata_types={"a": pl.Float64})
-    assert len(df) == 2
+@pytest.fixture(params=["path", "bytes"])
+def scan(request, tmp_path):
+    """Scan the same content both ways ``scan_dataset_csv`` takes it."""
+
+    def scan(content: str, dataset: str, filename: str, **options) -> pl.LazyFrame:
+        source: Path | bytes = content.encode()
+        if request.param == "path":
+            source = tmp_path / filename
+            source.write_bytes(content.encode())
+        return scan_dataset_csv(source, dataset, filename, **options)
+
+    return scan
 
 
-def test_parse_csv_bytes_conversion_error_without_column_match():
-    """When error message doesn't contain a column name, the error is raised."""
-    # Create CSV that will cause an error Polars can't recover from
-    content = b""  # empty content
-    with pytest.raises(pl.exceptions.NoDataError):
-        parse_csv_bytes(content)
+def test_a_scenario_file_is_tagged_and_loses_its_preamble(scan):
+    df = scan(CLIMATE_SCENARIOS_CSV, "climate_scenarios", _SCENARIO).collect()
 
-
-def test_parse_csv_bytes_unwidenable_column_raises_instead_of_looping():
-    """Regression: a column that fails even as Float64 must raise, not retry forever.
-
-    The value sits past the 100-row inference window, so the column is inferred
-    Int64, the parse fails, the Float64 override is applied — and fails again.
-    Without the already-Float64 guard this re-parsed the same bytes infinitely.
-    """
-    rows = ["station_abbr;val"] + [f"BER;{i}" for i in range(150)]
-    rows[120] = "BER;abc"
-    content = "\n".join(rows).encode()
-
-    with pytest.raises(pl.exceptions.ComputeError):
-        parse_csv_bytes(content)
-
-
-def test_parse_climate_scenarios_csv_skips_preamble():
-    df = parse_climate_scenarios_csv(
-        CLIMATE_SCENARIOS_CSV.encode("utf-8"), "ogd-climate-scenarios-ch2025_abe_pr_gwl1.5.csv"
-    )
     assert df.columns[:4] == ["station_abbr", "variable", "gwl", "date"]
-    assert {"MODEL_A", "MODEL_B"} <= set(df.columns)
-    assert df["station_abbr"][0] == "abe"
-    assert df["variable"][0] == "pr"
-    assert df["gwl"][0] == "gwl1.5"
+    assert df.row(0)[:4] == ("abe", "pr", "gwl1.5", "0001-01-01")
     assert df["date"].to_list() == ["0001-01-01", "0001-01-02"]
     assert df["MODEL_A"].dtype == pl.Float64
-    assert len(df) == 2
 
 
-def test_scan_climate_scenarios_csv_is_lazy_and_matches_eager(tmp_path):
-    path = tmp_path / "ogd-climate-scenarios-ch2025_abe_pr_gwl1.5.csv"
-    path.write_text(CLIMATE_SCENARIOS_CSV)
+def test_a_quote_in_the_preamble_does_not_shift_the_header(scan):
+    content = CLIMATE_SCENARIOS_CSV.replace("Daily precipitation sum", 'Daily precipitation ("mm')
 
-    lf = scan_climate_scenarios_csv(path)
-    assert isinstance(lf, pl.LazyFrame)
-    assert lf.collect().equals(parse_climate_scenarios_csv(CLIMATE_SCENARIOS_CSV.encode("utf-8"), path.name))
+    assert scan(content, "climate_scenarios", _SCENARIO).collect().height == 2
 
 
-def test_scan_climate_scenarios_csv_survives_quote_in_preamble(tmp_path):
-    """A stray quote in a metadata value must not shift the header offset."""
-    path = tmp_path / "ogd-climate-scenarios-ch2025_abe_pr_gwl1.5.csv"
-    path.write_text(CLIMATE_SCENARIOS_CSV.replace("Daily precipitation sum", 'Daily precipitation ("mm")'))
+def test_a_scenario_file_without_a_data_header_is_named(scan):
+    with pytest.raises(ValueError, match=re.escape(_SCENARIO)):
+        scan("TITLE;Climate\nVARIABLE;pr\n", "climate_scenarios", _SCENARIO)
 
-    df = scan_climate_scenarios_csv(path).collect()
-    assert df.columns[:4] == ["station_abbr", "variable", "gwl", "date"]
-    assert len(df) == 2
+
+def test_a_scenario_filename_has_to_name_the_station(scan):
+    with pytest.raises(ValueError, match="cannot extract station/variable/gwl"):
+        scan("DATE;MODEL_A\n0001-01-01;1\n", "climate_scenarios", "weird.csv")
+
+
+def test_an_archive_member_that_is_not_data_is_refused(scan):
+    """Whether a member is data is ``indoor_station``'s answer, asked before the read."""
+    with pytest.raises(ValueError, match="indoor_station"):
+        scan("a,b\n1,2\n", "climate_scenarios_indoor", "metadata.csv")
+
+
+def test_a_dataset_without_data_csvs_is_refused(scan):
+    with pytest.raises(ValueError, match="radar_precip"):
+        scan("a;b\n1;2\n", "radar_precip", "x.csv")
+
+
+@pytest.mark.parametrize("written", ["02.01.2026 00:00", "02.01.2026", "2026-01-02", "2026-01-02T00:00:00"])
+def test_the_timestamp_has_one_type_however_it_is_written(scan, written):
+    df = scan(f"{_HEADER}BER;{written};1;2\n", "smn", _STATION).collect()
+
+    assert df.schema["reference_timestamp"] == pl.Datetime("us")
+    assert df["reference_timestamp"].to_list() == [datetime(2026, 1, 2)]
+
+
+def test_a_file_without_rows_has_its_own_columns_and_a_typed_timestamp(scan):
+    """Declared types name every parameter of the Dataset, and a station has some of them."""
+    df = scan(_HEADER, "smn", _STATION, types={"x": pl.Float64, "elsewhere": pl.Float64}).collect()
+
+    assert df.columns == ["station_abbr", "reference_timestamp", "x", "y"]
+    assert df.schema["reference_timestamp"] == pl.Datetime("us")
+    assert df.schema["x"] == pl.Float64
+
+
+def _read(content: str, declared=None):
+    """Read as ``load`` does, and count the attempts."""
+    attempts = []
+
+    def read(widened):
+        attempts.append(widened)
+        types = {**(declared or {}), **widened}
+        return scan_dataset_csv(content.encode(), "smn", _STATION, types=types).collect()
+
+    return attempts, lambda: with_wider_types(read, declared)
+
+
+def test_columns_that_turn_out_to_hold_decimals_are_widened_one_by_one():
+    attempts, read = _read(f"{_HEADER}BER;01.01.2026 00:00;1.5;2.5\n", {"x": pl.Int64, "y": pl.Int64})
+
+    assert read().row(0)[2:] == (1.5, 2.5)
+    assert [sorted(widened) for widened in attempts] == [[], ["x"], ["x", "y"]]
+
+
+@pytest.mark.parametrize(
+    ("row", "declared", "expected"),
+    [
+        ("BER;01.01.2026 00:00;n/a;1", {"x": pl.Int64}, 2),
+        ("BER;01.01.2026 00:00;n/a;1", {"x": pl.Float64}, 1),
+        ("BER;yesterday;1;1", None, 1),
+    ],
+    ids=["text among whole numbers", "already Float64", "the timestamp"],
+)
+def test_what_float64_cannot_hold_is_not_retried_forever(row, declared, expected):
+    attempts, read = _read(f"{_HEADER}{row}\n", declared)
+
+    with pytest.raises(pl.exceptions.ComputeError):
+        read()
+    assert len(attempts) == expected
+
+
+def test_an_empty_file_is_an_error_and_not_an_empty_table():
+    attempts, read = _read("")
+
+    with pytest.raises(pl.exceptions.NoDataError):
+        read()
+    assert len(attempts) == 1
 
 
 # --- forecast_local Date -> reference_timestamp ---
@@ -294,17 +339,6 @@ def test_derive_timestamp_is_a_no_op_for_kinds_that_ship_one():
 def test_derive_timestamp_leaves_an_existing_column_alone():
     frame = pl.DataFrame({"Date": [202605202100], "reference_timestamp": [None]})
     assert derive_timestamp(frame, "forecast_local").equals(frame)
-
-
-def test_only_the_deriving_kinds_need_extra_source_columns():
-    """The two facts agree: a kind needs a source column exactly when it derives."""
-    from foehn import registry
-    from foehn.collections import DERIVED_TIMESTAMP_KINDS, kind
-
-    for dataset in registry.tabular_datasets():
-        needs = source_columns_for(dataset)
-        assert bool(needs) is (kind(dataset) in DERIVED_TIMESTAMP_KINDS), dataset
-    assert source_columns_for("forecast_local") == {"Date"}
 
 
 # --- What upstream can send that must not raise ---
@@ -344,20 +378,6 @@ def test_no_metadata_file_yields_no_dtypes(tmp_path):
     assert load_metadata_types(tmp_path) == {}
 
 
-def test_an_unreadable_header_falls_back_to_parsing_every_column():
-    """The header probe is an optimisation; losing it must not lose the data."""
-    data = b"station_abbr;tre200d0\nBER;12.5\n"
-    with patch.object(pl, "read_csv", side_effect=[ValueError("no header for you"), pl.DataFrame({"a": [1]})]):
-        df = parse_csv_bytes(data, metadata_types={"tre200d0": pl.Float64})
-    assert df.columns == ["a"]
-
-
-def test_a_scenarios_csv_with_no_data_header_names_the_file():
-    """The preamble runs until 'DATE;'; without it there is nothing to parse."""
-    with pytest.raises(ValueError, match=re.escape("ch2025_abe_pr_gwl1.5.csv")):
-        parse_climate_scenarios_csv("TITLE;Climate\nVARIABLE;pr\n", "ch2025_abe_pr_gwl1.5.csv")
-
-
 def test_a_filename_without_a_time_slice_groups_by_granularity_alone(tmp_path):
     """A name carrying a granularity and no slice groups on the granularity alone."""
     for name in ("ogd-nbcn_ber_d.csv", "ogd-nbcn_zur_d.csv"):
@@ -374,32 +394,6 @@ def test_empty_metadata_content_yields_no_dtypes():
     assert parse_metadata_types(b"") == {}
 
 
-def test_a_dtype_error_outside_the_projection_is_not_retried():
-    """Widening a column the projection excluded is rejected by polars — re-raise instead."""
-    data = b"station_abbr;wanted;other\nBER;1;2\n"
-    err = pl.exceptions.ComputeError("could not parse at column 'other'")
-
-    with (
-        patch.object(pl, "read_csv", side_effect=[pl.DataFrame({"wanted": ["x"]}), err]),
-        pytest.raises(pl.exceptions.ComputeError, match="at column 'other'"),
-    ):
-        parse_csv_bytes(data, metadata_types={"wanted": pl.Int64}, wanted_columns={"station_abbr", "wanted"})
-
-
-def test_a_non_dtype_failure_on_retry_is_raised_as_itself():
-    """Only dtype drift is recoverable; anything else must surface unchanged."""
-    data = b"station_abbr;tre200d0\nBER;12.5\n"
-    header = pl.DataFrame({"station_abbr": ["x"], "tre200d0": ["y"]})
-    attempts = [
-        header,
-        pl.exceptions.ComputeError("could not parse at column 'tre200d0'"),
-        MemoryError("out of memory"),
-    ]
-
-    with patch.object(pl, "read_csv", side_effect=attempts), pytest.raises(MemoryError):
-        parse_csv_bytes(data, metadata_types={"tre200d0": pl.Int64})
-
-
 # --- The indoor archive's members ---
 
 
@@ -412,21 +406,9 @@ def test_the_archives_metadata_csv_has_no_station():
     assert indoor_station("metadata.csv") is None
 
 
-def test_reading_a_non_data_member_says_to_ask_first():
-    """Whether a member is data is ``indoor_station``'s answer, asked before the read.
-
-    The readers take a member the caller has already accepted, so reaching one
-    of them with the metadata CSV is a caller error rather than a row to skip.
-    """
-    from foehn.meteocsv import parse_indoor_csv
-
-    with pytest.raises(ValueError, match="indoor_station"):
-        parse_indoor_csv(b"a,b\n1,2\n", "metadata.csv")
-
-
 # --- Compressed input is refused, never inflated ---
 
-_PLAIN_CSV = b"station_abbr;tre200d0\n" + b"BER;1.5\n" * 3
+_PLAIN_CSV = "station_abbr;reference_timestamp;tre200d0\n" + "BER;2020-01-01 00:00;1.5\n" * 3
 
 
 @pytest.mark.parametrize(
@@ -439,64 +421,72 @@ _PLAIN_CSV = b"station_abbr;tre200d0\n" + b"BER;1.5\n" * 3
         pytest.param(lambda data: b"\x28\xb5\x2f\xfd" + data, id="zstd"),
     ],
 )
-def test_compressed_bytes_are_refused_rather_than_decompressed(compress, tmp_path):
-    """Polars inflates gzip/zlib/zstd in read_csv and scan_csv, in memory, before anything checks size.
-
-    These entry points hand their bytes or file to Polars as they are. The ones
-    that decode first (``parse_forecast_points``) mangle most streams beyond
-    recognition, and the one that survives is the ASCII test below.
-    """
-    from foehn.meteocsv import parse_csv_bytes, scan_standard_csv
-
-    data = compress(_PLAIN_CSV)
-    path = tmp_path / "ogd-smn_ber_d_recent.csv"
+def test_compressed_input_is_refused_rather_than_decompressed(compress, tmp_path):
+    """Polars inflates gzip/zlib/zstd in read_csv and scan_csv, in memory, before anything checks size."""
+    data = compress(_PLAIN_CSV.encode())
+    path = tmp_path / _STATION
     path.write_bytes(data)
 
+    for source in (data, path):
+        with pytest.raises(ValueError, match="compressed data"):
+            scan_dataset_csv(source, "smn", _STATION)
     with pytest.raises(ValueError, match="compressed data"):
-        parse_csv_bytes(data, {})
-    with pytest.raises(ValueError, match="compressed data"):
-        scan_standard_csv(path)
+        read_metadata_csv(path)
 
 
 def test_an_ascii_zlib_stream_survives_utf8_normalisation_and_is_still_refused():
     """The case that reaches Polars in practice: a 78 01 header followed only by ASCII bytes."""
-    from foehn.meteocsv import parse_csv_bytes, parse_forecast_points, utf8_meteoswiss_csv
-
     crafted = b"\x78\x01" + b"station_abbr;tre200d0\n"
     assert utf8_meteoswiss_csv(crafted) == crafted
     with pytest.raises(ValueError, match="compressed data"):
-        parse_csv_bytes(utf8_meteoswiss_csv(crafted), {})
+        scan_dataset_csv(bytes(utf8_meteoswiss_csv(crafted)), "smn", _STATION)
     with pytest.raises(ValueError, match="compressed data"):
         parse_forecast_points(crafted)
 
 
 def test_metadata_types_stay_total_on_compressed_input():
-    from foehn.meteocsv import parse_metadata_types
-
-    assert parse_metadata_types(__import__("zlib").compress(_PLAIN_CSV, 1)) == {}
+    assert parse_metadata_types(__import__("zlib").compress(_PLAIN_CSV.encode(), 1)) == {}
 
 
-def test_input_that_makes_polars_panic_raises_a_parse_error():
-    """Found by fuzz/fuzz_csv.py: the dtype-widening retry makes Polars 1.44 and 2.0 panic.
-
-    A panic is a BaseException, so it skipped every ``except Exception`` that
+def test_a_polars_panic_while_reading_is_a_parse_error():
+    """A panic is a BaseException, so it skipped every ``except Exception`` that
     keeps one bad file from failing a whole run.
     """
-    from foehn.meteocsv import parse_csv_bytes, utf8_meteoswiss_csv
 
-    data = (Path(__file__).parent / "fixtures" / "polars_panic.bin").read_bytes()
+    def read(_widened):
+        raise pl.exceptions.PanicException("slice index starts at 1 but ends at 0")
 
-    for body in (data, utf8_meteoswiss_csv(data)):
+    with pytest.raises(pl.exceptions.ComputeError, match="slice index"):
+        with_wider_types(read)
+
+
+def test_an_eager_read_turns_a_polars_panic_into_a_parse_error(monkeypatch):
+    def panic(*_args, **_kwargs):
+        raise pl.exceptions.PanicException("boom")
+
+    monkeypatch.setattr(pl, "read_csv", panic)
+    with pytest.raises(pl.exceptions.ComputeError, match="boom"):
+        parse_forecast_points(b"point_id;Date\n1;202601010000\n")
+
+
+def test_input_that_made_polars_panic_raises_a_parse_error():
+    """Found by fuzz/fuzz_csv.py, when the widening retry made Polars 1.44 and 2.0 panic."""
+    data = (FIXTURES_DIR / "polars_panic.bin").read_bytes()
+
+    for body in (data, bytes(utf8_meteoswiss_csv(data))):
         with pytest.raises(pl.exceptions.ComputeError):
-            parse_csv_bytes(body, {})
+            with_wider_types(
+                lambda widened, body=body: scan_dataset_csv(body, "smn", _STATION, types=widened).collect()
+            )
 
 
 def test_the_compression_guard_reads_any_bytes_like_input():
     """utf8_meteoswiss_csv returns a memoryview for BOM input; the guard must take it too."""
-    from foehn.meteocsv import _read_csv, utf8_meteoswiss_csv
+    from foehn.meteocsv import _read_csv, _scan_csv
 
     view = utf8_meteoswiss_csv(b"\xef\xbb\xbfstation_abbr;tre200d0\nBER;1.5\n")
     assert isinstance(view, memoryview)
 
     assert _read_csv(view, separator=";").shape == (1, 2)
     assert _read_csv(bytearray(b"a;b\n1;2\n"), separator=";").shape == (1, 2)
+    assert _scan_csv(view, separator=";").collect().shape == (1, 2)

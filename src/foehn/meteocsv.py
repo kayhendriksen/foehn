@@ -11,11 +11,11 @@ import codecs
 import io
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import reduce
 from itertools import islice
 from pathlib import Path
-from typing import TypedDict, TypeVar, cast
+from typing import TypeVar, cast
 
 import polars as pl
 
@@ -87,25 +87,53 @@ def _read_csv(source: bytes | bytearray | memoryview | io.BytesIO | Path | str, 
         raise pl.exceptions.ComputeError(f"Polars failed to parse {label}: {exc}") from exc
 
 
-def _scan_csv(path: Path | str, **options: object) -> pl.LazyFrame:
-    """``pl.scan_csv``, refusing compressed input first. Every lazy CSV scan in foehn goes through here."""
-    refuse_compressed(_head(path), str(path))
-    return pl.scan_csv(path, **options)  # ty: ignore[invalid-argument-type]
+def _scan_csv(source: bytes | bytearray | memoryview | Path | str, **options: object) -> pl.LazyFrame:
+    """``pl.scan_csv``, refusing compressed input first. Every lazy CSV scan in foehn goes through here.
+
+    A scan panics when it is collected, and :func:`with_wider_types` turns that into a ComputeError.
+    """
+    label = str(source) if isinstance(source, (str, Path)) else "CSV"
+    refuse_compressed(_head(source), label)
+    if isinstance(source, (bytearray, memoryview)):
+        source = bytes(source)
+    return pl.scan_csv(source, **options)  # ty: ignore[invalid-argument-type]
 
 
+_T = TypeVar("_T")
 _Frame = TypeVar("_Frame", pl.DataFrame, pl.LazyFrame)
 # The helpers typed with it return the kind of frame they were given. ty cannot follow that
 # through polars' methods, so they ``cast``.
 
-# Polars names the column in its dtype errors. The parse here and the lazy tables of
-# ``foehn.tablegroups`` both widen it to Float64 and try again.
+_TIMESTAMP = "reference_timestamp"
+
+# Polars names the column in its dtype errors.
 _COL_RE = re.compile(r"at column '([^']+)'")
 
 
-def column_from_dtype_error(message: str) -> str | None:
-    """Return the column polars blamed in a dtype error, or None if it named none."""
-    found = _COL_RE.search(message)
-    return found.group(1) if found else None
+def with_wider_types(
+    read: Callable[[dict[str, type[pl.DataType]]], _T],
+    declared: Mapping[str, type[pl.DataType]] | None = None,
+) -> _T:
+    """Call *read* with the columns to read as Float64, again whenever one more turns out to hold decimals.
+
+    Polars finds those only while it reads the rows, so *read* has to do that and not just
+    return a scan. *declared* are the types *read* uses for the other columns.
+    """
+    widened: dict[str, type[pl.DataType]] = {}
+    while True:
+        try:
+            return read(dict(widened))
+        except pl.exceptions.PanicException as exc:
+            # A BaseException, so it would get past every ``except Exception`` that keeps one bad
+            # file from failing a whole run.
+            raise pl.exceptions.ComputeError(f"Polars failed to read a CSV: {exc}") from exc
+        except (pl.exceptions.ComputeError, pl.exceptions.SchemaError) as exc:
+            found = _COL_RE.search(str(exc))
+            column = found.group(1) if found else None
+            # Float64 is as wide as it goes, so a second failure is not a matter of width.
+            if column is None or column in {_TIMESTAMP, *widened} or (declared or {}).get(column) == pl.Float64:
+                raise
+            widened[column] = pl.Float64
 
 
 def decode_meteoswiss_csv(content: bytes) -> str:
@@ -202,113 +230,18 @@ def load_metadata_types(csv_dir: Path) -> dict[str, type[pl.DataType]]:
         return {}
 
 
-def csv_columns(content: bytes | memoryview) -> list[str] | None:
-    """The column names in a CSV's header, or None if it cannot be read.
+def _scan_standard_csv(source: Path | bytes, types: Mapping[str, type[pl.DataType]]) -> pl.LazyFrame:
+    """Scan one Standard or Forecast CSV, with *types* for the columns it has.
 
-    Parses only the header line, since wrapping the whole payload would copy it.
+    The timestamp is declared and not guessed: polars is slow at guessing dates, and a file
+    without rows gives it nothing to go by.
     """
-    data = content if isinstance(content, bytes) else bytes(content)
-    end = data.find(b"\n")
-    try:
-        return _read_csv(data[: end + 1] if end != -1 else data, separator=";", n_rows=0, infer_schema_length=0).columns
-    except Exception as exc:  # noqa: BLE001 - the header only narrows the parse
-        logger.debug("Could not read CSV header (%s) — parsing every column, inferring types", exc)
-        return None
-
-
-def parse_csv_bytes(
-    content: bytes | memoryview,
-    metadata_types: dict[str, type[pl.DataType]] | None = None,
-    wanted_columns: set[str] | None = None,
-) -> pl.DataFrame:
-    """Parse CSV bytes into a Polars DataFrame, applying metadata type overrides.
-
-    Args:
-        content: Raw CSV bytes (UTF-8 encoded); a memoryview is accepted so
-            callers can pass a zero-copy view from ``utf8_meteoswiss_csv``.
-        metadata_types: Optional parameter→dtype mapping from metadata.
-        wanted_columns: Only parse these columns (intersected with the file's own
-            header, so a station can lack one). A station file has ~42 columns and most queries
-            want two or three, which saves time and much memory.
-
-    Returns:
-        Parsed Polars DataFrame.
-    """
-    # Polars reads bytes without a copy, but has to copy a memoryview. Once here, not per read.
-    data = content if isinstance(content, bytes) else bytes(content)
-
-    header = csv_columns(data) if metadata_types or wanted_columns else None
-
-    # In header order. Everything if nothing matches, since read_csv(columns=[]) is an error.
-    use_columns: list[str] | None = None
-    if wanted_columns and header is not None:
-        use_columns = [c for c in header if c in wanted_columns] or None
-
-    # Only for the columns being read: polars refuses an override for any other.
-    overrides: dict[str, type[pl.DataType]] = {}
-    if metadata_types and header is not None:
-        for col in use_columns if use_columns is not None else header:
-            if col in metadata_types:
-                overrides[col] = metadata_types[col]
-
-    while True:
-        try:
-            frame = _read_csv(
-                data,
-                separator=";",
-                infer_schema_length=100,
-                try_parse_dates=True,
-                schema_overrides=overrides or None,
-                columns=use_columns,
-            )
-            break
-        except (pl.exceptions.ComputeError, pl.exceptions.SchemaError) as exc:
-            # Widen the column polars named and parse again. One that is Float64 already, or that
-            # is not being read, cannot be.
-            bad_col = column_from_dtype_error(str(exc))
-            if bad_col is None or overrides.get(bad_col) == pl.Float64:
-                raise
-            if use_columns is not None and bad_col not in use_columns:
-                raise
-            overrides[bad_col] = pl.Float64
-    return _with_typed_timestamp(frame) if frame.is_empty() else frame
-
-
-def _with_typed_timestamp(frame: _Frame) -> _Frame:
-    """Give a file with a header and no rows the timestamp type its siblings have.
-
-    With no date to go by, polars reads the column as text, and so would every station it is
-    stacked with.
-    """
-    timestamp = pl.col("^reference_timestamp$").cast(pl.Datetime("us"), strict=False)
-    return cast("_Frame", frame.with_columns(timestamp))
-
-
-def scan_standard_csv(path: Path, *, schema_overrides: dict[str, type[pl.DataType]] | None = None) -> pl.LazyFrame:
-    """Lazily scan one standard MeteoSwiss CSV, without reading it.
-
-    The lazy counterpart of :func:`parse_csv_bytes`. :mod:`foehn.tablegroups` retries with wider
-    types, passed in as *schema_overrides*.
-
-    Infers types from more rows than the eager path, which costs little in a scan.
-    """
-    overrides: dict[str, type[pl.DataType]] = {}
-    has_rows = True
-    try:
-        head = _read_csv(path, separator=";", n_rows=1, infer_schema_length=0)
-    except Exception as exc:  # noqa: BLE001 - the header only narrows the parse
-        logger.debug("Could not read the header of %s (%s) — inferring every type", path.name, exc)
-    else:
-        overrides = {column: dtype for column, dtype in (schema_overrides or {}).items() if column in head.columns}
-        has_rows = not head.is_empty()
-    frame = _scan_csv(
-        path,
-        separator=";",
-        try_parse_dates=True,
-        schema_overrides=overrides or None,
-        infer_schema_length=10_000,
-    )
-    return frame if has_rows else _with_typed_timestamp(frame)
+    header = _scan_csv(source, separator=";", infer_schema_length=0).collect_schema().names()
+    # Only for columns in the file: older polars adds the others to a file without rows.
+    overrides = {column: dtype for column, dtype in types.items() if column in header}
+    if _TIMESTAMP in header:
+        overrides[_TIMESTAMP] = pl.Datetime
+    return _scan_csv(source, separator=";", schema_overrides=overrides, infer_schema_length=10_000)
 
 
 def read_metadata_csv(path: Path) -> pl.DataFrame:
@@ -440,15 +373,6 @@ def combine_frames(frames: Sequence[_Frame], dataset: str, filenames: Sequence[s
     return pl.concat(frames, how="diagonal_relaxed")
 
 
-def source_columns_for(dataset: str) -> set[str]:
-    """Extra source columns :func:`derive_timestamp` needs, beyond what was asked for.
-
-    An explicit ``columns=`` narrows the parse, and without ``Date`` a forecast frame would have no
-    timestamp.
-    """
-    return {"Date"} if kind(dataset) in DERIVED_TIMESTAMP_KINDS else set()
-
-
 def group_csv_paths(csv_files: list[Path], collection_key: str) -> dict[tuple[str, ...], list[Path]]:
     """Group a collection's data CSVs by (frequency, time_slice), read out of their names.
 
@@ -498,26 +422,6 @@ def _newest_forecast_run(csv_files: list[Path]) -> list[Path]:
 _INDOOR_TIME_COLS = ["time.yy", "time.mm", "time.dd", "time.hh"]
 
 
-class _IndoorCsvOptions(TypedDict):
-    """How MeteoSwiss writes the indoor archive's member CSVs.
-
-    A TypedDict, so that the type checker can check the two ``**`` unpackings below.
-    """
-
-    separator: str
-    infer_schema_length: int
-    truncate_ragged_lines: bool
-
-
-# Comma-separated, with the timestamp split across four integer columns. Stated
-# once, for both the eager read and the lazy scan.
-_INDOOR_CSV_OPTIONS: _IndoorCsvOptions = {
-    "separator": ",",
-    "infer_schema_length": 10_000,
-    "truncate_ragged_lines": True,
-}
-
-
 def indoor_station(filename: str) -> str | None:
     """Whose data an indoor archive member is, or None if it is not data at all.
 
@@ -536,19 +440,13 @@ def _parse_indoor_filename(filename: str) -> tuple[str, str, str, str] | None:
     return parts[0], parts[1], parts[2], "_".join(parts[3:])
 
 
-def parse_indoor_csv(content: bytes, filename: str) -> pl.DataFrame:
-    """Read one indoor archive member from memory, tagged from its filename.
+def _scan_indoor_csv(source: Path | bytes, filename: str) -> pl.LazyFrame:
+    """Scan one indoor archive member, tagged from its filename.
 
-    The in-memory path, used when the ZIP is streamed rather than extracted; the
-    converter uses :func:`scan_indoor_csv`. Both are given a member the caller
-    has already accepted via :func:`indoor_station`.
+    Comma-separated, with the timestamp split across four integer columns.
     """
-    return _add_indoor_columns(_read_csv(content, **_INDOOR_CSV_OPTIONS), _indoor_identity(filename))
-
-
-def scan_indoor_csv(path: Path) -> pl.LazyFrame:
-    """Lazily scan one extracted indoor archive member, tagged from its filename."""
-    return _add_indoor_columns(_scan_csv(path, **_INDOOR_CSV_OPTIONS), _indoor_identity(path.name))
+    frame = _scan_csv(source, separator=",", infer_schema_length=10_000, truncate_ragged_lines=True)
+    return _add_indoor_columns(frame, _indoor_identity(filename))
 
 
 def _indoor_identity(filename: str) -> tuple[str, str, str, str]:
@@ -558,27 +456,21 @@ def _indoor_identity(filename: str) -> tuple[str, str, str, str]:
     return parsed
 
 
-def _add_indoor_columns(frame: _Frame, identity: tuple[str, str, str, str]) -> _Frame:
-    """Add reference_timestamp and the filename-derived columns, dropping the raw time columns.
-
-    Works on both a LazyFrame (scan_csv) and a DataFrame (read_csv).
-    """
+def _add_indoor_columns(frame: pl.LazyFrame, identity: tuple[str, str, str, str]) -> pl.LazyFrame:
+    """Add reference_timestamp and the filename-derived columns, dropping the raw time columns."""
     station, period, scenario, variant = identity
-    return cast(
-        "_Frame",
-        frame.with_columns(
-            pl.datetime(
-                pl.col("time.yy"),
-                pl.col("time.mm"),
-                pl.col("time.dd"),
-                hour=pl.col("time.hh"),
-            ).alias("reference_timestamp"),
-            pl.lit(station).alias("station_abbr"),
-            pl.lit(period).alias("period"),
-            pl.lit(scenario).alias("scenario"),
-            pl.lit(variant).alias("variant"),
-        ).drop(_INDOOR_TIME_COLS),
-    )
+    return frame.with_columns(
+        pl.datetime(
+            pl.col("time.yy"),
+            pl.col("time.mm"),
+            pl.col("time.dd"),
+            hour=pl.col("time.hh"),
+        ).alias("reference_timestamp"),
+        pl.lit(station).alias("station_abbr"),
+        pl.lit(period).alias("period"),
+        pl.lit(scenario).alias("scenario"),
+        pl.lit(variant).alias("variant"),
+    ).drop(_INDOOR_TIME_COLS)
 
 
 _CS_HEADER_PREFIX = "DATE;"
@@ -600,93 +492,65 @@ def _parse_climate_scenarios_filename(filename: str) -> tuple[str, str, str]:
     return parts[-3], parts[-2], parts[-1]
 
 
-def _add_climate_scenarios_columns(frame: _Frame, station: str, variable: str, gwl: str) -> _Frame:
-    """Add filename-derived columns and move the key columns to the front.
-
-    Works on both a LazyFrame (scan_csv) and a DataFrame (read_csv).
-    """
-    labelled = frame.rename({"DATE": "date"}).with_columns(
-        pl.lit(station).alias("station_abbr"),
-        pl.lit(variable).alias("variable"),
-        pl.lit(gwl).alias("gwl"),
-    )
-    cols = labelled.collect_schema().names() if isinstance(labelled, pl.LazyFrame) else labelled.columns
-    front = ["station_abbr", "variable", "gwl", "date"]
-    return cast("_Frame", labelled.select(front + [c for c in cols if c not in front]))
-
-
-def parse_climate_scenarios_csv(content: bytes | str, filename: str) -> pl.DataFrame:
-    """Parse a CH2025 climate-scenario CSV into a wide model table.
-
-    These files carry a multi-row ``KEY;VALUE`` metadata preamble before the
-    real ``DATE;<model>;<model>;...`` header. We skip the preamble, read the
-    table, and tag rows with station/variable/gwl parsed from the filename
-    (``ogd-climate-scenarios-ch2025_{station}_{variable}_{gwl}``). The DATE
-    column is kept as a string because it encodes a nominal 30-year period
-    (0001-01-01 … 0030-12-31 on a 365-day calendar), not real calendar dates.
-
-    This is the in-memory path (used when streaming a download); the file-based
-    converter uses :func:`scan_climate_scenarios_csv` instead.
-    """
-    text = content.decode("utf-8-sig", errors="replace") if isinstance(content, bytes) else content
-    lines = text.splitlines()
-    header_idx = next((i for i, line in enumerate(lines) if line.startswith(_CS_HEADER_PREFIX)), None)
-    if header_idx is None:
-        raise ValueError(f"No 'DATE;' data header found in {filename!r}")
-
-    station, variable, gwl = _parse_climate_scenarios_filename(filename)
-
-    table = "\n".join(lines[header_idx:])
-    df = _read_csv(
-        io.BytesIO(table.encode("utf-8")),
-        separator=";",
-        infer_schema_length=20_000,
-        truncate_ragged_lines=True,
-    )
-    return _add_climate_scenarios_columns(df, station, variable, gwl)
-
-
-def _climate_scenarios_preamble_lines(path: Path) -> int:
+def _climate_scenarios_preamble_lines(source: Path | bytes, filename: str) -> int:
     """Count the metadata preamble lines before the ``DATE;`` header.
 
     Stops at the header, so the size of the file does not matter.
     """
-    with path.open("rb") as fh:
+    with io.BytesIO(source) if isinstance(source, bytes) else source.open("rb") as fh:
         for i, raw in enumerate(fh):
             if raw.decode("utf-8-sig", errors="replace").startswith(_CS_HEADER_PREFIX):
                 return i
-    raise ValueError(f"No 'DATE;' data header found in {path.name!r}")
+    raise ValueError(f"No 'DATE;' data header found in {filename!r}")
 
 
-def scan_climate_scenarios_csv(path: Path) -> pl.LazyFrame:
-    """Lazily scan a CH2025 climate-scenario CSV, skipping its metadata preamble.
+def _scan_climate_scenarios_csv(source: Path | bytes, filename: str) -> pl.LazyFrame:
+    """Scan a CH2025 climate-scenario CSV into a wide model table.
 
-    ``skip_lines`` and not ``skip_rows``, which minds CSV quoting: a stray quote in the preamble
-    would shift the header.
+    A ``KEY;VALUE`` metadata preamble comes before the real ``DATE;<model>;<model>;...`` header.
+    Skipped with ``skip_lines`` and not ``skip_rows``, which minds CSV quoting: a stray quote in
+    the preamble would shift the header.
+
+    The date stays a string, because it is a nominal one: 0001-01-01 … 0030-12-31 on a 365-day
+    calendar. Station, variable and gwl come from the filename and go in front.
     """
-    station, variable, gwl = _parse_climate_scenarios_filename(path.name)
-    lf = _scan_csv(
-        path,
+    station, variable, gwl = _parse_climate_scenarios_filename(filename)
+    frame = _scan_csv(
+        source,
         separator=";",
-        skip_lines=_climate_scenarios_preamble_lines(path),
+        skip_lines=_climate_scenarios_preamble_lines(source, filename),
         infer_schema_length=20_000,
         truncate_ragged_lines=True,
     )
-    return _add_climate_scenarios_columns(lf, station, variable, gwl)
+    keys = [
+        pl.lit(station).alias("station_abbr"),
+        pl.lit(variable).alias("variable"),
+        pl.lit(gwl).alias("gwl"),
+        pl.col("DATE").alias("date"),
+    ]
+    return frame.select(*keys, pl.exclude("DATE"))
 
 
 def scan_dataset_csv(
-    path: Path,
+    source: Path | bytes,
     dataset: str,
+    filename: str,
     *,
-    metadata_types: dict[str, type[pl.DataType]] | None = None,
+    types: Mapping[str, type[pl.DataType]] | None = None,
 ) -> pl.LazyFrame:
-    """Lazily normalize one Bronze CSV according to its Dataset kind."""
+    """Scan one data CSV according to its Dataset kind: the one way foehn reads them.
+
+    Args:
+        source: The file in Bronze, or its content as UTF-8.
+        dataset: Whose file it is.
+        filename: Its name at MeteoSwiss, which says what some kinds leave out of the file.
+        types: Column types to use instead of guessing. Only for the kinds that declare any.
+    """
     dataset_kind = kind(dataset)
     if dataset_kind is DatasetKind.PREAMBLE_CSV:
-        return scan_climate_scenarios_csv(path)
+        return _scan_climate_scenarios_csv(source, filename)
     if dataset_kind is DatasetKind.ARCHIVE_CSV:
-        return scan_indoor_csv(path)
+        return _scan_indoor_csv(source, filename)
     if dataset_kind in (DatasetKind.STANDARD_CSV, DatasetKind.FORECAST_CSV):
-        return derive_timestamp(scan_standard_csv(path, schema_overrides=metadata_types), dataset)
+        return derive_timestamp(_scan_standard_csv(source, types or {}), dataset)
     raise ValueError(f"Dataset {dataset!r} does not contain CSV data.")

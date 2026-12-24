@@ -37,6 +37,8 @@ changes**. The same notes are published with each
 
 ### Improvements
 
+- Reading station CSVs into Parquet and Delta is faster, most of all for many small
+  files: foehn no longer lets Polars guess the date format in each one.
 - Repeating a radar Zarr append skips grid decoding for previously stored
   observations whose source bytes match. Corrections still update the cube.
 
@@ -140,6 +142,12 @@ changes**. The same notes are published with each
 - A year-9999 `date_to` no longer raises `OverflowError`.
 - A file that is replaced by one of the same name at another address and later
   put back is downloaded again, metadata included. The old copy was kept.
+- **`load()`, Parquet and Delta read a CSV by the same rules.** A column MeteoSwiss
+  does not declare, with whole numbers first and text after row 100, made `load()`
+  fail on a file that converted. It is now text in all three. Names with umlauts in a
+  climate-scenario file that is not UTF-8 are no longer garbled by `load()`. A
+  `reference_timestamp` is always a `Datetime`, also if a file were to give bare dates;
+  one that cannot be read is an error and no longer turns the column into text.
 - A station CSV with a header and no rows no longer turns the timestamps of the
   whole table into text.
 - Local forecast files that share an extra column are joined on the forecast's
