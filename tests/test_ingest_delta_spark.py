@@ -55,6 +55,8 @@ def spark(tmp_path_factory):
         # Databricks writes Delta unless told otherwise; a local session writes Parquet.
         .config("spark.sql.sources.default", "delta")
         .config("spark.sql.shuffle.partitions", "1")
+        # Delta reads each table's log in 50 partitions by default, which took most of this module's time.
+        .config("spark.databricks.delta.snapshotPartitions", "1")
         .config("spark.ui.enabled", "false")
     )
     session = configure_spark_with_delta_pip(builder).getOrCreate()
