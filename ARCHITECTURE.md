@@ -77,8 +77,10 @@ result**. Every download path goes through it.
 What foehn needs to read these files back: the UTF-8/Windows-1252 fallback, the
 semicolon separator, the dtypes named in a **Collection**'s `_meta_parameters.csv`, the
 `KEY;VALUE` preamble, and the filename rules that carry station, **Granularity**,
-**Time slice** and **Forecast run**. The module sits below every pipeline that
-reads them — the load path, the convert stage and the Databricks ingest script alike.
+**Time slice** and **Forecast run**. The timestamp of a **Standard CSV** is declared
+rather than guessed, so it has one type in every file. The module sits below every
+pipeline that reads them — the load path, the convert stage and the Databricks ingest
+script alike.
 
 ### Table groups
 
@@ -318,23 +320,28 @@ Each entry gives the problem, then what resolved it.
 - The **Standard CSV** kind's scan options were stated in the convert stage
   rather than in **MeteoSwiss CSV**, because the dtype-drift retry is wrapped
   around them. The last kind whose conventions sat above the module that owns
-  them. Resolved: `meteocsv.scan_standard_csv` is the lazy half of
-  `parse_csv_bytes`, and the retry passes the widened types back in. What convert
-  still spells out is the **Direct ZIP** kind's tab-separated TXT, whose only reader
-  it is.
+  them. Resolved: `meteocsv` owns the scan, and the retry passes the widened types
+  back in. What convert still spells out is the **Direct ZIP** kind's tab-separated
+  TXT, whose only reader it is.
 - That retry stayed in the convert stage at first, because it has to wrap the write.
   Delta needs one too and grew another: it read every file again with a shorter look
   ahead, so one decimal could turn a different column into text. Resolved:
-  `tablegroups` owns the retry and takes the write as a function, for Parquet and
-  Delta alike.
+  `tablegroups` takes the write as a function and wraps the retry around it, for
+  Parquet and Delta alike.
 - The **Archive CSV** kind's member files were read in two places — `readers`
   for the load path, `convert` for the Parquet stage — each spelling out
   upstream's separator and schema window and then calling the two `meteocsv`
   helpers in the right order. Every other kind already had its eager reader and
   its lazy scanner in **MeteoSwiss CSV**, each owning its own read options.
   Resolved: `indoor_station` answers whether a member is data and whose, and
-  `parse_indoor_csv`/`scan_indoor_csv` read one. The load path now spells out no
-  CSV convention at all.
+  `meteocsv` reads one. The load path now spells out no CSV convention at all.
+- Each kind then had two readers in **MeteoSwiss CSV**, an eager one for the load
+  path and a lazy one for the tables, with their own rules for guessing types and
+  their own retry. The same file could fail to load and still convert. Resolved:
+  `scan_dataset_csv` reads every kind, from **Bronze** or from memory, and
+  `with_wider_types` is the one retry. The load path calls it for each file and a
+  **Table group** for its whole write. They do not share more, because the load path
+  filters each file as it is read, to keep memory use low.
 - The **Standard CSV** reader branched internally on `FORECAST_CSV`, reaching a
   latest-run recipe that its own kind did not use. Resolved: **Forecast CSV** has
   its own Reader; shared CSV mechanics remain private helpers rather than a kind

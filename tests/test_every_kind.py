@@ -84,14 +84,46 @@ def test_each_operation_works_or_names_the_one_that_does(fetcher, tmp_path, data
             assert reader in str(refused.value)
 
 
-@pytest.mark.parametrize("dataset", _TABULAR)
-def test_load_parquet_and_delta_hold_the_same_table(fetcher, tmp_path, monkeypatch, dataset):
+_ROW = "BER;01.01.2026 00:00;{}\n"
+_COLUMN = "station_abbr;reference_timestamp;{}\n"
+
+# Where the paths could part ways: what a first look at a file does not show.
+_ODD = {
+    "decimals late in a file": (
+        "smn",
+        {"ogd-smn_ber_d_recent.csv": _COLUMN.format("new") + _ROW.format(1) * 10_100 + _ROW.format(1.5)},
+    ),
+    "text late in a file": (
+        "smn",
+        {"ogd-smn_ber_d_recent.csv": _COLUMN.format("new") + _ROW.format(1) * 150 + _ROW.format("n/a")},
+    ),
+    "a date without a time": (
+        "smn",
+        {"ogd-smn_ber_d_recent.csv": _COLUMN.format("tre200d0") + "BER;2026-01-01;1\nBER;2026-01-02;2\n"},
+    ),
+    "Windows-1252": (
+        "climate_scenarios",
+        {
+            "ogd-climate-scenarios-ch2025_abe_pr_gwl1.5.csv": (
+                "TITLE;Höhe\nDATE;Zürich\n0001-01-01;1.5\n0001-01-02;2\n".encode("cp1252")
+            )
+        },
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("dataset", "tables"),
+    [pytest.param(name, None, id=name) for name in _TABULAR]
+    + [pytest.param(*case, id=name) for name, case in _ODD.items()],
+)
+def test_load_parquet_and_delta_hold_the_same_table(fetcher, tmp_path, monkeypatch, dataset, tables):
     """Same rows, same columns, same types, from one publication.
 
     Delta is held to it at the frame handed to Spark; test_ingest_delta_spark
     reads the table back out of a real one.
     """
-    publish(fetcher, dataset, tmp_path / "published")
+    publish(fetcher, dataset, tmp_path / "published", tables=tables)
     handed_over = {}
     monkeypatch.setattr(
         ingest_delta, "_write_to_delta", lambda _spark, df, table, **_: handed_over.setdefault(table, df)

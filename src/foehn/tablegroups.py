@@ -16,7 +16,7 @@ import polars as pl
 
 from foehn.bronze import group_csv_files
 from foehn.collections import DatasetKind, kind
-from foehn.meteocsv import column_from_dtype_error, combine_frames, load_metadata_types, scan_dataset_csv
+from foehn.meteocsv import combine_frames, load_metadata_types, scan_dataset_csv, with_wider_types
 
 logger = logging.getLogger(__name__)
 
@@ -70,20 +70,13 @@ class TableGroup:
         """
         if files_per_part is not None and files_per_part < 1:
             raise ValueError(f"files_per_part must be at least 1, got {files_per_part}")
-        widened: dict[str, type[pl.DataType]] = {}
-        while True:
-            frames = self._open(widened)
-            try:
-                sink(self._parts(frames, files_per_part))
-            except (pl.exceptions.ComputeError, pl.exceptions.SchemaError) as exc:
-                column = column_from_dtype_error(str(exc))
-                # Float64 is as wide as it goes, so a second failure is not a matter of width.
-                if column is None or column in widened or (self.declared_types or {}).get(column) == pl.Float64:
-                    raise
-                widened[column] = pl.Float64
-                logger.info("  %s: %s holds decimals, starting again with it as Float64", self.name, column)
-            else:
-                return
+
+        def attempt(widened: dict[str, type[pl.DataType]]) -> None:
+            if widened:
+                logger.info("  %s: starting again with %s as Float64", self.name, ", ".join(widened))
+            sink(self._parts(self._open(widened), files_per_part))
+
+        with_wider_types(attempt, self.declared_types)
 
     def _open(self, widened: dict[str, type[pl.DataType]]) -> list[pl.LazyFrame]:
         types = {**(self.declared_types or {}), **widened}
@@ -91,7 +84,7 @@ class TableGroup:
         unreadable: list[str] = []
         for path in self.files:
             try:
-                frame = scan_dataset_csv(path, self.dataset, metadata_types=types)
+                frame = scan_dataset_csv(path, self.dataset, path.name, types=types)
                 frame.collect_schema()  # a scan opens nothing by itself
             except Exception as exc:  # noqa: BLE001 - every unreadable file is named, not just the first
                 reason = next(iter(str(exc).splitlines()), "")
