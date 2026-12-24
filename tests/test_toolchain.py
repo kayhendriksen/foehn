@@ -21,6 +21,7 @@ PRE_COMMIT = ROOT / ".pre-commit-config.yaml"
 REQUIREMENTS = ROOT / "requirements-ci.txt"
 PUBLISH = ROOT / "requirements-publish.txt"
 WORKFLOWS = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+CHECK_DIST = ROOT / "scripts" / "check_dist.sh"
 
 HOOK_TOOLS = ["ruff-pre-commit", "zizmor-pre-commit"]
 CI_TOOLS = [
@@ -44,9 +45,7 @@ def _tool_version(name: str) -> str:
         check=True,
         cwd=ROOT,
     )
-    key, _, value = result.stdout.strip().partition("=")
-    assert key == "version"
-    return value
+    return result.stdout.strip()
 
 
 @pytest.mark.parametrize("name", HOOK_TOOLS + CI_TOOLS)
@@ -137,7 +136,7 @@ import foehn
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda p: p.name)
+@pytest.mark.parametrize("workflow", [*WORKFLOWS, CHECK_DIST], ids=lambda p: p.name)
 def test_workflow_hardcodes_no_pinned_tool_version(workflow):
     """A second copy of a version in a workflow is what silently goes stale.
 
@@ -155,8 +154,8 @@ def test_workflow_hardcodes_no_pinned_tool_version(workflow):
 
 def test_every_ci_pin_is_actually_used():
     """A pin nothing resolves is one Dependabot keeps bumping for no reason."""
-    workflows = "\n".join(w.read_text() for w in WORKFLOWS)
-    unused = [name for name in CI_TOOLS if f"tool_version.sh {name}" not in workflows]
+    text = "\n".join(path.read_text() for path in [*WORKFLOWS, CHECK_DIST])
+    unused = [name for name in CI_TOOLS if f"tool_version.sh {name}" not in text]
 
     assert not unused, f"requirements-ci.txt pins {unused}, which no workflow resolves"
 
@@ -207,3 +206,11 @@ def test_workflow_yaml_structure_survives_edits():
         assert "jobs" in loaded, f"{workflow.name} has no jobs — a key was probably swallowed"
         if "concurrency" in loaded:
             assert set(loaded["concurrency"]) <= {"group", "cancel-in-progress"}
+
+
+def test_ci_ok_waits_for_every_other_job():
+    """ci-ok is the only CI check the ruleset requires; a job it misses cannot block a merge."""
+    yaml = pytest.importorskip("ruamel.yaml", reason="strict YAML parser not installed")
+    jobs = yaml.YAML(typ="safe").load(ROOT / ".github" / "workflows" / "ci.yml")["jobs"]
+
+    assert set(jobs["ci-ok"]["needs"]) == set(jobs) - {"ci-ok"}

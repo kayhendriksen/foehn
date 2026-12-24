@@ -15,6 +15,7 @@ jobs:
   analysis:
     name: OpenSSF Scorecard analysis
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       checks: read
       contents: read

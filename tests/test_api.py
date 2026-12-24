@@ -1,6 +1,7 @@
 """Tests for the public Python API."""
 
 import io
+import warnings
 import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -1352,19 +1353,33 @@ def test_to_zarr_refuses_rechunk_together_with_stack():
         foehn.to_zarr("radar_precip", stack=True, rechunk={"time": 24})
 
 
-@pytest.mark.parametrize(
-    ("given", "expected"),
-    [(True, True), (False, False), ("auto", True), ("time", True), (None, False)],
-)
-def test_stack_accepts_bools_none_and_the_v0_4_tokens(given, expected):
-    """v0.4.0 typed stack as ``str | None`` defaulting to None.
-
-    So ``stack=None`` was an ordinary way to spell "do not cube", and rejecting
-    it broke a call that had always been valid.
-    """
+@pytest.mark.parametrize("given", [True, False])
+def test_stack_takes_a_bool_without_a_warning(given):
     from foehn.api import _stack_flag
 
-    assert _stack_flag(given) is expected
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert _stack_flag(given) is given
+
+
+@pytest.mark.parametrize(("given", "expected"), [("auto", True), ("time", True), (None, False)])
+def test_stack_still_takes_the_v0_4_values_with_a_warning(tmp_path, given, expected):
+    """v0.4.0 typed stack as ``str | None`` defaulting to None, so all three were valid calls."""
+    with (
+        patch("foehn.api.registry.write_zarr") as write,
+        pytest.warns(DeprecationWarning, match=f"use stack={expected}") as caught,
+    ):
+        foehn.to_zarr("radar_precip", match="cpc26130", data_dir=tmp_path, stack=given)
+
+    assert write.call_args.kwargs["stack"] is expected
+    assert caught[0].filename == __file__  # it names the caller's line, not foehn's
+
+
+def test_a_network_failure_can_be_caught_from_the_top_level_package():
+    from foehn.fetch import FetchError
+
+    assert foehn.FetchError is FetchError
+    assert "FetchError" in foehn.__all__
 
 
 @pytest.mark.parametrize("given", ["bogus", "", 3])

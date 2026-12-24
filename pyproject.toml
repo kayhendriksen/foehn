@@ -138,11 +138,11 @@ dev = [
     "h5py>=3.0",
     "pyproj>=3.0",
 ]
-# The documentation site: `uv run --group docs mkdocs serve`. mkdocstrings
+# The documentation site: `uv run --group docs zensical serve`. mkdocstrings
 # imports foehn to read its docstrings, so the site is built from what the
 # package actually exports, with the vocabulary placeholders already rendered.
 docs = [
-    "mkdocs-material>=9.6",
+    "zensical>=0.1.7",
     "mkdocstrings[python]>=0.29",
 ]
 
@@ -289,9 +289,9 @@ exclude = [
     "/RELEASE_NOTES_*.md",
 ]
 
-# Run by ci.yml's build job on the sdist and wheel. The size cap keeps the sdist
+# Run by scripts/check_dist.sh on the sdist and wheel. The size cap keeps the sdist
 # from quietly regrowing: it was 2.9 MB before the excludes above. Its
-# --expected-files patterns are passed in ci.yml instead: pydistcheck 0.11.3
+# --expected-files patterns are passed in that script instead: pydistcheck 0.11.3
 # reads that one setting only from the command line, never from here.
 [tool.pydistcheck]
 max_allowed_size_compressed = "1M"

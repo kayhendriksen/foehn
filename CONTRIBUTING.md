@@ -73,17 +73,19 @@ function in `src/` is annotated, and `ty` must pass.
 ## Documentation
 
 The documentation lives in [`docs/`](docs/) and is published with
-[MkDocs Material](https://squidfunk.github.io/mkdocs-material/). Preview it with:
+[Zensical](https://zensical.org/), configured in [`mkdocs.yml`](mkdocs.yml).
+Preview it with:
 
 ```bash
-uv run --group docs mkdocs serve
+uv run --group docs zensical serve
 ```
 
 The API reference is generated from the docstrings, which follow the
 [Google style](https://google.github.io/styleguide/pyguide.html#38-comments-and-docstrings)
 (enforced by ruff). [`docs/cli.md`](docs/cli.md) is written by hand, and
 `tests/test_cli_docs.py` fails if a subcommand or flag is missing from it — add
-the documentation in the same change as the flag.
+the documentation in the same change as the flag. A new page also needs an entry
+under `nav` in `mkdocs.yml`, which `tests/test_docs_nav.py` checks.
 
 ## Architecture
 
@@ -131,11 +133,12 @@ Maintainers only.
    `server.json` (`tests/test_version.py` checks they agree).
 2. Move the **Unreleased** notes in `CHANGELOG.md` under a new
    `## X.Y.Z (YYYY-MM-DD)` heading.
-3. Merge to `main`, then publish a GitHub release tagged `vX.Y.Z` with the same
-   notes. `publish.yml` builds the wheel and sdist, signs them, publishes to
-   PyPI through trusted publishing, attaches the SBOM and provenance to the
-   release and updates the MCP Registry entry; `docs.yml` publishes the
-   documentation site for the same release.
+3. Merge to `main` and wait for its CI to pass, then publish a GitHub release
+   tagged `vX.Y.Z` with the same notes, and approve the `pypi` deployment when
+   GitHub asks. `publish.yml` checks that the commit is green, builds the wheel
+   and sdist, signs them, publishes to PyPI through trusted publishing, attaches
+   the SBOM and provenance to the release and updates the MCP Registry entry;
+   `docs.yml` publishes the documentation site for the same release.
 
 ## Code of conduct
 
