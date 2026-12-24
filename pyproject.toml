@@ -138,11 +138,11 @@ dev = [
     "h5py>=3.0",
     "pyproj>=3.0",
 ]
-# The documentation site: `uv run --group docs mkdocs serve`. mkdocstrings
+# The documentation site: `uv run --group docs zensical serve`. mkdocstrings
 # imports foehn to read its docstrings, so the site is built from what the
 # package actually exports, with the vocabulary placeholders already rendered.
 docs = [
-    "mkdocs-material>=9.6",
+    "zensical>=0.1.7",
     "mkdocstrings[python]>=0.29",
 ]
 

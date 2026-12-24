@@ -1,6 +1,6 @@
 name: Docs
 
-# Builds the MkDocs site on every pull request and push, with --strict so a
+# Builds the site with Zensical on every pull request and push, with --strict so a
 # broken link or a docstring the API reference cannot render fails the PR that
 # caused it. Publishes to GitHub Pages only on a release (and by hand), so the
 # site documents what PyPI serves rather than whatever main holds that day.
@@ -36,9 +36,7 @@ jobs:
       # foehn itself and the docs group: mkdocstrings imports the package to
       # read its rendered docstrings, but needs none of the test tooling.
       - run: uv sync --locked --no-default-groups --group docs --python 3.12
-      - run: uv run --no-sync mkdocs build --strict
-        env:
-          NO_MKDOCS_2_WARNING: "1"
+      - run: uv run --no-sync zensical build --strict
       - if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
