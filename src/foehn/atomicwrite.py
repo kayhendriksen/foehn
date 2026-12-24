@@ -1,14 +1,10 @@
 """Never leave a torn file at its final path.
 
-Every replacement write foehn makes to the **Workspace** stages into a sibling
-temp file and ``Path.replace``s it into place, so a write that dies part-way
-leaves nothing rather than a truncated file with a fresh mtime — which the skip
-rules above it read as "already done" and never retry. Incremental Zarr appends
-are explicitly in-place and do not use this replacement primitive.
+Every file foehn replaces in the **Workspace** is written to a sibling temp file and then
+moved into place. A write that fails part-way leaves nothing, rather than a truncated file
+that skip rules would take for complete. Zarr appends are in place and do not use this.
 
-This knows only about the filesystem and the portable locking primitive below
-it. Staging names share one namespace so abandoned artifacts can be recognised
-and reaped without touching unrelated dotfiles.
+Temp names share one prefix, so abandoned ones can be recognised and removed.
 """
 
 from __future__ import annotations
@@ -26,26 +22,18 @@ from pathlib import Path
 from foehn._locking import exclusive_directory_lock
 
 _STAGE_PREFIX = ".foehn-stage-"
-# The backup a directory publication parks its previous generation under. It
-# lives in foehn's own namespace because the publication deletes and moves it:
-# a plain ``<target>.previous`` sibling is a name a user can hold, and holding
-# it meant losing it.
+# Where a directory publication keeps the previous version meanwhile. It is moved and deleted,
+# so its name must be one that no user would choose.
 _BACKUP_PREFIX = ".foehn-previous-"
 _STALE_AFTER_SECONDS = 24 * 60 * 60
-# Publication applies the process umask itself, because it chmods explicitly:
-# a published file that ignored the umask was more permissive than the caller
-# asked for. What the umask allows is measured, not written down — see
-# _umask_applied.
-# For content that should not be shared whatever the umask allows: the run state
-# and the ETag store, whose entries are full asset URLs and can carry query
-# tokens. Passed explicitly, and applied to an existing target too — a store
-# already sitting at 0644 from an older foehn stays readable otherwise.
+# Published files follow the process umask, which is measured: see _umask_applied.
+#
+# For content nobody else should read: the run state and the ETag store, whose URLs can carry
+# tokens. Also applied to a file that is there already.
 PRIVATE_FILE_MODE = 0o600
 
-# Reaping scans the whole parent directory, so doing it per write made a bulk
-# download quadratic in the number of files landing in one directory. Abandoned
-# stages are by definition older than a day and left by an earlier process, so
-# once per directory per process finds everything a per-write scan would.
+# Scanned once per directory and process: for every write, a bulk download would be quadratic,
+# and stages old enough to remove cannot appear while this process runs.
 _reaped: set[Path] = set()
 _reaped_lock = threading.Lock()
 
@@ -53,21 +41,9 @@ _reaped_lock = threading.Lock()
 def _umask_applied(*, directory: bool, near: Path) -> int:
     """What the OS would grant a new file or directory created here.
 
-    Derived by creating a throwaway beside the target and reading the mode the
-    kernel actually gave it. The obvious way to get this is ``os.umask(0)``
-    followed by putting it back — but that is a *process-wide* setting, and
-    foehn's downloads run on a thread pool: anything else creating a file inside
-    those two syscalls gets no umask at all. A concurrent probe caught an
-    unrelated file at 0666 under an intended umask of 0077.
-
-    ``touch()`` and ``mkdir()`` rather than ``os.open``/``os.mkdir`` with an
-    explicit 0o666/0o777 mask. The result is identical — those are the defaults
-    the kernel then masks — but the permissive mask is not written here,
-    which is both what a reader should see and what the "overly permissive file
-    permissions" analysis is looking for.
-
-    Falls back to the conservative private mode if the probe cannot be created,
-    which is the right way to be wrong about permissions.
+    Measured by creating a throwaway file, because reading the umask means setting it, for the
+    whole process: other threads would create files without one meanwhile. Private if the
+    file cannot be created.
     """
     probe = near / f"{_STAGE_PREFIX}umask-{uuid.uuid4().hex}"
     try:
@@ -94,11 +70,7 @@ def _remove_tree(path: Path) -> None:
 def _reap_stale_stages(path: Path) -> None:
     """Remove abandoned stages old enough that no live write owns them.
 
-    Runs at most once per directory per process: the scan is over the whole
-    parent, so repeating it for every file written into that parent made a bulk
-    download quadratic. What it looks for — stages left by a process that died
-    at least a day ago — cannot appear while this process runs, so the first
-    scan of a directory finds everything a per-write scan would.
+    Runs once per directory and process: see ``_reaped``.
 
     Only foehn's own namespace: the parent can be any directory a user exports to,
     and a hidden file named after the target there is theirs.
@@ -129,8 +101,7 @@ def _new_stage_file(path: Path, suffix: str) -> Path:
     while True:
         candidate = _stage_name(path, suffix)
         try:
-            # Partial content is private regardless of the process umask. The
-            # intended final mode is applied only at the publication boundary.
+            # Private until it is published, whatever the umask.
             descriptor = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
         except FileExistsError:
             continue
@@ -188,22 +159,17 @@ def staged(path: Path, *, suffix: str = ".tmp", mode: int | None = None, durable
     """Yield a sibling path to write to, then move it onto *path*.
 
     The move happens when the block completes; the temp file is removed when it
-    raises. ``BaseException``, not ``Exception``: a KeyboardInterrupt mid-write
-    leaves a partial file exactly as a disk-full error does.
+    raises, also on a Ctrl-C.
 
-    The suffix is visible in the directory while the write is in flight, so it
-    is worth naming for what it is — the fetcher stages ``.part``. The middle
-    token is unique, so concurrent processes never share a partial file.
+    The suffix shows in the directory meanwhile. The middle of the name is unique, so two
+    processes never share a file.
 
-    ``mode`` forces the published permissions instead of preserving an existing
-    target's or deriving them from the umask. Use it for content whose
-    sensitivity is a property of the content, not of the caller's environment.
+    ``mode`` sets the permissions, instead of keeping the target's or following the umask.
+    For content that is sensitive whatever the environment.
 
-    ``durable`` syncs the bytes to disk before the rename and the directory after
-    it. The rename alone orders nothing on most filesystems: after a power loss
-    the new name can point at a file whose bytes never arrived. Worth it for the
-    Run state, which skip rules trust; not for data files, which are re-fetchable
-    and of which a bulk download writes thousands.
+    ``durable`` syncs the file and its directory to disk. Without it, a power loss can leave
+    the new name on a file without its bytes. For the Run state, not for data files, which can
+    be fetched again and are written by the thousand.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     _reap_stale_stages(path)
@@ -244,14 +210,11 @@ def recoverable(path: Path) -> bool:
 def recover_directory(path: Path) -> None:
     """Restore a directory publication interrupted between its two renames.
 
-    Call before creating a missing target: an empty replacement directory hides
-    the missing-path state and would make the complete backup look obsolete.
+    Call before creating a missing target: with a directory there, the backup looks obsolete.
 
-    Every dataset lock lands here, so the usual case must not need the directory
-    lock: some filesystems refuse to flock a directory (Linux NFS needs a
-    descriptor open for writing), which would fail each refresh and read there.
-    Checking first is safe because a publication's backup only exists while its
-    publisher holds the same dataset lock, or after that publisher was killed.
+    Checks before it takes the directory lock, which some filesystems refuse (Linux NFS).
+    That is safe because a backup exists only while its publisher holds the same dataset
+    lock, or after it was killed.
     """
     path = path.resolve()  # where staged_directory puts the backup
     backup_path = path.with_name(_BACKUP_PREFIX + path.name)
@@ -264,21 +227,14 @@ def recover_directory(path: Path) -> None:
 def staged_directory(path: Path, *, check: Callable[[Path], None] | None = None) -> Generator[Path]:
     """Build a complete sibling directory, then publish it at ``path``.
 
-    An existing directory remains untouched while the replacement is written.
-    The two final renames have a small missing-path window on filesystems without
-    directory exchange, but readers can never observe a partial or mixed-version
-    materialization. A backup left by process termination is restored on entry.
-
-    The previous generation is parked under ``_BACKUP_PREFIX``, inside foehn's
-    own namespace. Publication moves and deletes it, so under a plain name like
-    ``<target>.previous`` it could destroy a user's own directory.
+    An existing directory stays as it is until the replacement is complete. Between the two
+    renames the path is missing for a moment, but a reader never sees a mixture. A backup left
+    by a killed process is restored first.
 
     ``check`` is called with *path* right before what is there is deleted, and
-    raises to keep it. Asking only before the build is not enough: a build can
-    take minutes, and the directory can fill up meanwhile.
+    raises to keep it. A build can take minutes, and the directory can change meanwhile.
 
-    A link is written through. Replaced by a directory, it would leave whoever
-    opens the place it pointed to with the old contents.
+    A link is followed, and the directory it leads to is replaced.
     """
     path = path.resolve()
     backup_path = path.with_name(_BACKUP_PREFIX + path.name)

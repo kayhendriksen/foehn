@@ -1,8 +1,6 @@
 """Small cross-platform file-locking primitive.
 
-Platform lock modules are imported only when a lock is acquired.  Keeping those
-imports off the package import path lets Windows import :mod:`foehn` even though
-``fcntl`` is unavailable there.
+``fcntl`` is imported only when a lock is taken, since Windows does not have it.
 """
 
 from __future__ import annotations
@@ -23,12 +21,9 @@ _reentrant = threading.local()
 def reentrant_lock(path: Path) -> Generator[None]:
     """:func:`exclusive_lock`, but a thread may take it again while holding it.
 
-    A file lock is held by the *file descriptor*, so a thread that opens the
-    same lock file twice deadlocks against itself. That matters wherever one
-    scope has to cover two operations that each want the lock — acquiring a
-    grid dataset's files and then opening them, say. Nesting is counted here so
-    only the outermost scope touches the file, and other threads and processes
-    still block as they should.
+    A file lock belongs to the file descriptor, so a thread that opens the lock file twice
+    would wait for itself. Nesting is counted here, and only the outermost scope takes the
+    file lock. Other threads and processes wait as usual.
     """
     key = str(path)
     depths = getattr(_reentrant, "depths", None)
@@ -84,9 +79,7 @@ def exclusive_lock(path: Path) -> Generator[None]:
 def take_hold(path: Path) -> IO[bytes]:
     """Lock *path* and keep it locked until the handle returned is closed.
 
-    A lock whose lifetime is a scope cannot say "this is still in use" to a
-    process that comes along later. Returns the open handle: hold it for as long
-    as the thing it guards is live, and close it to release.
+    For telling later processes that something is still in use. Close the handle to release.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = path.open("a+b")
@@ -111,10 +104,7 @@ def take_hold(path: Path) -> IO[bytes]:
 def is_held(path: Path) -> bool:
     """Whether anyone still holds *path* — including this process.
 
-    Asked before deleting something on age alone. A snapshot older than its
-    lifetime is not necessarily abandoned: a process can outlive it and still be
-    reading through it, and deleting that out from under it is worse than
-    leaving a stale directory around.
+    For before something is deleted as old: its owner can still be running and reading it.
     """
     if not path.exists():
         return False
@@ -131,9 +121,8 @@ def exclusive_directory_lock(path: Path) -> Generator[None]:
     """Lock a directory directly on POSIX and through one stable file on Windows."""
     path.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
-        # Windows cannot open a directory as a lock handle. One stable file per
-        # publication directory avoids the split-lock race caused by deleting
-        # and recreating a lock file while another process still holds it.
+        # Windows cannot lock a directory. The file is never deleted, or two processes could
+        # each hold a lock on a different one.
         with exclusive_lock(path / ".foehn-publish.lock"):
             yield
         return

@@ -1,9 +1,8 @@
 """Reading, converting and removing the files a Dataset has in :term:`Bronze`.
 
-For code that takes the files as they are: the lock that keeps a refresh from
-replacing them meanwhile, which of them are pending, and which belong to one table.
-Replacing files is not done here, so nothing that only reads depends on the
-download engine.
+The lock that keeps a refresh from replacing them meanwhile, which of them are pending, and
+which belong to one table. Replacing files is :mod:`foehn.refresh`'s, so what only reads does
+not depend on the download engine.
 """
 
 from __future__ import annotations
@@ -27,9 +26,8 @@ LOCK = ".foehn-refresh.lock"
 def _lock_path(out_dir: Path) -> Path:
     """Where the lock of *out_dir* is: beside the directory itself, however it is reached.
 
-    Two workspaces can link to one directory, and beside each link they held a
-    lock of their own. Where nothing can be created beside the directory, as with
-    the root of a disk, the place of the link has to do.
+    Two workspaces can link to one directory, and have to share its lock. Beside the link if
+    nothing can be created beside the directory, as with the root of a disk.
     """
     real = out_dir.resolve()
     if real.parent.exists() and not os.access(real.parent, os.W_OK):
@@ -41,31 +39,23 @@ def _lock_path(out_dir: Path) -> Path:
 def hold(directory: Path) -> Generator[None]:
     """Hold one Dataset's Bronze directory for a whole refresh, snapshot or conversion.
 
-    Not merely the marker's read-modify-write. Two refreshes of the same set
-    each checked coherence, each downloaded, and each published into the same
-    directory, interleaving into a set neither produced. A reader could likewise
-    pass the coherence check and then take its files after a refresh had started
-    replacing them. A conversion holds it too: it judges its output current by
-    mtime, so a source replaced while it was still being read left stale
-    Parquet newer than the new source, and every later run skipped it.
+    The whole of it, because:
 
-    Reentrant: a reader holds this across acquiring files and snapshotting them,
-    and the acquisition takes it again inside that scope. A file lock belongs to
-    the descriptor, so nesting it any other way deadlocks a thread against
-    itself.
+    * two refreshes at once would mix their files;
+    * a reader could take files that a refresh has begun to replace;
+    * a conversion judges its output by mtime, so a source replaced while it is read would
+      leave stale Parquet that looks current.
 
-    The lock file sits beside the directory rather than in it. The ZIP-shipped
-    kinds publish by replacing the whole directory, and Windows will not rename
-    a directory with a file open inside it.
+    Reentrant, since a reader holds it around a refresh that takes it too.
 
-    Restores what an interrupted publication left, but does not create the
-    directory: whether there is anything to read is the caller's to look at, and
-    only once it holds this.
+    The lock file is beside the directory, because Windows cannot rename a directory with an
+    open file in it, and the ZIP kinds replace theirs whole.
+
+    Restores what an interrupted publication left, but does not create the directory. Whether
+    there is anything to read is for the caller to check, once it holds this.
     """
     with reentrant_lock(_lock_path(directory)):
-        # A killed archive publication can leave its complete previous version only
-        # in the backup. Restored while holding the lock, so a second caller cannot
-        # race it, and before a refresh creates the directory and obscures the gap.
+        # With the lock held, and before a refresh creates the directory, which would hide it.
         recover_directory(directory.resolve())
         yield
 
@@ -73,10 +63,9 @@ def hold(directory: Path) -> Generator[None]:
 def is_present(directory: Path) -> bool:
     """Whether :func:`hold` would find a directory at *directory*, without taking it.
 
-    For a caller that must leave nothing behind for a Dataset never downloaded: the
-    lock is a file. A publication moves the directory away for a moment, for good if
-    it is killed there, so the directory alone does not answer it. Asked again last,
-    since the publication may have finished between the first two questions.
+    For a caller that must leave nothing behind for a Dataset never downloaded, since the lock
+    is a file. A publication moves the directory away for a moment, or for good if killed, so
+    its backup counts too. The directory is asked for again last, in case it is back by then.
     """
     return directory.is_dir() or recoverable(directory) or directory.is_dir()
 
@@ -84,17 +73,15 @@ def is_present(directory: Path) -> bool:
 def read_pending(out_dir: Path) -> set[str] | None:
     """Which files a previous run left at an unknown generation.
 
-    None means the marker exists but cannot be understood. That is not the same
-    as "nothing pending": a marker truncated by the crash it was recording would
-    otherwise fail open and release the very files it was written to protect.
+    None if the marker cannot be understood. That is not "nothing pending": a marker damaged
+    by a crash must not release the files it names.
     """
     try:
         raw = (out_dir / MARKER).read_text(encoding="utf-8")
     except FileNotFoundError:
         return set()
     except (OSError, UnicodeDecodeError):
-        # Bytes that are not UTF-8 are as unreadable as a failed read. Raised,
-        # they surfaced as a decode error from whichever read or refresh asked.
+        # Bytes that are not UTF-8 are as unreadable as a failed read.
         return None
     try:
         recorded = json.loads(raw)
@@ -111,14 +98,10 @@ def read_pending(out_dir: Path) -> set[str] | None:
 def group_csv_files(csv_dir: Path, dataset: str) -> dict[tuple[str, ...], list[Path]]:
     """Group the data CSVs in a Dataset's Bronze directory into the tables built from them.
 
-    Shared by the Parquet converter and the Delta ingestion script, which build
-    one table per group and must agree on where the boundaries are. The naming
-    rules are :func:`~foehn.meteocsv.group_csv_paths`'s; what is added here is
-    what only the directory can say. An archive's members are found in its
-    subdirectories too, as the load path finds them, and a Forecast run whose
-    download is still missing files is left out: two partial runs left by failed
-    downloads outnumber the complete one before them, and by size alone would
-    pass for the usual run.
+    Shared by Parquet and Delta. The names decide, by
+    :func:`~foehn.meteocsv.group_csv_paths`, and the directory adds two things. An archive's
+    members are found in its subdirectories too. A Forecast run that is still missing files is
+    left out, as several partial runs would make their size look like the usual one.
     """
     archive = kind(dataset) is DatasetKind.ARCHIVE_CSV
     csv_files = sorted(csv_dir.rglob("*.csv") if archive else csv_dir.glob("*.csv"))

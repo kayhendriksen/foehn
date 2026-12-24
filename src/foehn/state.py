@@ -3,17 +3,13 @@
 Two small JSON files whose *location* is the :class:`~foehn.workspace.Workspace`'s
 and whose *contents* are the download path's.
 
-Both reads are total: a corrupt or unreadable file is reported and treated as
-absent, because a lost cursor costs one redundant download and a raised
-exception costs the whole run.
+A corrupt or unreadable file is reported and treated as absent: a lost cursor costs a repeated
+download, an exception the whole run.
 
-The cursor is *scoped*: one instant per Dataset and Time slice, under keys like
-``smn/recent`` in ``_last_run.json``. With a single Workspace-wide instant,
-downloading ``smn`` and then ``pollen`` would filter pollen's listing against
-smn's run and skip Items that had never been fetched; adding ``--historical``
-would skip the historical Assets the same way. The pre-scoping ``timestamp`` key
-is still read and written by :func:`load_last_run` and :func:`save_last_run` for
-compatibility, and gates nothing.
+There is one cursor per Dataset and Time slice, under keys like ``smn/recent`` in
+``_last_run.json``. With one for the whole Workspace, a run for ``smn`` would make the next one
+for ``pollen`` skip files that were never fetched. The older ``timestamp`` key is still read and
+written for compatibility, and decides nothing.
 """
 
 from __future__ import annotations
@@ -33,12 +29,9 @@ logger = logging.getLogger(__name__)
 CURSOR_SKEW_MARGIN = timedelta(minutes=15)
 """How far before the listing a run's cursor is placed.
 
-The cursor is this machine's clock, and the next run compares it with the API's
-``updated`` timestamps. With this clock ahead of the API's, an Item restated just
-after its page was read carried an ``updated`` before the cursor and was filtered
-out from then on — for a historical slice, until the next full refresh. Placing
-the cursor early re-lists what changed in the margin, which costs only
-conditional requests that come back unchanged.
+The cursor is this machine's time, and is compared with the API's. If this clock is ahead, a file
+restated just after it was listed would be missed for good. The margin costs only requests that
+come back unchanged.
 """
 
 
@@ -71,9 +64,8 @@ def _save_etags_unlocked(workspace: Workspace, etags: dict[str, str]) -> None:
 def save_etags(workspace: Workspace, etags: dict[str, str]) -> None:
     """Replace the ETag store under the Run state lock.
 
-    Download paths should use :class:`EtagRun`, which merges their transition
-    with updates from other processes. This function remains for compatibility
-    and deliberate administrative replacement.
+    For compatibility, and for replacing it on purpose. Download paths use :class:`EtagRun`,
+    which keeps what other processes have saved.
     """
     if not all(isinstance(key, str) and isinstance(value, str) for key, value in etags.items()):
         raise ValueError("ETags must map string Asset hrefs to string validators.")
@@ -97,9 +89,7 @@ class EtagRun:
     def commit(self, collection_id: str, *, listed: set[str] | None = None) -> None:
         """Merge this run's changes and optionally prune a complete Collection listing.
 
-        Can be called again as the run goes on: each call merges what changed since
-        the one before. Measured from the start instead, an ETag dropped, saved as
-        dropped and then earned again unchanged would never have been put back.
+        Can be called again as the run goes on: each call merges what changed since the last.
         """
         changed = {key: value for key, value in self.values.items() if self.original.get(key) != value}
         removed = self.original.keys() - self.values.keys()
@@ -110,9 +100,8 @@ class EtagRun:
                 current.pop(key, None)
             if listed is not None:
                 prefix = f"/{collection_id}/"
-                # Prune only entries this run actually observed at begin and that
-                # no concurrent run changed. A stale full listing must not erase
-                # a newly published Asset another process learned about meanwhile.
+                # Only entries this run saw at the start and no other run has changed since. The
+                # listing can be older than a file another process has just fetched.
                 stale = [
                     key
                     for key, original_value in self.original.items()
@@ -158,11 +147,8 @@ def _cursor_key(dataset: str, time_slice: str) -> str:
 def load_cursor(workspace: Workspace, dataset: str, time_slices: list[str]) -> str | None:
     """The instant after which nothing upstream changed for *dataset*'s requested slices.
 
-    None — list everything — unless every requested slice has a cursor of its
-    own: a slice requested for the first time has nothing to be incremental
-    against. With several slices the earliest cursor wins, so each of them is
-    covered. Files deleted from Bronze are not this function's concern: the
-    download step fetches any wanted file that is missing, whatever the cursor.
+    None, which means list everything, unless every requested slice has a cursor. The earliest of
+    them counts. A file deleted from Bronze is fetched whatever the cursor.
     """
     if not time_slices:
         return None

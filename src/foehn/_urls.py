@@ -27,9 +27,8 @@ def safe_url(url: str) -> str:
 def redact_urls(message: str) -> str:
     """Redact full URLs repeated inside a downstream diagnostic message.
 
-    Transport exceptions are handled separately: requests/urllib3 can also
-    print a credential-bearing *relative* request target, so their raw messages
-    must never be used as public FetchError text.
+    Not enough for requests/urllib3 errors, which can also name a relative path with a token
+    in it. Their messages must never become FetchError text.
     """
     return re.sub(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s<>\"']+", lambda match: safe_url(match.group()), message)
 
@@ -59,9 +58,7 @@ def validate_download_href(href: str) -> str:
 def _clean_href(href: str) -> str:
     """Return *href* without its query string or fragment.
 
-    STAC asset hrefs may carry a query (``?token=...``), so every suffix or
-    filename check has to strip it first — an ``endswith(".csv")`` on the raw
-    href silently drops those assets.
+    An href can carry a query (``?token=...``), so remove it before looking at the suffix or name.
     """
     return href.split("#", 1)[0].split("?", 1)[0]
 
@@ -85,12 +82,9 @@ def names_a_file(href: object) -> bool:
 def is_plain_filename(name: str) -> bool:
     r"""Whether *name* is one ordinary file name, safe to join onto a directory on any OS.
 
-    An asset's name is the last segment of an href upstream chose, and it is
-    joined straight onto Bronze. A backslash is a separator on Windows, so
-    ``..\..\evil.csv`` — a single URL segment — named a file three directories
-    up there; ``C:evil.csv`` is drive-relative. A leading dot is refused too: it
-    could name one of foehn's own markers beside the data, and MeteoSwiss
-    publishes no hidden files.
+    Upstream chooses the name, and it is joined onto Bronze. On Windows ``..\..\evil.csv``
+    and ``C:evil.csv`` would lead elsewhere. A leading dot is refused because foehn's own
+    markers start with one.
     """
     if not name or name.startswith(".") or "\0" in name:
         return False
