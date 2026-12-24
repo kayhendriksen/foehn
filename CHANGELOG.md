@@ -35,8 +35,15 @@ changes**. The same notes are published with each
   written earlier with `variables=` keeps its old name, so pass that path as
   `store=` to go on appending to it. Names without `variables=` are unchanged.
 
+### Deprecations
+
+- `to_zarr` warns when `stack=` is one of the v0.4 values `"auto"`, `"time"` or
+  `None`. Pass `True` or `False` instead. `foehn to-zarr --stack` is unchanged.
+
 ### Improvements
 
+- `foehn.FetchError`, raised when a request to MeteoSwiss fails, can be imported
+  from the top-level package.
 - Reading station CSVs into Parquet and Delta is faster, most of all for many small
   files: foehn no longer lets Polars guess the date format in each one.
 - Repeating a radar Zarr append skips grid decoding for previously stored

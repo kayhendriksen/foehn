@@ -1413,7 +1413,7 @@ def _read_offline(dataset, workspace, match):
 
 @pytest.mark.parametrize("stop", [FetchError("timed out"), KeyboardInterrupt()], ids=["failure", "interrupt"])
 @pytest.mark.parametrize("held", [False, True], ids=["first download", "restated upstream"])
-@pytest.mark.parametrize(("dataset", "match"), zip(_GRIDS, ["rhiresd", "t_2m", "bzc"], strict=True))
+@pytest.mark.parametrize(("dataset", "match"), list(zip(_GRIDS, ["rhiresd", "t_2m", "bzc"], strict=True)))
 def test_a_grid_download_that_stopped_fetches_only_the_rest(tmp_path, dataset, match, held, stop):
     """One failed file cost a forecast run of 3,500 files and 8 GB all over again."""
     workspace = Workspace(tmp_path)

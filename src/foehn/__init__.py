@@ -29,11 +29,13 @@ from foehn.api import (
     to_parquet,
     to_zarr,
 )
+from foehn.fetch import FetchError
 from foehn.transfer import DownloadResult
 from foehn.versions import show_versions
 
 __all__ = [
     "DownloadResult",
+    "FetchError",
     "__version__",
     "client",
     "download",
