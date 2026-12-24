@@ -50,6 +50,10 @@ For worked examples, see the [Python API guide](../python-api.md) and the
 
 ::: foehn.to_zarr
 
+## Errors
+
+::: foehn.FetchError
+
 ## Diagnostics
 
 ::: foehn.show_versions

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -414,21 +415,22 @@ def _stack_flag(stack: bool | str | None) -> bool:  # noqa: FBT001 - normalises 
     """Normalise ``stack=`` and reject a value that means nothing.
 
     None and the strings ``"auto"`` and ``"time"`` are v0.4.0's values, still
-    accepted: None means False and both strings mean True, since the dataset's
-    kind decides the method. Any other string is refused rather than read as
+    accepted with a DeprecationWarning: None means False and both strings mean True, since
+    the dataset's kind decides the method. Any other string is refused rather than read as
     truthy, or ``stack="bogus"`` would quietly cube.
     """
-    if stack is None:
-        return False
     if isinstance(stack, bool):
         return stack
     # isinstance first: asking whether a list is in a set raises TypeError, not this message.
-    if isinstance(stack, str) and stack in {"auto", "time"}:
-        return True
-    raise ValueError(
-        f"stack={stack!r} is not a valid value. Pass a bool; the v0.4 tokens 'auto' and 'time' are "
-        "also accepted and mean True (the dataset's kind decides how to cube)."
-    )
+    if stack is None or (isinstance(stack, str) and stack in {"auto", "time"}):
+        flag = stack is not None
+        warnings.warn(
+            f"to_zarr(stack={stack!r}) is deprecated and will be removed in a future release; use stack={flag}.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+        return flag
+    raise ValueError(f"stack={stack!r} is not a valid value. Pass True or False.")
 
 
 def to_zarr(

@@ -68,9 +68,9 @@ def worker_pool(max_workers: int) -> Generator[ThreadPoolExecutor]:
 
 
 class FetchError(Exception):
-    """Any network-level failure crossing the port.
+    """A request to MeteoSwiss failed, or its answer could not be used.
 
-    The port's own type, so that callers need not know it is built on ``requests``.
+    foehn's own type, so that callers need not know it is built on ``requests``.
     """
 
 
