@@ -72,8 +72,13 @@ def in_order(df: pl.DataFrame) -> pl.DataFrame:
     return df.sort(df.columns)
 
 
-def publish(fetcher: InMemoryFetcher, dataset: str, scratch: Path) -> str:
-    """Serve *dataset* from *fetcher*, and return a ``match`` for the one file a grid has."""
+def publish(
+    fetcher: InMemoryFetcher, dataset: str, scratch: Path, *, tables: dict[str, str | bytes] | None = None
+) -> str:
+    """Serve *dataset* from *fetcher*, and return a ``match`` for the one file a grid has.
+
+    *tables* replaces the files a tabular one is published with.
+    """
     collection = COLLECTIONS[dataset]
     parameters = f"{HOST}/{collection}/ogd-{dataset}_meta_parameters.csv"
     fetcher.add_body(parameters, _PARAMETERS, etag="parameters")
@@ -89,7 +94,7 @@ def publish(fetcher: InMemoryFetcher, dataset: str, scratch: Path) -> str:
         write(scratch / name)
         files: dict[str, str | bytes] = {name: (scratch / name).read_bytes()}
     else:
-        files = _TABLES[dataset]
+        files = tables or _TABLES[dataset]
     for name, body in files.items():
         fetcher.add_body(f"{HOST}/{collection}/{name}", body, etag=name)
     fetcher.add_items(collection, [stac_item(name, f"{HOST}/{collection}/{name}") for name in files])

@@ -24,18 +24,14 @@ from foehn.assets import assets_of, collection_assets, hrefs, select
 from foehn.collections import COLLECTIONS, DEFAULT_TIME_SLICE, forecast_parameter_from_filename
 from foehn.fetch import DEFAULT_WORKERS, Fetcher, worker_pool
 from foehn.meteocsv import (
-    csv_columns,
     decode_meteoswiss_csv,
-    derive_timestamp,
     indoor_station,
     join_forecast_frames,
-    parse_climate_scenarios_csv,
-    parse_csv_bytes,
     parse_forecast_points,
-    parse_indoor_csv,
     parse_metadata_types,
-    source_columns_for,
+    scan_dataset_csv,
     utf8_meteoswiss_csv,
+    with_wider_types,
 )
 
 # The ``sort`` vocabulary ``Filters`` enforces, for every front end to render from.
@@ -252,12 +248,10 @@ def apply_time_filters(df: pl.DataFrame, filters: Filters) -> pl.DataFrame:
         df = df.filter(pl.col(ts).dt.year().is_in(list(filters.year)))
     if filters.month is not None:
         df = df.filter(pl.col(ts).dt.month().is_in(list(filters.month)))
-    # Some daily and monthly files parse the timestamp as a Date, which cannot be compared with a
-    # Datetime.
     if filters.date_from is not None:
-        df = df.filter(pl.col(ts).cast(pl.Datetime) >= filters.date_from)
+        df = df.filter(pl.col(ts) >= filters.date_from)
     if filters.date_to is not None:
-        df = df.filter(pl.col(ts).cast(pl.Datetime) <= filters.date_to)
+        df = df.filter(pl.col(ts) <= filters.date_to)
     return df
 
 
@@ -315,6 +309,22 @@ def _fetch_frames(fetch_one: Callable[[str], pl.DataFrame], targets: list[str], 
 # --- The readers ---
 
 
+def _read_csv(
+    content: bytes,
+    dataset: str,
+    filename: str,
+    *,
+    types: dict[str, type[pl.DataType]] | None = None,
+    narrow: Callable[[pl.LazyFrame], pl.LazyFrame] = lambda frame: frame,
+) -> pl.DataFrame:
+    """Read one downloaded data CSV, or what *narrow* leaves of it."""
+
+    def read(widened: dict[str, type[pl.DataType]]) -> pl.DataFrame:
+        return narrow(scan_dataset_csv(content, dataset, filename, types={**(types or {}), **widened})).collect()
+
+    return with_wider_types(read, types)
+
+
 def _refuse_unknown_stations(dataset: str, wanted: frozenset[str] | None, available: set[str], hint: str) -> None:
     """Raise ValueError naming any requested station the dataset does not have.
 
@@ -362,7 +372,7 @@ def _read_csv_hrefs(
     fetcher: Fetcher,
     metadata_types: dict[str, type[pl.DataType]],
 ) -> pl.DataFrame:
-    """Fetch and normalize already-selected Standard or Forecast CSV Assets."""
+    """Fetch and read already-selected Standard CSV Assets."""
     if not csv_hrefs:
         described = (
             f"station={sorted(filters.stations) if filters.stations else None}, "
@@ -376,26 +386,26 @@ def _read_csv_hrefs(
         wanted_columns = {"station_abbr", "reference_timestamp", *filters.columns}
         if filters.drop_null:
             wanted_columns.add(filters.drop_null)
-        wanted_columns |= source_columns_for(dataset)
 
     budget = _Budget(dataset, filters.max_bytes)
     # Every column the files hold, read or not. Filled from the worker threads.
     published: set[str] = set()
 
+    def _narrow(frame: pl.LazyFrame) -> pl.LazyFrame:
+        """Parse only the wanted columns this file has: a station has about 42, and most queries want a few."""
+        if wanted_columns is None:
+            return frame
+        columns = frame.collect_schema().names()
+        published.update(columns)
+        return frame.select([c for c in columns if c in wanted_columns] or pl.all())
+
     def _fetch(href: str) -> pl.DataFrame:
         budget.check()
-        # Made bytes once, for the two reads below; a memoryview would be copied by each.
         content = bytes(utf8_meteoswiss_csv(budget.spend(fetcher.get(href, timeout=60).body)))
-        if wanted_columns is not None:
-            published.update(csv_columns(content) or ())
-        frame = parse_csv_bytes(content, metadata_types, wanted_columns=wanted_columns)
-        frame = derive_timestamp(frame, dataset)
-        if "reference_timestamp" in frame.columns:
-            frame = apply_time_filters(frame, filters)
-        return frame
+        frame = _read_csv(content, dataset, asset_filename(href), types=metadata_types, narrow=_narrow)
+        return apply_time_filters(frame, filters) if "reference_timestamp" in frame.columns else frame
 
     df = pl.concat(_fetch_frames(_fetch, csv_hrefs, filters.workers), how="diagonal_relaxed")
-    df = derive_timestamp(df, dataset)
     if wanted_columns is not None:
         _require_filter_columns(published.union(df.columns), filters)
     return df
@@ -475,11 +485,11 @@ def read_forecast(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.Dat
 
     def _fetch(href: str) -> pl.DataFrame:
         budget.check()
-        body = budget.spend(fetcher.get(href, timeout=60).body)
-        frame = parse_csv_bytes(utf8_meteoswiss_csv(body), metadata_types)
+        content = bytes(utf8_meteoswiss_csv(budget.spend(fetcher.get(href, timeout=60).body)))
+        frame = _read_csv(content, dataset, asset_filename(href), types=metadata_types)
         if points is not None:
             frame = frame.join(points, on=list(points.columns), how="semi")
-        return apply_time_filters(derive_timestamp(frame, dataset), filters)
+        return apply_time_filters(frame, filters)
 
     frames = _fetch_frames(_fetch, hrefs(run), filters.workers)
     df = join_forecast_frames(frames, [asset.name for asset in run])
@@ -506,7 +516,8 @@ def read_preamble(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.Dat
 
     def _fetch(href: str) -> pl.DataFrame:
         budget.check()
-        return parse_climate_scenarios_csv(budget.spend(fetcher.get(href, timeout=120).body), asset_filename(href))
+        content = bytes(utf8_meteoswiss_csv(budget.spend(fetcher.get(href, timeout=120).body)))
+        return _read_csv(content, dataset, asset_filename(href))
 
     return pl.concat(_fetch_frames(_fetch, csv_hrefs, filters.workers), how="diagonal_relaxed")
 
@@ -558,7 +569,7 @@ def read_archive(dataset: str, filters: Filters, *, fetcher: Fetcher) -> pl.Data
             if filters.stations is not None and station not in filters.stations:
                 continue
             with zf.open(name) as fh:
-                frames.append(parse_indoor_csv(fh.read(), name))
+                frames.append(_read_csv(fh.read(), dataset, name))
 
     if not frames:
         stations = sorted(filters.stations) if filters.stations else None

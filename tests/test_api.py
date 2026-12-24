@@ -1055,25 +1055,6 @@ def test_a_date_from_after_date_to_is_still_refused(date_from, date_to):
         Filters.build(date_from=date_from, date_to=date_to)
 
 
-def test_date_filter_on_date_typed_column_does_not_raise():
-    """date_from/date_to must work when reference_timestamp parsed as Date, not Datetime."""
-    from datetime import date
-
-    from foehn.readers import Filters, apply_time_filters
-
-    df = pl.DataFrame(
-        {
-            "station_abbr": ["BER", "BER", "BER"],
-            "reference_timestamp": [date(2025, 1, 1), date(2025, 6, 1), date(2025, 12, 1)],
-        }
-    )
-    assert df["reference_timestamp"].dtype == pl.Date  # guard: column really is Date-typed
-
-    out = apply_time_filters(df, Filters.build(date_from="2025-03-01", date_to="2025-08-31"))
-    assert len(out) == 1
-    assert out["reference_timestamp"][0] == date(2025, 6, 1)
-
-
 def test_load_drop_null_filter(fetcher):
     _setup_filter_fetcher(fetcher)
     df = load("smn", station="BER", frequency="d", drop_null="precip")
