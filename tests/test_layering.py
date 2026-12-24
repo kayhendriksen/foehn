@@ -286,14 +286,12 @@ def test_the_registry_routes_a_zarr_write_without_knowing_the_recipe():
 def test_the_load_path_reads_no_csv_itself():
     """Every CSV the load path parses is parsed by ``meteocsv``.
 
-    The indoor archive's members were the exception: their separator and schema
-    window were spelled out in ``readers`` and again in ``convert``, above the
-    module that owns upstream's conventions, while every other kind already had
-    an eager reader and a lazy scanner down there.
+    It reads them through the function the convert stage uses, so the two cannot disagree.
     """
     called = _calls("readers")
     assert not called & {"read_csv", "scan_csv"}
     assert _keyword_values("readers", "separator") == set()
+    assert "scan_dataset_csv" in called
 
 
 def test_the_convert_stage_states_no_upstream_csv_conventions():
@@ -305,7 +303,7 @@ def test_one_module_turns_a_table_groups_files_into_its_table():
     """Parquet and Delta say where a table goes, not how its CSVs are read, combined or typed."""
     assert _imports("tablegroups") == {"bronze", "collections", "meteocsv"}
     assert {module for module, deps in _graph().items() if "tablegroups" in deps} == {"convert"}
-    steps = {"scan_dataset_csv", "combine_frames", "column_from_dtype_error", "load_metadata_types"}
+    steps = {"scan_dataset_csv", "combine_frames", "with_wider_types", "load_metadata_types"}
     for destination in (SRC / "convert.py", SRC.parents[1] / "scripts" / "ingest_delta.py"):
         assert "table_groups" in _names_used(destination)
         assert not _names_used(destination) & steps
