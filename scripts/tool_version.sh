@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Print `version=<v>` for a pinned dev/CI tool, for use as a GitHub step output.
+# Print the pinned version of a dev/CI tool.
 #
 # Every pin lives in exactly one place — .pre-commit-config.yaml for the tools
 # that also run as local hooks, requirements-ci.txt for the ones only CI runs,
@@ -9,6 +9,9 @@
 #
 #   usage: scripts/tool_version.sh ruff-pre-commit   # a pre-commit repo name
 #          scripts/tool_version.sh bandit            # a requirements pin
+#
+# Assign the result to a variable before using it: `set -e` stops on a failed
+# assignment, but not on a failed substitution inside another command.
 set -euo pipefail
 
 name="${1:?usage: tool_version.sh <pre-commit repo name | requirements pin name>}"
@@ -35,4 +38,4 @@ if [ -z "$version" ]; then
   echo "no pin found for $name in $pre_commit, $requirements or $publish" >&2
   exit 1
 fi
-echo "version=$version"
+echo "$version"
