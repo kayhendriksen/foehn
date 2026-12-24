@@ -133,11 +133,12 @@ Maintainers only.
    `server.json` (`tests/test_version.py` checks they agree).
 2. Move the **Unreleased** notes in `CHANGELOG.md` under a new
    `## X.Y.Z (YYYY-MM-DD)` heading.
-3. Merge to `main`, then publish a GitHub release tagged `vX.Y.Z` with the same
-   notes. `publish.yml` builds the wheel and sdist, signs them, publishes to
-   PyPI through trusted publishing, attaches the SBOM and provenance to the
-   release and updates the MCP Registry entry; `docs.yml` publishes the
-   documentation site for the same release.
+3. Merge to `main` and wait for its CI to pass, then publish a GitHub release
+   tagged `vX.Y.Z` with the same notes, and approve the `pypi` deployment when
+   GitHub asks. `publish.yml` checks that the commit is green, builds the wheel
+   and sdist, signs them, publishes to PyPI through trusted publishing, attaches
+   the SBOM and provenance to the release and updates the MCP Registry entry;
+   `docs.yml` publishes the documentation site for the same release.
 
 ## Code of conduct
 

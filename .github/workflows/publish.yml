@@ -13,7 +13,31 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    # A release can be cut from any commit, so check it before building.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # To read the CI runs.
+      actions: read
+      contents: read
+    steps:
+      # ci.yml only runs on a push to main, so a green push run also proves the
+      # commit is on main. If CI is still running, wait and re-run this job.
+      - name: Require green CI on main for this commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          runs="$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --branch main \
+            --event push --status success --json databaseId --jq length)"
+          if [ "$runs" -eq 0 ]; then
+            echo "::error::No successful CI run on main for ${GITHUB_SHA}. Release a commit from main once its CI is green."
+            exit 1
+          fi
+
   build:
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -35,9 +59,6 @@ jobs:
       # the bytes that were reviewed. ci.yml's build job reads the same pins — it
       # is this job's smoke test, and only catches its failures if both run the
       # same toolchain. twine < 7 rejects Metadata-Version 2.5, which hatchling emits.
-      - name: Resolve pinned SBOM tool
-        id: pins
-        run: scripts/tool_version.sh cyclonedx-bom | sed 's/^version=/cyclonedx=/' >> "$GITHUB_OUTPUT"
       - run: python3 -m pip install --require-hashes --no-deps -r requirements-publish.txt
       - name: Verify tag matches pyproject.toml version
         run: |
@@ -64,18 +85,17 @@ jobs:
       - name: Generate SBOM
         run: |
           set -euo pipefail
+          cyclonedx="$(scripts/tool_version.sh cyclonedx-bom)"
           mkdir -p sbom
           # Scanned env holds the wheel and nothing else — uv venv omits pip, and
           # the SBOM tool lives in a separate env so its own dependency tree does
           # not leak into foehn's.
           uv venv /tmp/sbomenv --python 3.12
           VIRTUAL_ENV=/tmp/sbomenv uv pip install --quiet dist/*.whl
-          uvx --from "cyclonedx-bom==${CYCLONEDX_PIN}" cyclonedx-py environment /tmp/sbomenv \
+          uvx --from "cyclonedx-bom==${cyclonedx}" cyclonedx-py environment /tmp/sbomenv \
             --pyproject pyproject.toml \
             --output-format JSON \
             --output-file "sbom/foehn-${GITHUB_REF_NAME#v}-sbom.cdx.json"
-        env:
-          CYCLONEDX_PIN: ${{ steps.pins.outputs.cyclonedx }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom
@@ -168,7 +188,8 @@ jobs:
         run: gh release upload "${GITHUB_REF_NAME}" dist/* sbom/*.cdx.json attestations/*.intoto.jsonl --clobber
 
   publish:
-    needs: build
+    # After attest: a PyPI upload cannot be undone, so signing has to work first.
+    needs: [build, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: pypi

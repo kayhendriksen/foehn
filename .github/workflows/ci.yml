@@ -32,19 +32,12 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-      - name: Resolve pinned ruff
-        id: ruff
-        run: scripts/tool_version.sh ruff-pre-commit >> "$GITHUB_OUTPUT"
       # scripts/ is linted too — ingest_delta.py builds Spark SQL by hand and is
       # the highest-risk file in the repo.
-      # Via env rather than expanding ${{ }} straight into the run block, which
-      # is the template-injection shape zizmor flags.
-      - run: uvx "ruff@${RUFF_PIN}" check src/ tests/ scripts/
-        env:
-          RUFF_PIN: ${{ steps.ruff.outputs.version }}
-      - run: uvx "ruff@${RUFF_PIN}" format --check src/ tests/ scripts/
-        env:
-          RUFF_PIN: ${{ steps.ruff.outputs.version }}
+      - run: |
+          ruff="$(scripts/tool_version.sh ruff-pre-commit)"
+          uvx "ruff@${ruff}" check src/ tests/ scripts/
+          uvx "ruff@${ruff}" format --check src/ tests/ scripts/
 
   typecheck:
     runs-on: ubuntu-latest
@@ -150,53 +143,13 @@ jobs:
       # publish.yml only builds at release time, from a tag-triggered job. Without
       # this, a broken pyproject.toml or missing package data surfaces mid-release
       # instead of in the PR that caused it.
-      - name: Resolve pinned build
-        id: build
-        run: scripts/tool_version.sh build >> "$GITHUB_OUTPUT"
-      - name: Resolve pinned twine
-        id: twine
-        run: scripts/tool_version.sh twine >> "$GITHUB_OUTPUT"
-      - name: Resolve pinned hatchling
-        id: hatchling
-        run: scripts/tool_version.sh hatchling >> "$GITHUB_OUTPUT"
-      - name: Resolve pinned pydistcheck
-        id: pydistcheck
-        run: scripts/tool_version.sh pydistcheck >> "$GITHUB_OUTPUT"
-      - name: Resolve pinned check-wheel-contents
-        id: check-wheel-contents
-        run: scripts/tool_version.sh check-wheel-contents >> "$GITHUB_OUTPUT"
       # --no-isolation with the pinned hatchling, as publish.yml builds.
-      - run: uvx --from "build==${BUILD_PIN}" --with "hatchling==${HATCHLING_PIN}" pyproject-build --no-isolation
-        env:
-          BUILD_PIN: ${{ steps.build.outputs.version }}
-          HATCHLING_PIN: ${{ steps.hatchling.outputs.version }}
-      - run: uvx "twine@${TWINE_PIN}" check dist/*
-        env:
-          TWINE_PIN: ${{ steps.twine.outputs.version }}
-      # Portability and size: pydistcheck reads its limits from [tool.pydistcheck]
-      # in pyproject.toml; check-wheel-contents catches stray or duplicate files.
-      # The --expected-files list is pydistcheck's default, except that it allows
-      # the root .gitignore hatch always ships; a nested one still fails, which is
-      # how .hypothesis/ was caught leaking into a local build. It is here rather
-      # than in pyproject.toml because 0.11.3 ignores that key in the config file.
-      - run: >-
-          uvx "pydistcheck@${PYDISTCHECK_PIN}" --inspect
-          --expected-files '!*/appveyor.yml' --expected-files '!*/.appveyor.yml'
-          --expected-files '!*/azure-pipelines.yml' --expected-files '!*/.azure-pipelines.yml'
-          --expected-files '!*/.cirrus.star' --expected-files '!*/.cirrus.yml'
-          --expected-files '!*/codecov.yml' --expected-files '!*/.codecov.yml'
-          --expected-files '!*/.DS_Store' --expected-files '!*/*/.gitignore'
-          --expected-files '!*/.gitpod.yml' --expected-files '!*/.hadolint.yaml'
-          --expected-files '!*/.lycheecache' --expected-files '!*/.lycheeignore'
-          --expected-files '!*/.readthedocs.yaml' --expected-files '!*/.travis.yml'
-          --expected-files '!*/vsts-ci.yml' --expected-files '!*/.vsts-ci.yml'
-          --expected-files '!*/.hypothesis/*'
-          dist/*
-        env:
-          PYDISTCHECK_PIN: ${{ steps.pydistcheck.outputs.version }}
-      - run: uvx "check-wheel-contents@${CWC_PIN}" dist/*.whl
-        env:
-          CWC_PIN: ${{ steps.check-wheel-contents.outputs.version }}
+      - run: |
+          build="$(scripts/tool_version.sh build)"
+          hatchling="$(scripts/tool_version.sh hatchling)"
+          uvx --from "build==${build}" --with "hatchling==${hatchling}" pyproject-build --no-isolation
+      # Metadata, portability, size and stray files.
+      - run: scripts/check_dist.sh
       # Confirm the built wheel actually imports and exposes its entry point,
       # rather than only that it is well-formed metadata.
       - run: uv venv --python 3.12 /tmp/wheeltest
@@ -214,26 +167,18 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-      # Audit the *fully resolved* tree across every extra — including grids
-      # (netCDF4/h5py/eccodes/cfgrib/pyproj), which the previous hand-built
-      # requirements list left unaudited despite being C-library-backed.
-      - name: Resolve full dependency tree (all extras)
-        run: uv pip compile --quiet --all-extras pyproject.toml -o requirements-audit.txt
-      - name: Resolve pinned pip-audit
-        id: pip_audit
-        run: scripts/tool_version.sh pip-audit >> "$GITHUB_OUTPUT"
-      - name: Audit dependencies
-        run: uvx "pip-audit@${PIP_AUDIT_PIN}" -r requirements-audit.txt --progress-spinner off
-        env:
-          PIP_AUDIT_PIN: ${{ steps.pip_audit.outputs.version }}
-      - name: Resolve pinned bandit
-        id: bandit
-        run: scripts/tool_version.sh bandit >> "$GITHUB_OUTPUT"
+      # The versions uv.lock pins, for every extra and group: what the other jobs
+      # install and test. They are hashed, so pip-audit has nothing to resolve.
+      - name: Audit locked dependencies
+        run: |
+          pip_audit="$(scripts/tool_version.sh pip-audit)"
+          uv export --quiet --locked --all-extras --all-groups --no-emit-project -o requirements-audit.txt
+          uvx "pip-audit@${pip_audit}" -r requirements-audit.txt --require-hashes --disable-pip --progress-spinner off
       # scripts/ included — see the lint job.
       - name: Static security scan
-        run: uvx "bandit@${BANDIT_PIN}" -r src/ scripts/ -q
-        env:
-          BANDIT_PIN: ${{ steps.bandit.outputs.version }}
+        run: |
+          bandit="$(scripts/tool_version.sh bandit)"
+          uvx "bandit@${bandit}" -r src/ scripts/ -q
 
   zizmor:
     name: zizmor (workflow audit)
@@ -251,19 +196,37 @@ jobs:
         with:
           enable-cache: true
       # Static analysis for the workflows themselves: template injection, unpinned
-      # actions, credential persistence, over-broad permissions. Clean as of this
-      # commit — the point is to keep it that way as workflows change.
-      - name: Resolve pinned zizmor
-        id: zizmor
-        run: scripts/tool_version.sh zizmor-pre-commit >> "$GITHUB_OUTPUT"
-      - name: Run zizmor
-        run: uvx "zizmor@${ZIZMOR_PIN}" --format sarif .github/workflows/ > zizmor.sarif
+      # actions, credential persistence, over-broad permissions.
+      - name: Write the SARIF report
+        run: |
+          zizmor="$(scripts/tool_version.sh zizmor-pre-commit)"
+          uvx "zizmor@${zizmor}" --format sarif .github/ > zizmor.sarif
         env:
-          ZIZMOR_PIN: ${{ steps.zizmor.outputs.version }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Upload SARIF
-        if: always() && hashFiles('zizmor.sarif') != ''
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: zizmor.sarif
           category: zizmor
+      # A second run, because zizmor exits 0 in SARIF format whatever it finds.
+      - name: Fail on findings
+        if: always()
+        run: |
+          zizmor="$(scripts/tool_version.sh zizmor-pre-commit)"
+          uvx "zizmor@${zizmor}" .github/
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  ci-ok:
+    # The one CI check the branch ruleset requires, so a new job blocks merging
+    # without a settings change. tests/test_toolchain.py checks that every job is
+    # listed. always(), because a skipped required check counts as passed.
+    if: always()
+    needs: [lint, typecheck, test, test-315, test-delta, build, security, zizmor]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - run: jq -e 'all(.[]; .result == "success")' <<< "$NEEDS"
+        env:
+          NEEDS: ${{ toJSON(needs) }}
