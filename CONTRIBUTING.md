@@ -73,17 +73,19 @@ function in `src/` is annotated, and `ty` must pass.
 ## Documentation
 
 The documentation lives in [`docs/`](docs/) and is published with
-[MkDocs Material](https://squidfunk.github.io/mkdocs-material/). Preview it with:
+[Zensical](https://zensical.org/), configured in [`mkdocs.yml`](mkdocs.yml).
+Preview it with:
 
 ```bash
-uv run --group docs mkdocs serve
+uv run --group docs zensical serve
 ```
 
 The API reference is generated from the docstrings, which follow the
 [Google style](https://google.github.io/styleguide/pyguide.html#38-comments-and-docstrings)
 (enforced by ruff). [`docs/cli.md`](docs/cli.md) is written by hand, and
 `tests/test_cli_docs.py` fails if a subcommand or flag is missing from it — add
-the documentation in the same change as the flag.
+the documentation in the same change as the flag. A new page also needs an entry
+under `nav` in `mkdocs.yml`, which `tests/test_docs_nav.py` checks.
 
 ## Architecture
 

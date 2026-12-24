@@ -98,8 +98,3 @@ plugins:
             # Inspection sees the dataclass machinery (__dataclass_fields__ and
             # friends) as members; only the public names belong on the page.
             filters: ["!^_"]
-
-validation:
-  omitted_files: warn
-  absolute_links: warn
-  unrecognized_links: warn
