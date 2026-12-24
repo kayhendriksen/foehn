@@ -121,6 +121,12 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --locked --group dev --extra databricks --python 3.12
+      # The Delta jars Spark downloads from Maven Central, which now and then fails
+      # to serve them. uv.lock pins the versions they follow.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.ivy2.5.2
+          key: ivy-${{ runner.os }}-${{ hashFiles('uv.lock') }}
       # The Spark module skips itself without pyspark, which would pass green
       # here for the wrong reason. Fail on the import instead.
       - run: uv run --no-sync python -c "import pyspark, delta"
