@@ -7,6 +7,7 @@ whether it was loaded, converted to Parquet or handed to Delta.
 
 from __future__ import annotations
 
+from functools import partial
 from unittest.mock import MagicMock
 
 import polars as pl
@@ -14,10 +15,10 @@ import pytest
 from polars.testing import assert_frame_equal
 
 import foehn
-from foehn.collections import KIND_OF, DatasetKind
+from foehn.collections import COLLECTIONS, KIND_OF, DatasetKind
 from foehn.workspace import Workspace
 from scripts import ingest_delta
-from tests.published import in_order, publish
+from tests.published import HOST, in_order, publish
 
 requires = pytest.mark.requires
 
@@ -138,3 +139,35 @@ def test_load_parquet_and_delta_hold_the_same_table(fetcher, tmp_path, monkeypat
     assert loaded.height > 1
     assert_frame_equal(in_order(pl.read_parquet(parquet)), in_order(loaded))
     assert_frame_equal(in_order(handed_over[f"c.s.`{parquet.stem}`"]), in_order(loaded))
+
+
+@pytest.mark.parametrize(
+    ("dataset", "cube"),
+    [
+        pytest.param(name, cube, marks=_NEEDS[name], id=f"{name}{'-cube' if cube else ''}")
+        for name, cube in [
+            ("surface_derived_grid", False),
+            ("forecast_icon_ch1", False),
+            ("forecast_icon_ch1", True),
+            ("radar_precip", False),
+            ("radar_precip", True),
+        ]
+    ],
+)
+def test_the_error_for_a_damaged_grid_file_names_the_one_to_delete(fetcher, tmp_path, dataset, cube):
+    """It named the read snapshot's copy, or nothing, so deleting what it named did not help."""
+    match = publish(fetcher, dataset, tmp_path / "published")
+    (whole,) = (tmp_path / "published").iterdir()
+    url = f"{HOST}/{COLLECTIONS[dataset]}/{whole.name}"
+    fetcher.add_body(url, whole.read_bytes()[: whole.stat().st_size * 2 // 3])
+    in_bronze = Workspace(tmp_path).bronze(dataset) / whole.name
+
+    read = partial(foehn.to_zarr, stack=True) if cube else foehn.open_dataset
+    with pytest.raises(OSError, match="delete it and try again") as refused:
+        read(dataset, match=match, data_dir=tmp_path)
+    assert str(in_bronze) in str(refused.value)
+    assert ".foehn-snapshot-" not in str(refused.value)
+
+    fetcher.add_body(url, whole.read_bytes())
+    in_bronze.unlink()
+    assert foehn.open_dataset(dataset, match=match, data_dir=tmp_path).data_vars

@@ -387,9 +387,10 @@ def _described(fn: Callable[..., Any]) -> inspect.Signature:
 def _tool(*, title: str, annotations: ToolAnnotations) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
     """Translate anticipated library failures at the MCP protocol boundary.
 
-    Only the registered tool translates validation, network and Polars failures; the Python
+    Only the registered tool translates validation, network, file and Polars failures; the Python
     function still raises them. Anything else is masked by the SDK. That includes a response
-    model's ValidationError: it is a ValueError, but not the caller's mistake.
+    model's ValidationError: it is a ValueError, but not the caller's mistake. It also includes a
+    requests error: it is an OSError, but can hold a URL with a token.
     """
 
     def register(fn: Callable[_P, _R]) -> Callable[_P, _R]:
@@ -397,8 +398,8 @@ def _tool(*, title: str, annotations: ToolAnnotations) -> Callable[[Callable[_P,
         def invoke(*args: _P.args, **kwargs: _P.kwargs) -> _R:
             try:
                 return fn(*args, **kwargs)
-            except (ValueError, FetchError, ImportError, pl.exceptions.PolarsError) as exc:
-                if isinstance(exc, ValueError) and type(exc) is not ValueError:
+            except (ValueError, FetchError, ImportError, OSError, pl.exceptions.PolarsError) as exc:
+                if isinstance(exc, (ValueError, OSError)) and type(exc) not in (ValueError, OSError):
                     raise
                 raise ToolError(redact_urls(str(exc))) from None
 
