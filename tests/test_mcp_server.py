@@ -1312,6 +1312,34 @@ class TestMCPInstance:
         assert result.is_error
         assert "private implementation detail" not in result.content[0].text
 
+    def test_a_damaged_grid_file_is_named_to_protocol_clients(self):
+        from mcp import Client
+
+        async def call_tool():
+            async with Client(mcp) as client:
+                return await client.call_tool("describe_grid", {"dataset": "surface_derived_grid", "match": "x"})
+
+        failure = OSError("Could not read /bronze/x.nc (HDF error).")
+        with patch("foehn.mcp_server.foehn.open_dataset", side_effect=failure):
+            result = asyncio.run(call_tool())
+        assert result.is_error
+        assert "/bronze/x.nc" in result.content[0].text
+
+    def test_a_raw_network_error_remains_masked(self):
+        """It is an OSError too, and can hold a relative path with a token, which no redaction finds."""
+        import requests
+        from mcp import Client
+
+        async def call_tool():
+            async with Client(mcp) as client:
+                return await client.call_tool("load_data", {"dataset": "smn"})
+
+        failure = requests.ConnectionError("Max retries exceeded with url: /file.csv?token=secret")
+        with patch("foehn.mcp_server.foehn.load", side_effect=failure):
+            result = asyncio.run(call_tool())
+        assert result.is_error
+        assert "secret" not in result.content[0].text
+
     def test_a_polars_error_names_what_the_query_tripped_on(self):
         import polars as pl
         from mcp import Client

@@ -20,7 +20,7 @@ import hashlib
 import logging
 import re
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -387,6 +387,20 @@ def _close_each(datasets: list[xr.Dataset]) -> None:
             opened.close()
 
 
+@contextlib.contextmanager
+def _reading(path: Path) -> Generator[None]:
+    """Report a grid file that cannot be read as an OSError that names it in Bronze.
+
+    The libraries name the read snapshot's copy, or no file. cfgrib raises EOFError.
+    """
+    try:
+        yield
+    except (OSError, EOFError) as exc:
+        source = snapshots.original(path)
+        reason = str(exc).replace(str(path), source.name)
+        raise OSError(f"Could not read {source} ({reason}). If the file is damaged, delete it and try again.") from exc
+
+
 def _open_grid(
     xr: ModuleType, files: list[Path], engine: str | None, backend_kwargs: dict[str, Any] | None = None
 ) -> xr.Dataset:
@@ -422,12 +436,14 @@ def _open_grid(
                 raise retry_exc from exc
 
     if len(files) == 1:
-        return _open_one(files[0])
+        with _reading(files[0]):
+            return _open_one(files[0])
     # Open one at a time so any failed open or combine closes the partial set.
     datasets: list[xr.Dataset] = []
     try:
         for source in files:
-            datasets.append(_open_one(source))  # noqa: PERF401
+            with _reading(source):
+                datasets.append(_open_one(source))
         if not lazy and (size := sum(ds.nbytes for ds in datasets)) > _IN_MEMORY_COMBINE_WARN_BYTES:
             warnings.warn(
                 f"Combining these {len(datasets)} files reads about {size / 1e9:.1f} GB into memory: "
@@ -501,7 +517,8 @@ def open_grib2(
 def open_radar(files: list[Path], **_: object) -> xr.Dataset:
     """Open one ODIM-H5 Cartesian composite."""
     xr = _require_xarray()
-    return odim.open_composite(xr, files[0])
+    with _reading(files[0]):
+        return odim.open_composite(xr, files[0])
 
 
 # --- The cube adapters -----------------------------------------------------
@@ -690,7 +707,8 @@ def cube_radar(
             if known_time is not None and (not requested_fields or requested_fields == {odim.composite_variable(data)}):
                 history.record(known_time, fingerprint, quality, series)
                 continue
-            ds = odim.open_composite(xr, path, data=data)
+            with _reading(path):
+                ds = odim.open_composite(xr, path, data=data)
             if "time" not in ds.coords:
                 raise ValueError(f"{path.name}: no time coordinate — cannot stack along time.")
             ds = select_variables(ds, variables)
@@ -734,7 +752,8 @@ def cube_grib2(
         with icon.quiet_cfgrib():
             for source in sorted(files):
                 # Not a comprehension: the finally below needs the partial list.
-                datasets.append(xr.open_dataset(source, engine="cfgrib", backend_kwargs={"indexpath": ""}))  # noqa: PERF401
+                with _reading(source):
+                    datasets.append(xr.open_dataset(source, engine="cfgrib", backend_kwargs={"indexpath": ""}))
         varying = [
             coord
             for coord in ("number", "time", "step")

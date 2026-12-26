@@ -143,6 +143,11 @@ def take(files: list[Path], directory: Path) -> list[Path]:
         return _take(files, directory.resolve())
 
 
+def original(path: Path) -> Path:
+    """The Bronze file that *path* in a read snapshot was taken from. Any other path is its own."""
+    return path.parent.parent / path.name if path.parent.name.startswith(_SNAPSHOT_PREFIX) else path
+
+
 def _take(files: list[Path], out_dir: Path) -> list[Path]:
     _reap_stale_snapshots(out_dir)
 
@@ -285,4 +290,4 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_start_afresh)
 
 
-__all__ = ["take", "transient"]
+__all__ = ["original", "take", "transient"]

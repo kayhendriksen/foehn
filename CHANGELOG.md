@@ -146,6 +146,11 @@ changes**. The same notes are published with each
   to leave half a file in place of the previous one.
 - `-q` or `-v` given both before and after the subcommand counts twice, as
   `-qq` does. Only the last one counted.
+- **The error for a damaged grid file names the file to delete.** For NetCDF and GRIB2
+  it named a temporary copy, so deleting that and trying again did not help, and for
+  radar it named no file. A damaged GRIB2 file is now an `OSError`, as documented, and
+  no longer an `EOFError`. The MCP tool `describe_grid` shows the message too; it only
+  said that the tool had failed.
 - A year-9999 `date_to` no longer raises `OverflowError`.
 - A file that is replaced by one of the same name at another address and later
   put back is downloaded again, metadata included. The old copy was kept.
