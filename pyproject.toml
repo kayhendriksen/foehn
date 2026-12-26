@@ -216,6 +216,10 @@ convention = "google"
 # side effects, and reach into private helpers on purpose. pytest puts the
 # directory itself on sys.path, so it is not a package.
 "tests/*" = ["S101", "DTZ001", "PTH123", "ANN", "ARG", "SLF001", "D", "INP001"]
+# Fuzz targets state their properties as asserts: a failed one is the crash the
+# fuzzer reports. Each is a standalone script ClusterFuzzLite compiles on its
+# own, so the directory is not a package.
+"fuzz/*" = ["S101", "INP001"]
 
 [tool.ty.rules]
 # Off by default in ty. A bare ``dict`` or ``list`` is one of Unknown, which
