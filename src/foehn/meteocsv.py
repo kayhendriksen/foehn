@@ -33,6 +33,72 @@ from foehn.collections import (
 
 logger = logging.getLogger(__name__)
 
+# Polars decompresses gzip, zlib and zstd input transparently — in read_csv and
+# scan_csv alike, from bytes or from a path, and in memory. MeteoSwiss publishes
+# plain CSV, so compressed bytes where a CSV belongs are refused rather than
+# inflated: a small payload can expand to gigabytes before any check runs, and
+# the ZIP bomb cap in ``foehn.archives`` never sees it. Most compressed streams
+# are mangled by the UTF-8 normalisation below, but one made only of ASCII bytes
+# behind a zlib header survives it unchanged. Found by fuzz/fuzz_csv.py.
+_COMPRESSED_MAGIC = (
+    b"\x1f\x8b",  # gzip
+    b"\x78\x01",  # zlib, by compression level
+    b"\x78\x5e",
+    b"\x78\x9c",
+    b"\x78\xda",
+    b"\x28\xb5\x2f\xfd",  # zstd
+)
+
+
+def refuse_compressed(head: bytes, source: str) -> None:
+    """Raise ValueError if *head* starts like a stream Polars would decompress."""
+    if head.startswith(_COMPRESSED_MAGIC):
+        raise ValueError(f"{source}: compressed data where a plain CSV was expected — refusing to decompress it.")
+
+
+def _head(source: bytes | bytearray | memoryview | io.BytesIO | Path | str) -> bytes:
+    # Any bytes-like value, not only bytes: utf8_meteoswiss_csv hands back a
+    # zero-copy memoryview for input that starts with a BOM.
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return bytes(memoryview(source)[:4])
+    if isinstance(source, io.BytesIO):
+        return source.getbuffer()[:4].tobytes()
+    with Path(source).open("rb") as handle:
+        return handle.read(4)
+
+
+def _read_csv(source: bytes | bytearray | memoryview | io.BytesIO | Path | str, **options: object) -> pl.DataFrame:
+    """``pl.read_csv``, refusing compressed input first. Every eager CSV read in foehn goes through here.
+
+    Some malformed input makes Polars panic rather than raise (``slice index
+    starts at 1 but ends at 0``, found by fuzz/fuzz_csv.py on Polars 1.44 and
+    2.0). A panic is a ``BaseException``, so it slipped past every
+    ``except Exception`` that keeps one bad file from failing a whole run. It is
+    re-raised as the ComputeError a parse failure is everywhere else.
+    """
+    label = str(source) if isinstance(source, (str, Path)) else "CSV"
+    refuse_compressed(_head(source), label)
+    if isinstance(source, (bytearray, memoryview)):
+        source = bytes(source)  # Polars reads bytes, a file or a path, not a buffer view
+    try:
+        # Pass-through options: Polars types each keyword, and object cannot satisfy them.
+        return pl.read_csv(source, **options)  # ty: ignore[invalid-argument-type]
+    except pl.exceptions.PanicException as exc:
+        raise pl.exceptions.ComputeError(f"Polars failed to parse {label}: {exc}") from exc
+
+
+def _scan_csv(source: bytes | bytearray | memoryview | Path | str, **options: object) -> pl.LazyFrame:
+    """``pl.scan_csv``, refusing compressed input first. Every lazy CSV scan in foehn goes through here.
+
+    A scan panics when it is collected, and :func:`with_wider_types` turns that into a ComputeError.
+    """
+    label = str(source) if isinstance(source, (str, Path)) else "CSV"
+    refuse_compressed(_head(source), label)
+    if isinstance(source, (bytearray, memoryview)):
+        source = bytes(source)
+    return pl.scan_csv(source, **options)  # ty: ignore[invalid-argument-type]
+
+
 _T = TypeVar("_T")
 _Frame = TypeVar("_Frame", pl.DataFrame, pl.LazyFrame)
 # The helpers typed with it return the kind of frame they were given. ty cannot follow that
@@ -57,6 +123,10 @@ def with_wider_types(
     while True:
         try:
             return read(dict(widened))
+        except pl.exceptions.PanicException as exc:
+            # A BaseException, so it would get past every ``except Exception`` that keeps one bad
+            # file from failing a whole run.
+            raise pl.exceptions.ComputeError(f"Polars failed to read a CSV: {exc}") from exc
         except (pl.exceptions.ComputeError, pl.exceptions.SchemaError) as exc:
             found = _COL_RE.search(str(exc))
             column = found.group(1) if found else None
@@ -123,7 +193,7 @@ def parse_metadata_types(content: bytes | str) -> dict[str, type[pl.DataType]]:
     try:
         if isinstance(content, str):
             content = content.encode("utf-8")
-        meta = pl.read_csv(io.BytesIO(content), separator=";", infer_schema_length=0)
+        meta = _read_csv(io.BytesIO(content), separator=";", infer_schema_length=0)
     except Exception:  # noqa: BLE001 - declared types only refine inference
         return {}
 
@@ -166,17 +236,17 @@ def _scan_standard_csv(source: Path | bytes, types: Mapping[str, type[pl.DataTyp
     The timestamp is declared and not guessed: polars is slow at guessing dates, and a file
     without rows gives it nothing to go by.
     """
-    header = pl.scan_csv(source, separator=";", infer_schema_length=0).collect_schema().names()
+    header = _scan_csv(source, separator=";", infer_schema_length=0).collect_schema().names()
     # Only for columns in the file: older polars adds the others to a file without rows.
     overrides = {column: dtype for column, dtype in types.items() if column in header}
     if _TIMESTAMP in header:
         overrides[_TIMESTAMP] = pl.Datetime
-    return pl.scan_csv(source, separator=";", schema_overrides=overrides, infer_schema_length=10_000)
+    return _scan_csv(source, separator=";", schema_overrides=overrides, infer_schema_length=10_000)
 
 
 def read_metadata_csv(path: Path) -> pl.DataFrame:
     """Read one Collection Metadata table with the shared CSV conventions."""
-    return pl.read_csv(path, separator=";", infer_schema_length=10_000, try_parse_dates=True)
+    return _read_csv(path, separator=";", infer_schema_length=10_000, try_parse_dates=True)
 
 
 def parse_forecast_points(content: bytes) -> pl.DataFrame:
@@ -184,7 +254,7 @@ def parse_forecast_points(content: bytes) -> pl.DataFrame:
 
     ``postal_code`` is empty for many points, so its inferred type would depend on row order.
     """
-    return pl.read_csv(decode_meteoswiss_csv(content).encode("utf-8"), separator=";", infer_schema_length=0)
+    return _read_csv(decode_meteoswiss_csv(content).encode("utf-8"), separator=";", infer_schema_length=0)
 
 
 _NORMALS_EN_FILENAME = re.compile(r"^climate-reports-normtables_([^_]+)_(\d{4}-\d{4})_en\.txt$")
@@ -197,7 +267,7 @@ def read_normals_txt(path: Path, *, with_identity: bool = False) -> pl.DataFrame
     *with_identity*, which adds the parameter, unit and normal period from the filename and
     preamble, and refuses a file where they cannot be read.
     """
-    frame = pl.read_csv(
+    frame = _read_csv(
         path,
         separator="\t",
         skip_rows=8,
@@ -375,7 +445,7 @@ def _scan_indoor_csv(source: Path | bytes, filename: str) -> pl.LazyFrame:
 
     Comma-separated, with the timestamp split across four integer columns.
     """
-    frame = pl.scan_csv(source, separator=",", infer_schema_length=10_000, truncate_ragged_lines=True)
+    frame = _scan_csv(source, separator=",", infer_schema_length=10_000, truncate_ragged_lines=True)
     return _add_indoor_columns(frame, _indoor_identity(filename))
 
 
@@ -445,7 +515,7 @@ def _scan_climate_scenarios_csv(source: Path | bytes, filename: str) -> pl.LazyF
     calendar. Station, variable and gwl come from the filename and go in front.
     """
     station, variable, gwl = _parse_climate_scenarios_filename(filename)
-    frame = pl.scan_csv(
+    frame = _scan_csv(
         source,
         separator=";",
         skip_lines=_climate_scenarios_preamble_lines(source, filename),

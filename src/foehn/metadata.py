@@ -20,7 +20,7 @@ import polars as pl
 from foehn.assets import collection_assets
 from foehn.collections import DatasetKind, collection_id, kind
 from foehn.fetch import Fetcher
-from foehn.meteocsv import decode_meteoswiss_csv
+from foehn.meteocsv import decode_meteoswiss_csv, refuse_compressed
 
 
 @dataclass(frozen=True)
@@ -206,11 +206,12 @@ def fetch_table(dataset: str, table: str, *, fetcher: Fetcher) -> pl.DataFrame:
     for asset in csv_assets:
         if spec.suffix not in asset.name:
             continue
-        content = decode_meteoswiss_csv(fetcher.get(asset.href, timeout=60).body)
+        content = decode_meteoswiss_csv(fetcher.get(asset.href, timeout=60).body).encode("utf-8")
+        refuse_compressed(content, asset.name)
         # Every row, not the first 100: a column that starts with integers can have ``1538.5``
         # later on. The tables are small.
         df = pl.read_csv(
-            content.encode("utf-8"),
+            content,
             separator=";",
             schema_overrides=spec.schema_overrides,
             infer_schema_length=None,

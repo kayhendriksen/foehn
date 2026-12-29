@@ -19,7 +19,9 @@ from foehn.meteocsv import (
     decode_meteoswiss_csv,
     derive_timestamp,
     load_metadata_types,
+    parse_forecast_points,
     parse_metadata_types,
+    read_metadata_csv,
     read_normals_txt,
     scan_dataset_csv,
     utf8_meteoswiss_csv,
@@ -402,3 +404,89 @@ def test_the_archives_metadata_csv_has_no_station():
     assert indoor_station("ABO_2035_RCP85_DRY.csv") == "ABO"
     assert indoor_station("indoor/AIG_2060_RCP26_DRY_v2.csv") == "AIG"
     assert indoor_station("metadata.csv") is None
+
+
+# --- Compressed input is refused, never inflated ---
+
+_PLAIN_CSV = "station_abbr;reference_timestamp;tre200d0\n" + "BER;2020-01-01 00:00;1.5\n" * 3
+
+
+@pytest.mark.parametrize(
+    "compress",
+    [
+        pytest.param(lambda data: __import__("gzip").compress(data), id="gzip"),
+        pytest.param(lambda data: __import__("zlib").compress(data, 1), id="zlib-78-01"),
+        pytest.param(lambda data: __import__("zlib").compress(data), id="zlib-78-9c"),
+        pytest.param(lambda data: __import__("zlib").compress(data, 9), id="zlib-78-da"),
+        pytest.param(lambda data: b"\x28\xb5\x2f\xfd" + data, id="zstd"),
+    ],
+)
+def test_compressed_input_is_refused_rather_than_decompressed(compress, tmp_path):
+    """Polars inflates gzip/zlib/zstd in read_csv and scan_csv, in memory, before anything checks size."""
+    data = compress(_PLAIN_CSV.encode())
+    path = tmp_path / _STATION
+    path.write_bytes(data)
+
+    for source in (data, path):
+        with pytest.raises(ValueError, match="compressed data"):
+            scan_dataset_csv(source, "smn", _STATION)
+    with pytest.raises(ValueError, match="compressed data"):
+        read_metadata_csv(path)
+
+
+def test_an_ascii_zlib_stream_survives_utf8_normalisation_and_is_still_refused():
+    """The case that reaches Polars in practice: a 78 01 header followed only by ASCII bytes."""
+    crafted = b"\x78\x01" + b"station_abbr;tre200d0\n"
+    assert utf8_meteoswiss_csv(crafted) == crafted
+    with pytest.raises(ValueError, match="compressed data"):
+        scan_dataset_csv(bytes(utf8_meteoswiss_csv(crafted)), "smn", _STATION)
+    with pytest.raises(ValueError, match="compressed data"):
+        parse_forecast_points(crafted)
+
+
+def test_metadata_types_stay_total_on_compressed_input():
+    assert parse_metadata_types(__import__("zlib").compress(_PLAIN_CSV.encode(), 1)) == {}
+
+
+def test_a_polars_panic_while_reading_is_a_parse_error():
+    """A panic is a BaseException, so it skipped every ``except Exception`` that
+    keeps one bad file from failing a whole run.
+    """
+
+    def read(_widened):
+        raise pl.exceptions.PanicException("slice index starts at 1 but ends at 0")
+
+    with pytest.raises(pl.exceptions.ComputeError, match="slice index"):
+        with_wider_types(read)
+
+
+def test_an_eager_read_turns_a_polars_panic_into_a_parse_error(monkeypatch):
+    def panic(*_args, **_kwargs):
+        raise pl.exceptions.PanicException("boom")
+
+    monkeypatch.setattr(pl, "read_csv", panic)
+    with pytest.raises(pl.exceptions.ComputeError, match="boom"):
+        parse_forecast_points(b"point_id;Date\n1;202601010000\n")
+
+
+def test_input_that_made_polars_panic_raises_a_parse_error():
+    """Found by fuzz/fuzz_csv.py, when the widening retry made Polars 1.44 and 2.0 panic."""
+    data = (FIXTURES_DIR / "polars_panic.bin").read_bytes()
+
+    for body in (data, bytes(utf8_meteoswiss_csv(data))):
+        with pytest.raises(pl.exceptions.ComputeError):
+            with_wider_types(
+                lambda widened, body=body: scan_dataset_csv(body, "smn", _STATION, types=widened).collect()
+            )
+
+
+def test_the_compression_guard_reads_any_bytes_like_input():
+    """utf8_meteoswiss_csv returns a memoryview for BOM input; the guard must take it too."""
+    from foehn.meteocsv import _read_csv, _scan_csv
+
+    view = utf8_meteoswiss_csv(b"\xef\xbb\xbfstation_abbr;tre200d0\nBER;1.5\n")
+    assert isinstance(view, memoryview)
+
+    assert _read_csv(view, separator=";").shape == (1, 2)
+    assert _read_csv(bytearray(b"a;b\n1;2\n"), separator=";").shape == (1, 2)
+    assert _scan_csv(view, separator=";").collect().shape == (1, 2)

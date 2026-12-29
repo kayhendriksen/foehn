@@ -36,8 +36,8 @@ jobs:
       # the highest-risk file in the repo.
       - run: |
           ruff="$(scripts/tool_version.sh ruff-pre-commit)"
-          uvx "ruff@${ruff}" check src/ tests/ scripts/
-          uvx "ruff@${ruff}" format --check src/ tests/ scripts/
+          uvx "ruff@${ruff}" check src/ tests/ scripts/ fuzz/
+          uvx "ruff@${ruff}" format --check src/ tests/ scripts/ fuzz/
 
   typecheck:
     runs-on: ubuntu-latest
